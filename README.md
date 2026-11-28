@@ -96,6 +96,19 @@ bun test scripts/check-copy-slop.test.ts
 bun scripts/check-copy-slop.ts
 ```
 
+## Table code line breaks
+
+`table-code-breaks.js` lets a long code value in a table wrap between its
+words. The test runs the script on thousands of generated values and checks
+that the text stays the same, that breaks fall only before `/`, `.`, `_`, or
+`{` or inside a camelCase name, that a placeholder such as `{issue_id}` stays
+whole, and that an opening quote stays with the next character:
+
+```bash
+bun install
+bun test scripts/table-code-breaks.test.ts
+```
+
 ## Layout check
 
 The layout check opens every page in every language at 320, 390, 768, and
