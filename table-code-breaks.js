@@ -6,19 +6,20 @@
 // after load and on each page change, so new tables are watched for.
 (() => {
   const OPENING_QUOTE = /((?<=^|\s)"\S)/;
-  const BETWEEN_WORDS = /(?:(?<=[^/._{])(?=[/._{])|(?<=[a-z0-9])(?=[A-Z]))(?![^{}]*\})/;
+  const BETWEEN_WORDS = /(?<!(?:^|\s)")(?:(?<=[^/._{])(?=[/._{])|(?<=[a-z0-9])(?=[A-Z]))(?![^{}]*\})/;
   let pending = false;
 
   const withBreaks = (text) =>
-    text.split(OPENING_QUOTE).flatMap((part, i) => {
-      if (i % 2) {
+    text.split(BETWEEN_WORDS).flatMap((word, j) => [
+      ...(j ? [document.createElement("wbr")] : []),
+      ...word.split(OPENING_QUOTE).map((part, i) => {
+        if (!(i % 2)) return part;
         const kept = document.createElement("span");
         kept.style.whiteSpace = "nowrap";
         kept.textContent = part;
-        return [kept];
-      }
-      return part.split(BETWEEN_WORDS).flatMap((word, j) => (j ? [document.createElement("wbr"), word] : [word]));
-    });
+        return kept;
+      }),
+    ]);
 
   const addBreaks = () => {
     pending = false;
