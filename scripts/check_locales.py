@@ -4,7 +4,8 @@
 A translated page lives at <locale>/<page>.mdx and translates <page>.mdx.
 The check fails when a locale misses or adds a page, or when a page changes
 code blocks, inline code, links, anchors, components, frontmatter keys, or
-navigation. Run it with no arguments for every locale, or name locales.
+navigation, or when it names the old `otlphttp` Collector exporter outside the
+note for Collectors before 0.144.0. Run it with no arguments for every locale, or name locales.
 """
 
 import json
@@ -21,6 +22,7 @@ INLINE = re.compile(r"`[^`\n]+(?:\n[^`\n]+)*`")
 LINK = re.compile(r"\]\(([^)\s]+)\)|href=\"([^\"]+)\"")
 COMPONENT = re.compile(r"<([A-Z][A-Za-z]*)[\s>/]")
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
 
 
 def pages(nav):
@@ -57,6 +59,7 @@ def parse(path):
         "inline": {" ".join(code.split()) for code in INLINE.findall(prose)},
         "links": links,
         "components": Counter(COMPONENT.findall(INLINE.sub("", prose))),
+        "paragraphs": re.split(r"\n[ \t]*\n", prose),
         "text": text,
     }
 
@@ -67,10 +70,20 @@ def localize(link, locale):
     return link
 
 
+def check_exporter_name(where, page, errors):
+    old, new, since = EXPORTER_RENAME
+    if any(old in fence for fence in page["fences"]):
+        errors.append(f"{where}: a code block uses `{old}`; use `{new}`")
+    for paragraph in page["paragraphs"]:
+        if old in paragraph and not (new in paragraph and since in paragraph):
+            errors.append(f"{where}: `{old}` outside the note for Collectors before {since}; use `{new}`")
+
+
 def check_page(page, locale, errors):
     source, target = ROOT / f"{page}.mdx", ROOT / locale / f"{page}.mdx"
     en, tr = parse(source), parse(target)
     where = f"{locale}/{page}.mdx"
+    check_exporter_name(where, tr, errors)
     if set(en["meta"]) != set(tr["meta"]):
         errors.append(f"{where}: frontmatter keys differ from English")
     if any(not value for value in tr["meta"].values()):
@@ -101,6 +114,8 @@ def main(selected):
     languages = {item["language"]: item for item in nav.get("languages", [])}
     english = pages(languages.get("en", nav))
     english_pages = [value for kind, value in english if kind == "page"]
+    for page in english_pages:
+        check_exporter_name(f"{page}.mdx", parse(ROOT / f"{page}.mdx"), errors)
     for locale in selected or LOCALES:
         folder = ROOT / locale
         if not folder.is_dir() and locale not in languages:
