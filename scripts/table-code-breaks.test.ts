@@ -78,6 +78,10 @@ test("never breaks inside a placeholder in braces", () => {
     }),
     { numRuns: 2000 },
   );
+  expect(render('{a_ "}')).toEqual([
+    { kind: "text", text: "{a_ " },
+    { kind: "nowrap", text: '"}' },
+  ]);
 });
 
 test("keeps an opening quote on the same line as the character after it", () => {
