@@ -73,13 +73,15 @@ def check() -> None:
         raise ValueError("documentation colors must be copper #9A4A12, amber #F2A20C, and lager #FECB17")
     if docs_config.get("background") != {"color": {"light": "#FBF6EA", "dark": "#14120B"}}:
         raise ValueError("documentation pages must be paper #FBF6EA in light mode and stout #14120B in dark mode")
-    expected_logo = "/logo/logbrew-logo-transparent-512.png"
+    # A root-relative logo path loads from a separate image host that many
+    # readers in mainland China cannot reach. The docs host reaches them.
+    expected_logo = "https://docs.logbrew.co/logo/logbrew-logo-transparent-512.png"
     if docs_config.get("logo") != {
         "light": expected_logo,
         "dark": expected_logo,
         "href": "https://logbrew.co",
     }:
-        raise ValueError("docs.json must use the approved transparent inline logo")
+        raise ValueError(f"docs.json must use the approved transparent inline logo at {expected_logo}")
     if docs_config.get("favicon") != "/favicon-512.png":
         raise ValueError("docs.json must use the approved espresso favicon")
 
