@@ -79,7 +79,7 @@ def check() -> None:
     if docs_config.get("logo") != {
         "light": expected_logo,
         "dark": expected_logo,
-        "href": "https://logbrew.co",
+        "href": "https://logbrew.co/en",
     }:
         raise ValueError(f"docs.json must use the approved transparent inline logo at {expected_logo}")
     if docs_config.get("favicon") != "/favicon-512.png":
