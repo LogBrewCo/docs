@@ -1,0 +1,83 @@
+// Finds 2 site audit issues in the page sources before they reach the live site:
+// - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
+//   each visitor to a language page) or the source of a redirect in docs.json;
+// - a page whose served HTML would be over 2 MB, the limit site audits flag as too large.
+//
+//   bun test scripts/check-site-audit.test.ts
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+
+export type Finding = { readonly file: string; readonly line: number; readonly message: string };
+
+const linkPattern = /\]\(([^)\s]+)\)|\bhref="([^"]+)"/gu;
+const websiteRoot = /^https?:\/\/(?:www\.)?logbrew\.co\/?(?:[?#].*)?$/u;
+const docsOrigin = /^https?:\/\/docs\.logbrew\.co(?=\/|$)/u;
+
+const lineAt = (text: string, index: number): number => text.slice(0, index).split("\n").length;
+
+function redirectReason(link: string, redirects: ReadonlySet<string>): string | undefined {
+  if (websiteRoot.test(link)) return "the website root answers 307; link the language page, such as https://logbrew.co/en";
+  const path = (link.replace(docsOrigin, "").split(/[?#]/u)[0] ?? "").replace(/(.)\/$/u, "$1");
+  if (path.startsWith("/") && redirects.has(path)) return `${path} redirects; link the page it redirects to`;
+  return undefined;
+}
+
+export function redirectLinks(file: string, text: string, redirects: ReadonlySet<string>): Finding[] {
+  return [...text.matchAll(linkPattern)].flatMap((match) => {
+    const link = match[1] ?? match[2] ?? "";
+    const reason = redirectReason(link, redirects);
+    return reason ? [{ file, line: lineAt(text, match.index), message: `${link}: ${reason}` }] : [];
+  });
+}
+
+export function redirectLinksInConfig(raw: string, redirects: ReadonlySet<string>): Finding[] {
+  return [...raw.matchAll(/"href": "([^"]+)"/gu)].flatMap((match) => {
+    const link = match[1] ?? "";
+    const reason = redirectReason(link, redirects);
+    return reason ? [{ file: "docs.json", line: lineAt(raw, match.index), message: `${link}: ${reason}` }] : [];
+  });
+}
+
+// Served HTML grows with each page's source: every highlighted code token becomes a styled span
+// in the page and again in the page data. These costs were fitted on every live docs page; the
+// largest error was 18%, so the budget keeps 20% under the 2 MB limit.
+export const htmlBudget = 1_600_000;
+const baseBytes = 232_000;
+const codeByteCost = 36;
+const proseByteCost = 4.5;
+const fence = /^( *)(`{3,}|~{3,})[^\n]*\n([^]*?)^\1\2[ \t]*$/gmu;
+
+export function estimatedHtmlBytes(page: string): number {
+  const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+  const code = [...page.matchAll(fence)].reduce((sum, match) => sum + bytes(match[3] ?? ""), 0);
+  return Math.round(baseBytes + codeByteCost * code + proseByteCost * (bytes(page) - code));
+}
+
+export function oversizedPage(file: string, page: string): Finding[] {
+  const estimate = estimatedHtmlBytes(page);
+  if (estimate <= htmlBudget) return [];
+  const megabytes = (estimate / 1_000_000).toFixed(2);
+  return [{ file, line: 1, message: `served HTML near ${megabytes} MB, over the ${htmlBudget / 1_000_000} MB budget; split the page by topic` }];
+}
+
+function mdxFiles(folder: string): string[] {
+  return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") return [];
+    const path = join(folder, entry.name);
+    return entry.isDirectory() ? mdxFiles(path) : entry.name.endsWith(".mdx") ? [path] : [];
+  });
+}
+
+export function findingsInRepository(root: string): { pages: number; findings: Finding[] } {
+  const raw = readFileSync(join(root, "docs.json"), "utf8");
+  const config = JSON.parse(raw) as { redirects?: { source: string }[] };
+  const redirects = new Set((config.redirects ?? []).map(({ source }) => source));
+  const files = mdxFiles(root);
+  const findings = files.flatMap((path) => {
+    const file = relative(root, path);
+    const page = readFileSync(path, "utf8");
+    return [...redirectLinks(file, page, redirects), ...oversizedPage(file, page)];
+  });
+  return { pages: files.length, findings: [...redirectLinksInConfig(raw, redirects), ...findings] };
+}
+
