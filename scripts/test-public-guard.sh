@@ -105,8 +105,9 @@ expect_commit "agent project path" 1 "local-path:" "" src/app.txt "path ~/.cl""a
 expect_commit "agent memory path" 1 "local-path:" "" src/app.txt "path ~/.cl""aude/memory/$term"
 expect_commit "scratch workspace path" 1 "local-path:" "" src/app.txt "path /private/t""mp/claude-501/x/scratch""pad/$term"
 expect_commit "skill folder in a real home path" 1 "local-path:" "" src/app.txt "path /Us""ers/zed-$term/.cl""aude/skills/x"
+home_tilde='~'
 expect_commit "documented skill install paths stay allowed" 0 "clean" "" src/app.txt "$(printf '%s\n' \
-  "~/.cl""aude/skills/x/SKILL.md" "~/.co""dex/skills/x")"
+  "$home_tilde/.cl""aude/skills/x/SKILL.md" "$home_tilde/.co""dex/skills/x")"
 expect_commit "email address" 1 "personal-data:" "$email" src/app.txt "contact $email"
 expect_commit "shared-address network IP" 1 "private-network:" "$shared_ip" src/app.txt "dial $shared_ip:443"
 expect_commit "agent attribution in message" 1 "agent-attribution: commit message" "" src/app.txt "public" "$(printf 'fix: x\n\n%s' "$attribution")"
