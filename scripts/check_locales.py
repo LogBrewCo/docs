@@ -5,7 +5,9 @@ A translated page lives at <locale>/<page>.mdx and translates <page>.mdx.
 The check fails when a locale misses or adds a page, or when a page changes
 code blocks, inline code, links, anchors, components, frontmatter keys, or
 navigation, or when it names the old `otlphttp` Collector exporter outside the
-note for Collectors before 0.144.0. Run it with no arguments for every locale, or name locales.
+note for Collectors before 0.144.0. It also fails any page in any locale whose
+title is longer than 60 characters. Run it with no arguments for every locale,
+or name locales.
 """
 
 import json
@@ -23,6 +25,9 @@ LINK = re.compile(r"\]\(([^)\s]+)\)|href=\"([^\"]+)\"")
 COMPONENT = re.compile(r"<([A-Z][A-Za-z]*)[\s>/]")
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
+# The site serves "<title> - LogBrew". Search tools flag a served title over 70
+# characters, so the page title keeps 10 characters for that suffix.
+MAX_TITLE = 60
 
 
 def pages(nav):
@@ -108,8 +113,19 @@ def check_page(page, locale, errors):
             errors.append(f"{where}: no id=\"{anchor}\" in {file.relative_to(ROOT)}")
 
 
+def check_titles(errors):
+    for path in sorted(ROOT.rglob("*.mdx")):
+        if "node_modules" in path.parts:
+            continue
+        title = parse(path)["meta"].get("title", "")
+        if len(title) > MAX_TITLE:
+            errors.append(f"{path.relative_to(ROOT)}: title has {len(title)} characters, "
+                          f"keep it at {MAX_TITLE} or fewer: {title}")
+
+
 def main(selected):
     errors = []
+    check_titles(errors)
     nav = json.loads((ROOT / "docs.json").read_text("utf-8"))["navigation"]
     languages = {item["language"]: item for item in nav.get("languages", [])}
     english = pages(languages.get("en", nav))
