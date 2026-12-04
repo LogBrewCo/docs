@@ -123,6 +123,24 @@ bun install
 bun test scripts/json-example-colors.test.ts
 ```
 
+## Font swap check
+
+On a slow connection, the Outfit font arrives after the first paint. The test
+renders the text of English, German, Japanese, and Arabic pages with
+`style.css` and holds Outfit until after the first paint. It fails when text
+moves as Outfit arrives. Run it after a change to a font rule in `style.css`:
+
+```bash
+bun install
+bunx playwright install chromium
+bun test scripts/font-swap-shift.test.ts
+```
+
+Measure layout shift in Lighthouse on the live site. The local preview
+(`mint dev`) first serves an Arabic page as an English page and mirrors it
+after its script runs, so the whole page moves there. The live site serves
+Arabic pages mirrored from the start.
+
 ## Layout check
 
 The layout check opens every page in every language at 320, 390, 768, and
