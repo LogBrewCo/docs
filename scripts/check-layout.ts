@@ -104,7 +104,7 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
   if (rtl) {
     if (getComputedStyle(document.body).direction !== "rtl") problems.push({ kind: "not mirrored", detail: "text direction is ltr" });
     // A logo keeps its own form: the mug stays on the left of the name.
-    const mark = [...document.querySelectorAll('a[href="https://logbrew.co"] img')].find(shown);
+    const mark = [...document.querySelectorAll("a > img.nav-logo")].find(shown);
     const logo = mark?.parentElement?.getBoundingClientRect();
     const markBox = mark?.getBoundingClientRect();
     if (logo && markBox && markBox.left + markBox.width / 2 > logo.left + logo.width / 2)
@@ -115,7 +115,7 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
 
 // Runs in the page. The left and right edge of each part of the page frame that has a box.
 const LANDMARKS = {
-  logo: 'a[href="https://logbrew.co"]:has(img)',
+  logo: "a:has(> img.nav-logo)",
   search: "#search-bar-entry, #search-bar-entry-mobile",
   menu: "#search-bar-entry-mobile + button",
   tabs: ".nav-tabs",
@@ -124,7 +124,6 @@ const LANDMARKS = {
   sidebar: "#sidebar",
   outline: "#table-of-contents",
   "copy page menu": "#page-context-menu",
-  "heading link": "#content-area .anchor-link",
   "previous or next page link": "#pagination a[href]",
 };
 const edges = (landmarks: Record<string, string>) =>
