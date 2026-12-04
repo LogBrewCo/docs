@@ -69,6 +69,9 @@ owner. Run the drift check after changing a logo, favicon, or its configuration:
 python3 scripts/check_brand_assets.py
 ```
 
+Every page preloads the header logo and the Outfit font before its first paint.
+The check fails when the logo is over 8 KiB or the font is over 48 KiB.
+
 ## Translations
 
 Each translated page lives at `<locale>/<page>.mdx` and translates the English
