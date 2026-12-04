@@ -57,7 +57,7 @@ Other install paths include the GitHub Release installers,
 ## Links
 
 - [LogBrew docs](https://docs.logbrew.co)
-- [LogBrew website](https://logbrew.co)
+- [LogBrew website](https://logbrew.co/en)
 - [LogBrewCo on GitHub](https://github.com/LogBrewCo)
 
 ## Brand asset check
