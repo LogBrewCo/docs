@@ -75,13 +75,22 @@ def check() -> None:
         raise ValueError("documentation pages must be paper #FBF6EA in light mode and stout #14120B in dark mode")
     # A root-relative logo path loads from a separate image host that many
     # readers in mainland China cannot reach. The docs host reaches them.
-    expected_logo = "https://docs.logbrew.co/logo/logbrew-logo-transparent-512.png"
+    expected_logo = "https://docs.logbrew.co/logo/logbrew-logo-transparent-128.png"
     if docs_config.get("logo") != {
         "light": expected_logo,
         "dark": expected_logo,
         "href": "https://logbrew.co/en",
     }:
         raise ValueError(f"docs.json must use the approved transparent inline logo at {expected_logo}")
+
+    # Every page preloads the logo and the font before its first paint on a phone, so each byte
+    # over these limits delays the page text. The header draws the logo 28 px high, so 128 px
+    # covers screens up to 4x.
+    logo_path = expected_logo.removeprefix("https://docs.logbrew.co/")
+    for relative, limit in ((logo_path, 8 * 1024), (font["source"].lstrip("/"), 48 * 1024)):
+        size = (ROOT / relative).stat().st_size
+        if size > limit:
+            raise ValueError(f"{relative} is {size} bytes; every page preloads it, so keep it at {limit} bytes or less")
     if docs_config.get("favicon") != "/favicon-512.png":
         raise ValueError("docs.json must use the approved espresso favicon")
 
