@@ -4,6 +4,7 @@ import {
   estimatedHtmlBytes,
   findingsInRepository,
   htmlBudget,
+  markdownHeadings,
   oversizedPage,
   redirectLinks,
   redirectLinksInConfig,
@@ -51,7 +52,24 @@ test("flags a page over the HTML budget and passes one under it", () => {
   expect(oversizedPage("large.mdx", large)).toHaveLength(1);
 });
 
-test("every page and docs.json link final URLs and stay under the HTML budget", () => {
+test("flags Markdown headings and skips code blocks and HTML headings", () => {
+  const page = [
+    "## Read logs",
+    '<h2 noAnchor><span id="old-id">Read traces</span></h2>',
+    "```bash",
+    "# a shell comment",
+    "```",
+    "~~~~md",
+    "## A heading in an example",
+    "~~~~",
+    "### Filter by release",
+  ].join("\n");
+  const findings = markdownHeadings("page.mdx", page);
+  expect(findings.map(({ line }) => line)).toEqual([1, 9]);
+  expect(findings[1]?.message).toEndWith("write <h3 noAnchor>Filter by release</h3>");
+});
+
+test("every page and docs.json link final URLs, stay under the HTML budget, and use HTML headings", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
