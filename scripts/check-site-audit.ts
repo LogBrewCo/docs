@@ -1,7 +1,9 @@
-// Finds 2 site audit issues in the page sources before they reach the live site:
+// Finds 3 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
-// - a page whose served HTML would be over 2 MB, the limit site audits flag as too large.
+// - a page whose served HTML would be over 2 MB, the limit site audits flag as too large;
+// - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
+//   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry.
 //
 //   bun test scripts/check-site-audit.test.ts
 import { readdirSync, readFileSync } from "node:fs";
@@ -60,6 +62,17 @@ export function oversizedPage(file: string, page: string): Finding[] {
   return [{ file, line: 1, message: `served HTML near ${megabytes} MB, over the ${htmlBudget / 1_000_000} MB budget; split the page by topic` }];
 }
 
+const headingOrFence = /^( *)(`{3,}|~{3,})[^\n]*\n[^]*?^\1\2[ \t]*$|^(#{1,6})[ \t]+(.*)$/gmu;
+
+export function markdownHeadings(file: string, page: string): Finding[] {
+  return [...page.matchAll(headingOrFence)].flatMap((match) => {
+    const level = match[3]?.length;
+    if (level === undefined) return [];
+    const html = `<h${level} noAnchor>${(match[4] ?? "").trim()}</h${level}>`;
+    return [{ file, line: lineAt(page, match.index), message: `Markdown heading gets a heading link with no text; write ${html}` }];
+  });
+}
+
 function mdxFiles(folder: string): string[] {
   return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
     if (entry.name.startsWith(".") || entry.name === "node_modules") return [];
@@ -76,7 +89,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
   const findings = files.flatMap((path) => {
     const file = relative(root, path);
     const page = readFileSync(path, "utf8");
-    return [...redirectLinks(file, page, redirects), ...oversizedPage(file, page)];
+    return [...redirectLinks(file, page, redirects), ...oversizedPage(file, page), ...markdownHeadings(file, page)];
   });
   return { pages: files.length, findings: [...redirectLinksInConfig(raw, redirects), ...findings] };
 }
