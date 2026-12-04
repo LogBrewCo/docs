@@ -109,6 +109,20 @@ bun install
 bun test scripts/table-code-breaks.test.ts
 ```
 
+## JSON example colors
+
+A long JSON example in a closed section is a `text` code block. This keeps the
+served page under the text size at which site audits call a page too much
+content. `json-example-colors.js` colors the example when a reader opens the
+section. The test runs the script on generated JSON. It checks that the text
+stays the same, that each token gets its JSON color, and that a block that is
+not JSON stays plain:
+
+```bash
+bun install
+bun test scripts/json-example-colors.test.ts
+```
+
 ## Layout check
 
 The layout check opens every page in every language at 320, 390, 768, and
