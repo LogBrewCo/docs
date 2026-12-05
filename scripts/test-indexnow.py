@@ -118,6 +118,47 @@ class SubmitTest(unittest.TestCase):
             self.assertEqual(run_submit((status, "", "no")), ((False, status, 1, "no"), [], 1))
 
 
+INDEXNOW = "https://api.indexnow.org/indexnow"
+NAVER = "https://searchadvisor.naver.com/indexnow"
+
+
+def run_everywhere(bodies, replies):
+    """Send bodies to every endpoint; each answers from its own list, else with 202."""
+    sent, waits = {}, []
+
+    def post(endpoint, body):
+        sent.setdefault(endpoint, []).append(body)
+        queue = replies.get(endpoint, [])
+        return queue.pop(0) if queue else (202, "", "")
+
+    return indexnow.submit_everywhere(bodies, post, waits.append), sent, waits
+
+
+class EndpointTest(unittest.TestCase):
+    def test_every_endpoint_gets_the_same_bodies(self):
+        self.assertEqual(indexnow.ENDPOINTS, (INDEXNOW, NAVER))
+        results, sent, waits = run_everywhere([b"first", b"second"], {})
+        self.assertEqual(sent, {INDEXNOW: [b"first", b"second"], NAVER: [b"first", b"second"]})
+        self.assertEqual(results, {INDEXNOW: (True, 202, 1, ""), NAVER: (True, 202, 1, "")})
+        self.assertEqual(waits, [])
+
+    def test_a_naver_429_or_5xx_keeps_the_indexnow_result(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                failures = [(status, "", "busy")] * 3
+                results, sent, _ = run_everywhere([b"first", b"second"], {NAVER: failures})
+                self.assertEqual(results, {
+                    INDEXNOW: (True, 202, 1, ""),
+                    NAVER: (False, status, 3, "busy"),
+                })
+                self.assertEqual(sent[INDEXNOW], [b"first", b"second"])
+                self.assertEqual(sent[NAVER], [b"first"] * 3)
+
+    def test_an_indexnow_failure_keeps_the_naver_result(self):
+        results, _, _ = run_everywhere([b"first"], {INDEXNOW: [(500, "", "down")] * 3})
+        self.assertEqual(results, {INDEXNOW: (False, 500, 3, "down"), NAVER: (True, 202, 1, "")})
+
+
 class LiveTest(unittest.TestCase):
     def site(self, answers):
         calls = []
