@@ -3,19 +3,21 @@
 
 The IndexNow workflow runs this script after a new version of docs.logbrew.co goes
 live. It compares the pages of that version with the last version that IndexNow
-accepted and sends IndexNow (Bing, Yandex, and other engines) the URLs of the pages
-that were added, changed, renamed, or removed since then. A version that IndexNow
-accepted gets a successful "IndexNow" commit status. When no recent version has one,
-or that version did not have the key file, it sends every URL in the sitemap. The key file is the file
-<key>.json at the repository root, which holds only <key> as plain text. The site
-serves .json files from the repository root as they are, so engines read the key at
-https://docs.logbrew.co/<key>.json.
+accepted and sends IndexNow (Bing, Naver, Yandex, and other engines) the URLs of the
+pages that were added, changed, renamed, or removed since then. It sends the same
+requests to api.indexnow.org and to Naver's own IndexNow endpoint at the same time,
+and reports each answer on its own. A version that every endpoint accepted gets a
+successful "IndexNow" commit status. When no recent version has one, or that
+version did not have the key file, it sends every URL in the sitemap. The key file
+is the file <key>.json at the repository root, which holds only <key> as plain
+text. The site serves .json files from the repository root as they are, so engines
+read the key at https://docs.logbrew.co/<key>.json.
 
 The workflow sets GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
-GITHUB_RUN_ID, and DEPLOYMENT_SHA. IndexNow accepts a list with a 200 or
-202 answer. A 429 or 5xx answer, or a network error, gets 3 tries in all. The
-result goes to the job summary, and the script exits 0 whatever IndexNow answers,
-because the new pages are already live.
+GITHUB_RUN_ID, and DEPLOYMENT_SHA. An endpoint accepts a list with a 200 or 202
+answer. A 429 or 5xx answer, or a network error, gets 3 tries in all at that
+endpoint. Each endpoint's result goes to the job summary, and the script exits 0
+whatever the endpoints answer, because the new pages are already live.
 """
 
 import json
@@ -26,11 +28,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOST = "docs.logbrew.co"
 KEY_NAME = re.compile(r"[A-Za-z0-9-]{8,128}")
-ENDPOINT = "https://api.indexnow.org/indexnow"
+ENDPOINTS = ("https://api.indexnow.org/indexnow", "https://searchadvisor.naver.com/indexnow")
 MAX_URLS = 10_000
 ATTEMPTS = 3
 WAITS = (10, 30)
@@ -115,10 +118,28 @@ def submit(body, post, sleep):
             sleep(WAITS[min(attempt - 1, len(WAITS) - 1)])
 
 
-def post_indexnow(body):
-    """Send one request to IndexNow; return (status, Retry-After, detail)."""
+def submit_everywhere(bodies, post, sleep):
+    """Send every body to each endpoint at the same time.
+
+    Return {endpoint: (accepted, status, attempts, detail)}. An endpoint stops at
+    its first body that it does not accept; the other endpoints carry on.
+    """
+    def send(endpoint):
+        result = True, 0, 0, ""
+        for body in bodies:
+            result = submit(body, lambda body: post(endpoint, body), sleep)
+            if not result[0]:
+                break
+        return result
+
+    with ThreadPoolExecutor(max_workers=len(ENDPOINTS)) as pool:
+        return dict(zip(ENDPOINTS, pool.map(send, ENDPOINTS)))
+
+
+def post_indexnow(endpoint, body):
+    """Send one request to an IndexNow endpoint; return (status, Retry-After, detail)."""
     request = urllib.request.Request(
-        ENDPOINT, data=body,
+        endpoint, data=body,
         headers={"Content-Type": "application/json; charset=utf-8"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -260,14 +281,16 @@ def main():
         report(f"nothing to send: no page changed ({scope})")
         mark_accepted("No page changed")
         return 0
-    for body in build_requests(urls, key):
-        accepted, status, attempts, detail = submit(body, post_indexnow, time.sleep)
-        if not accepted:
-            report(f"HTTP {status} after {attempts} tries for {len(urls)} URLs: {detail}",
+    results = submit_everywhere(build_requests(urls, key), post_indexnow, time.sleep)
+    for endpoint, (accepted, status, attempts, detail) in results.items():
+        host = endpoint.split("/")[2]
+        if accepted:
+            report(f"{host}: HTTP {status} accepted {len(urls)} URLs, {scope}")
+        else:
+            report(f"{host}: HTTP {status} after {attempts} tries for {len(urls)} URLs: {detail}",
                    warning=True)
-            return 0
-    report(f"HTTP {status} accepted {len(urls)} URLs, {scope}")
-    mark_accepted(f"HTTP {status}: accepted {len(urls)} URLs")
+    if all(accepted for accepted, *_ in results.values()):
+        mark_accepted(f"{len(ENDPOINTS)} endpoints accepted {len(urls)} URLs")
     return 0
 
 
