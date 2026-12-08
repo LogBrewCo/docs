@@ -1,13 +1,17 @@
 import { expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   estimatedHtmlBytes,
   findingsInRepository,
   htmlBudget,
+  literalParameterSources,
   markdownHeadings,
   oversizedPage,
   redirectLinks,
+  redirectDestination,
   redirectLinksInConfig,
+  type Redirect,
 } from "./check-site-audit";
 
 const redirects = new Set(["/concepts/logs"]);
@@ -34,6 +38,46 @@ test("flags the website root in docs.json links", () => {
   const findings = redirectLinksInConfig(raw, redirects);
   expect(findings).toHaveLength(1);
   expect(findings[0]?.message).toStartWith("https://logbrew.co: the website root answers 307");
+});
+
+test("flags a redirect source with a parameter and no wildcard", () => {
+  const raw = JSON.stringify({ redirects: [{ source: "/old/:provider" }, { source: "/old/:slug*" }, { source: "/old/page" }] }, null, 2);
+  const findings = literalParameterSources(raw);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]?.message).toStartWith("/old/:provider: Mintlify matches :name as literal text");
+});
+
+test("follows exact redirect sources before wildcard sources", () => {
+  const redirects: Redirect[] = [
+    { source: "/old/:slug*", destination: "/new" },
+    { source: "/old/page", destination: "/page" },
+  ];
+  expect(redirectDestination("/old/page", redirects)).toBe("/page");
+  expect(redirectDestination("/old/other/deep", redirects)).toBe("/new");
+  expect(redirectDestination("/older/page", redirects)).toBeUndefined();
+});
+
+// Old URLs that search engines still crawl. Each must redirect to a page that exists.
+const retiredUrls = [
+  "/integrations/overview",
+  "/integrations/railway",
+  "/integrations/vercel",
+  "/integrations/stripe",
+  "/integrations/linear",
+  "/integrations/request",
+  "/integrations/sentry",
+  "/integrations/posthog",
+];
+
+test("every retired URL redirects to a page that exists", () => {
+  const root = join(import.meta.dir, "..");
+  const { redirects } = JSON.parse(readFileSync(join(root, "docs.json"), "utf8")) as { redirects: Redirect[] };
+  const missing = retiredUrls.filter((url) => {
+    const destination = redirectDestination(url, redirects);
+    return destination === undefined || !existsSync(join(root, `${destination}.mdx`));
+  });
+  expect(missing).toEqual([]);
+  expect(redirectDestination("/integrations/vercel", redirects)).toBe("/guides/vercel");
 });
 
 test("estimates served HTML from code and prose bytes", () => {
@@ -69,7 +113,7 @@ test("flags Markdown headings and skips code blocks and HTML headings", () => {
   expect(findings[1]?.message).toEndWith("write <h3 noAnchor>Filter by release</h3>");
 });
 
-test("every page and docs.json link final URLs, stay under the HTML budget, and use HTML headings", () => {
+test("every page and docs.json link final URLs, stay under the HTML budget, use HTML headings, and match redirect sources", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);

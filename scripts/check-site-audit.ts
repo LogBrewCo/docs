@@ -1,6 +1,7 @@
-// Finds 3 site audit issues in the page sources before they reach the live site:
+// Finds 4 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
+// - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
 // - a page whose served HTML would be over 2 MB, the limit site audits flag as too large;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry.
@@ -38,6 +39,30 @@ export function redirectLinksInConfig(raw: string, redirects: ReadonlySet<string
     const reason = redirectReason(link, redirects);
     return reason ? [{ file: "docs.json", line: lineAt(raw, match.index), message: `${link}: ${reason}` }] : [];
   });
+}
+
+export type Redirect = { readonly source: string; readonly destination: string };
+
+// Mintlify reads `*` as the only wildcard: `/old/:slug*` matches each path under /old, but
+// `/old/:slug` matches only the literal text `/old/:slug`.
+export function literalParameterSources(raw: string): Finding[] {
+  return [...raw.matchAll(/"source": "([^"]+)"/gu)].flatMap((match) => {
+    const source = match[1] ?? "";
+    if (!/\/:\w+(?![\w*])/u.test(source)) return [];
+    const message = `${source}: Mintlify matches :name as literal text; write :name* to match each path`;
+    return [{ file: "docs.json", line: lineAt(raw, match.index), message }];
+  });
+}
+
+// Mintlify tries exact sources first, then wildcard sources, each in docs.json order. This
+// follows exact sources and `/prefix/:name*` sources, the 2 forms docs.json uses.
+export function redirectDestination(path: string, redirects: readonly Redirect[]): string | undefined {
+  const exact = redirects.find(({ source }) => source === path);
+  const wildcard = redirects.find(({ source }) => {
+    const prefix = /^(.*)\/:\w+\*$/u.exec(source)?.[1];
+    return prefix !== undefined && path.startsWith(`${prefix}/`);
+  });
+  return (exact ?? wildcard)?.destination;
 }
 
 // Served HTML grows with each page's source: every highlighted code token becomes a styled span
@@ -91,6 +116,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
     const page = readFileSync(path, "utf8");
     return [...redirectLinks(file, page, redirects), ...oversizedPage(file, page), ...markdownHeadings(file, page)];
   });
-  return { pages: files.length, findings: [...redirectLinksInConfig(raw, redirects), ...findings] };
+  const configFindings = [...redirectLinksInConfig(raw, redirects), ...literalParameterSources(raw)];
+  return { pages: files.length, findings: [...configFindings, ...findings] };
 }
 
