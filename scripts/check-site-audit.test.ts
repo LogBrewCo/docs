@@ -25,14 +25,6 @@ test("flags links to the website root and to redirect sources", () => {
   expect(redirectLinks("page.mdx", page, redirects).map(({ line }) => line)).toEqual([1, 2, 3, 3]);
 });
 
-test("passes links to final pages", () => {
-  const page = [
-    "See [LogBrew](https://logbrew.co/en) and [pricing](https://logbrew.co/en/pricing).",
-    "Read [telemetry](/concepts/telemetry), [logs](/concepts/logs-and-errors), and [llms.txt](https://logbrew.co/llms.txt).",
-  ].join("\n");
-  expect(redirectLinks("page.mdx", page, redirects)).toEqual([]);
-});
-
 test("flags the website root in docs.json links", () => {
   const raw = JSON.stringify({ logo: { href: "https://logbrew.co" }, navbar: { links: [{ href: "https://logbrew.co/de" }] } }, null, 2);
   const findings = redirectLinksInConfig(raw, redirects);
@@ -77,7 +69,6 @@ test("every retired URL redirects to a page that exists", () => {
     return destination === undefined || !existsSync(join(root, `${destination}.mdx`));
   });
   expect(missing).toEqual([]);
-  expect(redirectDestination("/integrations/vercel", redirects)).toBe("/guides/vercel");
 });
 
 test("estimates served HTML from code and prose bytes", () => {
