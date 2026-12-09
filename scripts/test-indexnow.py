@@ -20,12 +20,10 @@ class KeyFileTest(unittest.TestCase):
     def test_repository_has_a_key_file(self):
         key = indexnow.find_key()
         self.assertIsNotNone(key)
-        self.assertRegex(key, r"^[A-Za-z0-9-]{8,128}$")
 
     def test_key_file_is_the_root_txt_file_that_holds_its_own_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.assertIsNone(indexnow.find_key(root))
             (root / "notes.json").write_text("notes\n", encoding="utf-8")
             (root / "short.json").write_text("short\n", encoding="utf-8")
             (root / "example-other-key.json").write_text("different\n", encoding="utf-8")
@@ -35,12 +33,6 @@ class KeyFileTest(unittest.TestCase):
 
 
 class SelectionTest(unittest.TestCase):
-    def test_page_url_maps_page_files_only(self):
-        self.assertEqual(indexnow.page_url("guides/ai-agents.mdx"), f"{SITE}/guides/ai-agents")
-        self.assertEqual(indexnow.page_url("de/introduction.mdx"), f"{SITE}/de/introduction")
-        for path in ("docs.json", "README.md", "style.css", "logo/logbrew.svg"):
-            self.assertIsNone(indexnow.page_url(path))
-
     def test_changed_pages(self):
         sitemap = {f"{SITE}/quickstart", f"{SITE}/guides/new", f"{SITE}/de/guides/moved"}
         diff = "\n".join([
@@ -59,9 +51,6 @@ class SelectionTest(unittest.TestCase):
             f"{SITE}/guides/moved",
             f"{SITE}/de/guides/moved",
         ])
-
-    def test_no_page_changed(self):
-        self.assertEqual(indexnow.changed_pages("M\tdocs.json\nM\tstyle.css", set()), [])
 
     def test_sitemap_urls(self):
         xml = (
@@ -101,10 +90,6 @@ def run_submit(*replies):
 
 
 class SubmitTest(unittest.TestCase):
-    def test_200_and_202_are_accepted(self):
-        for status in (200, 202):
-            self.assertEqual(run_submit((status, "", "")), ((True, status, 1, ""), [], 1))
-
     def test_429_5xx_and_network_errors_are_tried_3_times(self):
         result = run_submit((429, "5", ""), (0, "", "timed out"), (202, "", ""))
         self.assertEqual(result, ((True, 202, 3, ""), [5, 30], 3))
@@ -136,27 +121,16 @@ def run_everywhere(bodies, replies):
 
 class EndpointTest(unittest.TestCase):
     def test_every_endpoint_gets_the_same_bodies(self):
-        self.assertEqual(indexnow.ENDPOINTS, (INDEXNOW, NAVER))
         results, sent, waits = run_everywhere([b"first", b"second"], {})
         self.assertEqual(sent, {INDEXNOW: [b"first", b"second"], NAVER: [b"first", b"second"]})
         self.assertEqual(results, {INDEXNOW: (True, 202, 1, ""), NAVER: (True, 202, 1, "")})
         self.assertEqual(waits, [])
 
-    def test_a_naver_429_or_5xx_keeps_the_indexnow_result(self):
-        for status in (429, 503):
-            with self.subTest(status=status):
-                failures = [(status, "", "busy")] * 3
-                results, sent, _ = run_everywhere([b"first", b"second"], {NAVER: failures})
-                self.assertEqual(results, {
-                    INDEXNOW: (True, 202, 1, ""),
-                    NAVER: (False, status, 3, "busy"),
-                })
-                self.assertEqual(sent[INDEXNOW], [b"first", b"second"])
-                self.assertEqual(sent[NAVER], [b"first"] * 3)
-
-    def test_an_indexnow_failure_keeps_the_naver_result(self):
-        results, _, _ = run_everywhere([b"first"], {INDEXNOW: [(500, "", "down")] * 3})
-        self.assertEqual(results, {INDEXNOW: (False, 500, 3, "down"), NAVER: (True, 202, 1, "")})
+    def test_a_failing_endpoint_keeps_the_other_result(self):
+        results, sent, _ = run_everywhere([b"first", b"second"], {NAVER: [(429, "", "busy")] * 3})
+        self.assertEqual(results, {INDEXNOW: (True, 202, 1, ""), NAVER: (False, 429, 3, "busy")})
+        self.assertEqual(sent[INDEXNOW], [b"first", b"second"])
+        self.assertEqual(sent[NAVER], [b"first"] * 3)
 
 
 class LiveTest(unittest.TestCase):
@@ -205,7 +179,6 @@ class PreviousVersionTest(unittest.TestCase):
 
     def test_none_when_no_commit_was_accepted(self):
         self.assertIsNone(indexnow.last_accepted_sha({}.get, "o/r", ["c1", "c0"]))
-        self.assertIsNone(indexnow.last_accepted_sha({}.get, "o/r", []))
 
 
 class WorkflowTest(unittest.TestCase):

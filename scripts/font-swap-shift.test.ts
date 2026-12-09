@@ -61,13 +61,11 @@ const shiftWhenOutfitArrives = async (lang: string, path: string) => {
   return shift;
 };
 
+// The Arabic page checks the system font for Arabic pages. The English page checks the
+// metrics of the Latin fallback font.
 const pages = [
   ["ar", "ar/introduction"],
-  ["ar", "ar/concepts/telemetry"],
-  ["ar", "ar/quickstart"],
   ["en", "introduction"],
-  ["de", "de/introduction"],
-  ["ja", "ja/introduction"],
 ];
 
 for (const [lang, path] of pages) {

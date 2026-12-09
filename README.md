@@ -129,7 +129,7 @@ bun test scripts/json-example-colors.test.ts
 ## Font swap check
 
 On a slow connection, the Outfit font arrives after the first paint. The test
-renders the text of English, German, Japanese, and Arabic pages with
+renders the text of an English page and an Arabic page with
 `style.css` and holds Outfit until after the first paint. It fails when text
 moves as Outfit arrives. Run it after a change to a font rule in `style.css`:
 
