@@ -190,9 +190,25 @@ export function parseEvalSuite(file: string, yamlText: string): EvalSuite {
   return { file, id, name, kind: rawKind, pages, cases };
 }
 
+function stripAngleBracketTags(text: string): string {
+  let out = "";
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === "<") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ">") {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    if (depth === 0) out += ch;
+  }
+  return out;
+}
+
 function slugifyHeading(text: string): string {
-  return text
-    .replaceAll(/<[^>]+>/gu, "")
+  return stripAngleBracketTags(text)
     .trim()
     .toLowerCase()
     .replaceAll(/[^a-z0-9\s-]/gu, "")
