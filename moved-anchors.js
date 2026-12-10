@@ -6,6 +6,7 @@
 // has it. The script runs when a page loads and when its fragment changes.
 (() => {
   const movedTo = {
+    "guides/mcp": ["guides/mcp-clients"],
     "guides/node-logging": ["guides/express-logging"],
     "guides/python-logging": ["guides/send-python-logs"],
     "guides/sdk-ingestion": ["reference/native-envelope"],
