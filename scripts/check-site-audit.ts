@@ -1,10 +1,12 @@
-// Finds 4 site audit issues in the page sources before they reach the live site:
+// Finds 5 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
 // - a page whose served HTML would be over 2 MB, the limit site audits flag as too large;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
-//   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry.
+//   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
+// - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
+//   localized copies more than 3 clicks from the website home page when JavaScript is off.
 //
 //   bun test scripts/check-site-audit.test.ts
 import { readdirSync, readFileSync } from "node:fs";
@@ -106,9 +108,45 @@ function mdxFiles(folder: string): string[] {
   });
 }
 
+export function collapsedNavigationGroups(raw: string): Finding[] {
+  return [...raw.matchAll(/"expanded":\s*false\b/gu)].map((match) => ({
+    file: "docs.json",
+    line: lineAt(raw, match.index),
+    message: 'collapsed navigation group hides links from crawlers; set "expanded": true',
+  }));
+}
+
+export type NavNode = string | { readonly pages?: readonly NavNode[]; readonly groups?: readonly NavNode[] };
+export type LanguageNav = { readonly language: string; readonly tabs?: readonly { readonly groups?: readonly NavNode[] }[] };
+
+function collectPages(nodes: readonly NavNode[] | undefined): string[] {
+  return (nodes ?? []).flatMap((node) =>
+    typeof node === "string" ? [node] : [...collectPages(node.groups), ...collectPages(node.pages)],
+  );
+}
+
+// Mintlify renders Markdown links in static HTML and hydrates <Card href> on the client, so
+// secondary-tab pages need Markdown links on introduction.mdx to stay within 3 clicks.
+export function deepTabPages(languages: readonly LanguageNav[] | undefined, intro: string): Finding[] {
+  const english = languages?.find(({ language }) => language === "en");
+  const secondaryPages = (english?.tabs ?? []).slice(1).flatMap((tab) => collectPages(tab.groups));
+  const prose = intro.replaceAll(fence, "");
+  const linked = new Set([...prose.matchAll(/\]\(\/([^)#?\s]+)/gu)].map((match) => match[1] ?? ""));
+  return secondaryPages
+    .filter((page) => !linked.has(page))
+    .map((page) => ({
+      file: "introduction.mdx",
+      line: 1,
+      message: `/${page}: secondary-tab page needs a Markdown link in introduction.mdx to stay within 3 clicks`,
+    }));
+}
+
 export function findingsInRepository(root: string): { pages: number; findings: Finding[] } {
   const raw = readFileSync(join(root, "docs.json"), "utf8");
-  const config = JSON.parse(raw) as { redirects?: { source: string }[] };
+  const config = JSON.parse(raw) as {
+    redirects?: { source: string }[];
+    navigation?: { languages?: readonly LanguageNav[] };
+  };
   const redirects = new Set((config.redirects ?? []).map(({ source }) => source));
   const files = mdxFiles(root);
   const findings = files.flatMap((path) => {
@@ -116,7 +154,13 @@ export function findingsInRepository(root: string): { pages: number; findings: F
     const page = readFileSync(path, "utf8");
     return [...redirectLinks(file, page, redirects), ...oversizedPage(file, page), ...markdownHeadings(file, page)];
   });
-  const configFindings = [...redirectLinksInConfig(raw, redirects), ...literalParameterSources(raw)];
+  const intro = readFileSync(join(root, "introduction.mdx"), "utf8");
+  const configFindings = [
+    ...redirectLinksInConfig(raw, redirects),
+    ...literalParameterSources(raw),
+    ...collapsedNavigationGroups(raw),
+    ...deepTabPages(config.navigation?.languages, intro),
+  ];
   return { pages: files.length, findings: [...configFindings, ...findings] };
 }
 

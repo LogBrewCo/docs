@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  collapsedNavigationGroups,
+  deepTabPages,
   estimatedHtmlBytes,
   findingsInRepository,
   htmlBudget,
@@ -104,7 +106,26 @@ test("flags Markdown headings and skips code blocks and HTML headings", () => {
   expect(findings[1]?.message).toEndWith("write <h3 noAnchor>Filter by release</h3>");
 });
 
-test("every page and docs.json link final URLs, stay under the HTML budget, use HTML headings, and match redirect sources", () => {
+test("flags collapsed navigation groups and secondary-tab pages without Markdown links on introduction.mdx", () => {
+  const raw = JSON.stringify({ groups: [{ group: "Responses", expanded: false }, { group: "Account", expanded: true }] }, null, 2);
+  expect(collapsedNavigationGroups(raw)).toHaveLength(1);
+  const languages = [
+    {
+      language: "en",
+      tabs: [
+        { groups: [{ pages: ["introduction"] }] },
+        { groups: [{ pages: ["reference/cli", { pages: ["reference/account-api", "reference/telemetry-api"] }] }] },
+      ],
+    },
+  ];
+  const intro = 'See [CLI](/reference/cli) and <Card href="/reference/telemetry-api">API</Card>.';
+  expect(deepTabPages(languages, intro).map(({ message }) => message.split(":")[0])).toEqual([
+    "/reference/account-api",
+    "/reference/telemetry-api",
+  ]);
+});
+
+test("every page and docs.json link final URLs, stay under the HTML budget, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
