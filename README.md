@@ -51,7 +51,7 @@ Other install paths include the GitHub Release installers,
 | --- | --- |
 | Start | Product overview and first working CLI flow. |
 | Concepts | Telemetry, structured logging, error logs and error tracking, distributed tracing, product analytics, releases, and projects. |
-| Guides | SDK setup, OpenTelemetry (OTLP), OpenRouter LLM traces, Supabase, Vercel log drains, safe capture, key rotation, product events, source maps, CLI usage, AI-agent workflow, the VS Code and Cursor extension, the n8n node, troubleshooting, and issue triage. |
+| Guides | SDK setup, OpenTelemetry (OTLP), OpenRouter LLM traces, Strands Agents, Supabase, Vercel log drains, safe capture, key rotation, product events, source maps, CLI usage, AI-agent workflow, the VS Code and Cursor extension, the n8n node, troubleshooting, and issue triage. |
 | Reference | Terminology, CLI grammar, telemetry API, filters, response shapes, errors, and account API. |
 
 ## Links
