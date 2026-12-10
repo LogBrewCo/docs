@@ -1,8 +1,10 @@
-// Finds 5 site audit issues in the page sources before they reach the live site:
+// Finds 6 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
 // - a page whose served HTML would be over 2 MB, the limit site audits flag as too large;
+// - a page whose rendered visible text nodes exceed the 900-node budget that site audits flag
+//   as too much content;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
@@ -89,6 +91,167 @@ export function oversizedPage(file: string, page: string): Finding[] {
   return [{ file, line: 1, message: `served HTML near ${megabytes} MB, over the ${htmlBudget / 1_000_000} MB budget; split the page by topic` }];
 }
 
+// Rendered visible text nodes grow with prose blocks, inline markup, headings (which also render
+// in the page outline), and syntax-highlighted code tokens. Fitted against live docs pages
+// (R^2 = 0.99); the 900-node ceiling keeps every page under crawler content-size limits.
+export const textNodeBudget = 900;
+const chromeTextNodes = 111.28;
+const proseNodeCost = 0.985;
+const headingOutlineCost = 2.885;
+const jsonTokenCost = 0.931;
+const bashTokenCost = 0.769;
+const codeTokenCost = 0.535;
+const plainCodeLineCost = 0.969;
+
+const fencedWithLang = /^( *)(`{3,}|~{3,})([^\n]*)\n([^]*?)^\1\2[ \t]*$/gmu;
+const inlineMarkup = /`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\)/gu;
+const jsonToken = /"[^"\n]*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?|[{}\[\]:,]/gu;
+const bashToken = /"[^"\n]*"|'[^'\n]*'|\\\n?|\S+/gu;
+const codeToken = /"|'|\$[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|->|=>|::|[{}()[\].,:;=<>/+-]/gu;
+const tableSeparatorCell = /^:?-{3,}:?$/u;
+const listItemPrefix = /^(?:[-*+]|\d+\.)\s+(.*)$/u;
+
+function stripFrontmatter(page: string): string {
+  if (!page.startsWith("---\n")) return page;
+  const end = page.indexOf("\n---\n", 4);
+  return end === -1 ? page : page.slice(end + 5);
+}
+
+// Mintlify renders only the first code block of a <CodeGroup> in static HTML.
+function keepFirstCodeGroupBlock(body: string): string {
+  let out = "";
+  let cursor = 0;
+  while (cursor < body.length) {
+    const start = body.indexOf("<CodeGroup", cursor);
+    if (start === -1) return out + body.slice(cursor);
+    const openEnd = body.indexOf(">", start);
+    const close = body.indexOf("</CodeGroup>", start);
+    if (openEnd === -1 || close === -1) return out + body.slice(cursor);
+    out += body.slice(cursor, start);
+    const inner = body.slice(openEnd + 1, close);
+    const firstFence = new RegExp(fencedWithLang.source, "mu").exec(inner);
+    if (firstFence) out += firstFence[0];
+    cursor = close + "</CodeGroup>".length;
+  }
+  return out;
+}
+
+function countInlineTextNodes(text: string): number {
+  let count = 0;
+  let last = 0;
+  for (const match of text.matchAll(inlineMarkup)) {
+    if (text.slice(last, match.index).trim() !== "") count += 1;
+    count += 1;
+    last = match.index + match[0].length;
+  }
+  if (text.slice(last).trim() !== "") count += 1;
+  return count;
+}
+
+function headingInnerText(line: string): string | undefined {
+  if (!line.startsWith("<h") || line.length < 9) return undefined;
+  const level = line[2];
+  if (level === undefined || level < "2" || level > "6") return undefined;
+  const closeTag = `</h${level}>`;
+  if (!line.endsWith(closeTag)) return undefined;
+  const openEnd = line.indexOf(">");
+  if (openEnd === -1) return undefined;
+  let inner = line.slice(openEnd + 1, line.length - closeTag.length);
+  if (inner.startsWith("<span ") && inner.endsWith("</span>")) {
+    const spanEnd = inner.indexOf(">");
+    if (spanEnd !== -1) inner = inner.slice(spanEnd + 1, inner.length - "</span>".length);
+  }
+  return inner;
+}
+
+export function estimatedVisibleTextNodes(page: string): number {
+  const body = keepFirstCodeGroupBlock(stripFrontmatter(page));
+  let jsonTokens = 0;
+  let bashTokens = 0;
+  let codeTokens = 0;
+  let plainLines = 0;
+
+  const prose = body.replaceAll(fencedWithLang, (_full, _indent: string, _tick: string, info: string, content: string) => {
+    const lang = (info.trim().split(/\s+/u)[0] ?? "").toLowerCase();
+    const lines = content.split("\n").filter((line) => line.trim() !== "");
+    if (lang === "" || lang === "text" || lang === "txt") {
+      plainLines += lines.length;
+    } else if (lang === "json" || lang === "jsonc") {
+      for (const line of lines) jsonTokens += [...line.matchAll(jsonToken)].length;
+    } else if (lang === "bash" || lang === "sh" || lang === "shell" || lang === "zsh") {
+      for (const line of lines) bashTokens += [...line.matchAll(bashToken)].length;
+    } else {
+      for (const line of lines) codeTokens += [...line.matchAll(codeToken)].length;
+    }
+    return "\n";
+  });
+
+  let proseNodes = 0;
+  let headings = 0;
+  const paragraph: string[] = [];
+  const flushParagraph = (): void => {
+    if (paragraph.length === 0) return;
+    proseNodes += countInlineTextNodes(paragraph.join(" "));
+    paragraph.length = 0;
+  };
+
+  for (const rawLine of prose.split("\n")) {
+    const line = rawLine.trim();
+    if (line === "") {
+      flushParagraph();
+      continue;
+    }
+    if (line.startsWith("|") && line.endsWith("|")) {
+      flushParagraph();
+      const cells = line.slice(1, -1).split("|").map((cell) => cell.trim());
+      if (!cells.every((cell) => tableSeparatorCell.test(cell))) {
+        for (const cell of cells) proseNodes += countInlineTextNodes(cell);
+      }
+      continue;
+    }
+    const headingText = headingInnerText(line);
+    if (headingText !== undefined) {
+      flushParagraph();
+      headings += 1;
+      proseNodes += countInlineTextNodes(headingText);
+      continue;
+    }
+    if (line.startsWith("<Step ") && line.includes('title="')) {
+      flushParagraph();
+      proseNodes += 1;
+      continue;
+    }
+    if (line.startsWith("<") && line.endsWith(">")) {
+      flushParagraph();
+      continue;
+    }
+    const item = listItemPrefix.exec(line);
+    if (item?.[1] !== undefined) {
+      flushParagraph();
+      paragraph.push(item[1]);
+      continue;
+    }
+    paragraph.push(line);
+  }
+  flushParagraph();
+
+  return Math.round(
+    chromeTextNodes +
+      proseNodeCost * proseNodes +
+      headingOutlineCost * headings +
+      jsonTokenCost * jsonTokens +
+      bashTokenCost * bashTokens +
+      codeTokenCost * codeTokens +
+      plainCodeLineCost * plainLines,
+  );
+}
+
+export function tooManyTextNodes(file: string, page: string): Finding[] {
+  const estimate = estimatedVisibleTextNodes(page);
+  if (estimate <= textNodeBudget) return [];
+  return [{ file, line: 1, message: `estimated ${estimate} visible text nodes, over the ${textNodeBudget}-node budget; split or tighten the page` }];
+}
+
 const headingOrFence = /^( *)(`{3,}|~{3,})[^\n]*\n[^]*?^\1\2[ \t]*$|^(#{1,6})[ \t]+(.*)$/gmu;
 
 export function markdownHeadings(file: string, page: string): Finding[] {
@@ -152,7 +315,12 @@ export function findingsInRepository(root: string): { pages: number; findings: F
   const findings = files.flatMap((path) => {
     const file = relative(root, path);
     const page = readFileSync(path, "utf8");
-    return [...redirectLinks(file, page, redirects), ...oversizedPage(file, page), ...markdownHeadings(file, page)];
+    return [
+      ...redirectLinks(file, page, redirects),
+      ...oversizedPage(file, page),
+      ...tooManyTextNodes(file, page),
+      ...markdownHeadings(file, page),
+    ];
   });
   const intro = readFileSync(join(root, "introduction.mdx"), "utf8");
   const configFindings = [

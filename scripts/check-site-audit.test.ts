@@ -5,6 +5,7 @@ import {
   collapsedNavigationGroups,
   deepTabPages,
   estimatedHtmlBytes,
+  estimatedVisibleTextNodes,
   findingsInRepository,
   htmlBudget,
   literalParameterSources,
@@ -13,6 +14,8 @@ import {
   redirectLinks,
   redirectDestination,
   redirectLinksInConfig,
+  textNodeBudget,
+  tooManyTextNodes,
   type Redirect,
 } from "./check-site-audit";
 
@@ -89,6 +92,32 @@ test("flags a page over the HTML budget and passes one under it", () => {
   expect(oversizedPage("large.mdx", large)).toHaveLength(1);
 });
 
+test("flags a page over the visible text-node budget and counts only the first CodeGroup block", () => {
+  const jsonBlock = "```json\n" + '{ "key": "value" }\n'.repeat(200) + "```\n";
+  const grouped = [
+    "---",
+    'title: "Grouped"',
+    "---",
+    '<h2 noAnchor><span id="s">Section</span></h2>',
+    "Run `cmd` with **flag** and [docs](/guides/cli).",
+    "| Col | Val |",
+    "| --- | --- |",
+    "| `a` | `b` |",
+    "<CodeGroup>",
+    "```bash",
+    "echo ok",
+    "```",
+    jsonBlock,
+    "</CodeGroup>",
+  ].join("\n");
+  expect(estimatedVisibleTextNodes(grouped)).toBeLessThan(textNodeBudget);
+  expect(tooManyTextNodes("grouped.mdx", grouped)).toEqual([]);
+
+  const oversized = `${grouped}\n\n${jsonBlock}`;
+  expect(estimatedVisibleTextNodes(oversized)).toBeGreaterThan(textNodeBudget);
+  expect(tooManyTextNodes("oversized.mdx", oversized)).toHaveLength(1);
+});
+
 test("flags Markdown headings and skips code blocks and HTML headings", () => {
   const page = [
     "## Read logs",
@@ -125,7 +154,7 @@ test("flags collapsed navigation groups and secondary-tab pages without Markdown
   ]);
 });
 
-test("every page and docs.json link final URLs, stay under the HTML budget, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
+test("every page and docs.json link final URLs, stay under the HTML and text-node budgets, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
