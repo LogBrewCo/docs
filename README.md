@@ -161,6 +161,37 @@ bun scripts/check-layout.ts --base http://localhost:3000
 Leave out `--base` to check the live site. Add `--locales ar` or
 `--pages guides/` to check fewer pages.
 
+## API-to-MCP cross-link check
+
+`scripts/mcp-operation-map.json` maps the 40 hosted MCP tools to their matching
+REST endpoints in `reference/telemetry-api.mdx` and `reference/account-api.mdx`.
+The check verifies every MCP tool column in all 15 locales and rejects unknown,
+misplaced, or missing tool names:
+
+```bash
+bun test scripts/check-api-mcp-links.test.ts
+bun scripts/check-api-mcp-links.ts
+```
+
+Pass `--catalog <path-to-operations.json>` to verify the map against a local
+checkout of `LogBrewCo/mcp`.
+
+## Agent setup evals
+
+`evals/*.eval.yaml` defines per-page setup contracts for the top SDK guides and
+the cross-page SDK selection matrix (`evals/pick-an-sdk.eval.yaml`). The offline
+check verifies every documented package, install command, import, init symbol,
+environment variable, route, link, and verification command against the live
+pages:
+
+```bash
+bun test scripts/check-docs-evals.test.ts
+bun scripts/check-docs-evals.ts
+```
+
+To grade a live coding agent reading only the scoped pages, pass `--live` with
+either `--runner-cmd <command>` or `OPENAI_API_KEY` in the environment.
+
 ## License
 
 MIT for the documentation source. See [LICENSE](LICENSE). The LogBrew product
