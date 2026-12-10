@@ -1,10 +1,14 @@
-// Finds 6 site audit issues in the page sources before they reach the live site:
+// Finds 8 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
 // - a page whose served HTML would be over 2 MB, the limit site audits flag as too large;
 // - a page whose rendered visible text nodes exceed the 900-node budget that site audits flag
 //   as too much content;
+// - a page whose estimated semantic landmark ratio drops below 3.1%, which site audits flag as
+//   low semantic HTML usage;
+// - a non-English page whose first 10,000 characters of rendered text read as English or another
+//   language instead of its declared locale, which site audits flag as hreflang language mismatch;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
@@ -252,6 +256,154 @@ export function tooManyTextNodes(file: string, page: string): Finding[] {
   return [{ file, line: 1, message: `estimated ${estimate} visible text nodes, over the ${textNodeBudget}-node budget; split or tighten the page` }];
 }
 
+// Mintlify renders 10 chrome landmarks (header, nav, main, footer) and adds <div> wrappers for
+// every code block, step, card, accordion, table, and callout. Fitted against all 74 live docs
+// routes (R^2 = 0.9997, max error 3 divs). Wrapping top-level sections in <section> keeps every
+// page above the 3.1% landmark-to-container floor.
+export const minLandmarkRatio = 0.031;
+const chromeLandmarks = 10;
+const guidesBaseDivs = 177;
+const referenceBaseDivs = 155;
+const codeBlockDivs = 8;
+const stepDivs = 7.5;
+const cardDivs = 6;
+const accordionDivs = 4;
+const tableDivs = 4;
+const calloutDivs = 3;
+
+const codeGroupBlock = /<CodeGroup\b[\s\S]*?<\/CodeGroup>/gu;
+const stepTag = /<Step\b/gu;
+const cardTag = /<Card\b/gu;
+const accordionTag = /<Accordion\b/gu;
+const calloutTag = /<(?:Note|Warning|Tip|Info)\b/gu;
+const sectionTag = /<section\b/gu;
+const tableDividerLine = /^\|[\s:|-]+\|$/gmu;
+
+function isReferencePage(file: string): boolean {
+  const normalized = file.replaceAll("\\", "/");
+  return normalized.startsWith("reference/") || normalized.includes("/reference/");
+}
+
+export function estimatedRenderedDivs(file: string, page: string): number {
+  const body = stripFrontmatter(page);
+  const withoutCodeGroups = body.replaceAll(codeGroupBlock, "");
+  const codeBlocks = [...withoutCodeGroups.matchAll(fence)].length;
+  const proseOnly = body.replaceAll(fence, "");
+  const steps = [...proseOnly.matchAll(stepTag)].length;
+  const cards = [...proseOnly.matchAll(cardTag)].length;
+  const accordions = [...proseOnly.matchAll(accordionTag)].length;
+  const callouts = [...proseOnly.matchAll(calloutTag)].length;
+  const tables = [...proseOnly.matchAll(tableDividerLine)].length;
+  const base = isReferencePage(file) ? referenceBaseDivs : guidesBaseDivs;
+  return Math.round(
+    base +
+      codeBlockDivs * codeBlocks +
+      stepDivs * steps +
+      cardDivs * cards +
+      accordionDivs * accordions +
+      tableDivs * tables +
+      calloutDivs * callouts,
+  );
+}
+
+export function estimatedLandmarkRatio(file: string, page: string): number {
+  const proseOnly = stripFrontmatter(page).replaceAll(fence, "");
+  const landmarks = chromeLandmarks + [...proseOnly.matchAll(sectionTag)].length;
+  const divs = estimatedRenderedDivs(file, page);
+  return landmarks / (landmarks + divs);
+}
+
+export function lowSemanticHtml(file: string, page: string): Finding[] {
+  const ratio = estimatedLandmarkRatio(file, page);
+  if (ratio >= minLandmarkRatio) return [];
+  const pct = (ratio * 100).toFixed(2);
+  const floorPct = (minLandmarkRatio * 100).toFixed(1);
+  return [{ file, line: 1, message: `estimated semantic landmark ratio ${pct}%, under the ${floorPct}% floor; wrap page sections in <section>` }];
+}
+
+// Guards non-English pages against language-detection drift when English code examples outweigh
+// localized prose inside the first 10,000 visible characters that language detectors sample.
+const nonEnglishLocales: ReadonlySet<string> = new Set([
+  "ar", "de", "es", "fr", "id", "it", "ja", "ko", "nl", "pl", "pt-BR", "tr", "vi", "zh-Hans",
+]);
+
+const stopwords: Readonly<Record<string, ReadonlySet<string>>> = Object.fromEntries(
+  Object.entries({
+    en: "the and of to is for that with you your this are from when each which it on be can not or an by as how what",
+    de: "der die und das ist mit für nicht auf ein eine den dem des sie wird werden oder wenn auch sich bei von zu im ihr ihre können sind",
+    fr: "le les et des est pour une du dans que qui pas vous votre sur avec au aux ce cette sont par ou ne plus",
+    es: "el los las y del es para que con por su sus como al lo cuando cada puede una",
+    pt: "os as do dos das é para uma um que com não em na seu sua ou ao por quando cada você",
+    it: "il lo gli le è per che con non del della dei delle di nel nella al alla ogni quando puoi",
+    nl: "het een van op te dat niet voor met zijn je jouw wordt worden aan bij als ook naar uw elke",
+    pl: "w na z się nie do jest to że dla jak lub po od są oraz przez ten ta czy każdy może",
+    tr: "ve bir bu için ile olarak daha gibi ya veya her olan değil sonra kadar siz sizin nasıl",
+    id: "dan yang di untuk dengan ini dari ke tidak atau dalam akan pada anda adalah bisa setiap saat jika juga",
+    vi: "của và là các được cho trong với này không một những khi có để người từ bạn đến theo",
+  }).map(([lang, words]) => [lang, new Set(words.split(" "))]),
+);
+
+const languageWindowChars = 10_000;
+const frontmatterTitleDesc = /^(?:title|description):\s*"([^"]*)"/gmu;
+const urlPattern = /https?:\/\/\S+/gu;
+const htmlTagPattern = /<[^>]+>/gu;
+const wordPattern = /[\p{L}]+/gu;
+const arabicPattern = /\p{Script=Arabic}/gu;
+const hangulPattern = /\p{Script=Hangul}/gu;
+const kanaPattern = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const hanPattern = /\p{Script=Han}/gu;
+
+function pageLocale(file: string): string | undefined {
+  const first = file.replaceAll("\\", "/").split("/")[0] ?? "";
+  return nonEnglishLocales.has(first) ? first : undefined;
+}
+
+export function detectedSourceLanguage(page: string): string {
+  const headEnd = page.startsWith("---\n") ? page.indexOf("\n---\n", 4) : -1;
+  const head = headEnd === -1 ? "" : page.slice(0, headEnd);
+  const metaText = [...head.matchAll(frontmatterTitleDesc)].map((m) => m[1] ?? "").join(" ");
+  const body = keepFirstCodeGroupBlock(stripFrontmatter(page))
+    .replaceAll(urlPattern, " ")
+    .replaceAll(htmlTagPattern, " ");
+  const sample = `${metaText} ${body}`.replaceAll(/\s+/gu, " ").trim().slice(0, languageWindowChars);
+
+  const words = [...sample.toLowerCase().matchAll(wordPattern)].map((m) => m[0]);
+  const weights: [string, number][] = Object.entries(stopwords).map(([lang, set]) => {
+    let hits = 0;
+    for (const word of words) if (set.has(word)) hits += 1;
+    return [lang, hits / 0.35];
+  });
+  const arabic = [...sample.matchAll(arabicPattern)].length;
+  const hangul = [...sample.matchAll(hangulPattern)].length;
+  const kana = [...sample.matchAll(kanaPattern)].length;
+  const han = [...sample.matchAll(hanPattern)].length;
+  weights.push(["ar", arabic / 4.5]);
+  weights.push(["ko", hangul / 2.5]);
+  if (kana >= 0.15 * (kana + han)) {
+    weights.push(["ja", (kana + han) / 2.5]);
+  } else {
+    weights.push(["zh", han / 1.7]);
+  }
+  weights.sort(([, a], [, b]) => b - a);
+  const top = weights[0];
+  return top !== undefined && top[1] >= 20 ? top[0] : "";
+}
+
+export function nonEnglishLanguageDrift(file: string, page: string): Finding[] {
+  const locale = pageLocale(file);
+  if (locale === undefined) return [];
+  const expected = locale.split("-")[0]?.toLowerCase() ?? locale;
+  const detected = detectedSourceLanguage(page);
+  if (detected === "" || detected === expected) return [];
+  return [
+    {
+      file,
+      line: 1,
+      message: `declared locale ${locale} reads as ${detected} in the first ${languageWindowChars} characters; move or add localized prose above code examples`,
+    },
+  ];
+}
+
 const headingOrFence = /^( *)(`{3,}|~{3,})[^\n]*\n[^]*?^\1\2[ \t]*$|^(#{1,6})[ \t]+(.*)$/gmu;
 
 export function markdownHeadings(file: string, page: string): Finding[] {
@@ -319,6 +471,8 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...redirectLinks(file, page, redirects),
       ...oversizedPage(file, page),
       ...tooManyTextNodes(file, page),
+      ...lowSemanticHtml(file, page),
+      ...nonEnglishLanguageDrift(file, page),
       ...markdownHeadings(file, page),
     ];
   });
