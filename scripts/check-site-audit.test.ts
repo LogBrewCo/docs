@@ -4,12 +4,17 @@ import { join } from "node:path";
 import {
   collapsedNavigationGroups,
   deepTabPages,
+  detectedSourceLanguage,
   estimatedHtmlBytes,
+  estimatedLandmarkRatio,
   estimatedVisibleTextNodes,
   findingsInRepository,
   htmlBudget,
   literalParameterSources,
+  lowSemanticHtml,
   markdownHeadings,
+  minLandmarkRatio,
+  nonEnglishLanguageDrift,
   oversizedPage,
   redirectLinks,
   redirectDestination,
@@ -154,7 +159,47 @@ test("flags collapsed navigation groups and secondary-tab pages without Markdown
   ]);
 });
 
-test("every page and docs.json link final URLs, stay under the HTML and text-node budgets, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
+test("flags a code-heavy page below the semantic landmark ratio floor and passes when wrapped in section tags", () => {
+  const block = "```bash\necho ok\n```\n\n";
+  const bare = "---\ntitle: \"CLI\"\n---\n\n" + block.repeat(25);
+  expect(estimatedLandmarkRatio("guides/cli.mdx", bare)).toBeLessThan(minLandmarkRatio);
+  expect(lowSemanticHtml("guides/cli.mdx", bare)).toHaveLength(1);
+
+  const wrapped = "---\ntitle: \"CLI\"\n---\n\n" + `<section>\n\n${block.repeat(5)}</section>\n\n`.repeat(5);
+  expect(estimatedLandmarkRatio("guides/cli.mdx", wrapped)).toBeGreaterThanOrEqual(minLandmarkRatio);
+  expect(lowSemanticHtml("guides/cli.mdx", wrapped)).toEqual([]);
+});
+
+test("flags a non-English page whose first 10,000 characters read as English and passes localized prose", () => {
+  const englishHeavy = [
+    "---",
+    'title: "Beispiele"',
+    'description: "Antworten"',
+    "---",
+    "```json",
+    '{ "error": "The request failed and the server can not accept this payload from the client when the key is not valid for that project or environment." }',
+    '{ "next": "Check the query parameters and retry the request with the correct token for your account when you are ready to send the batch again." }',
+    "```",
+  ].join("\n");
+  expect(detectedSourceLanguage(englishHeavy)).toBe("en");
+  expect(nonEnglishLanguageDrift("de/reference/sample.mdx", englishHeavy)).toHaveLength(1);
+  expect(nonEnglishLanguageDrift("reference/sample.mdx", englishHeavy)).toEqual([]);
+
+  const germanProse = [
+    "---",
+    'title: "Beispiele für Fehler"',
+    'description: "Antworten der API für den Client."',
+    "---",
+    "Jede Antwort der API liefert ein einheitliches Objekt mit einer Meldung und einem Code für den Client. Prüfen Sie den Code und das Ziel, wenn eine Anfrage nicht angenommen wird oder das Limit erreicht ist. Mit den Angaben aus dem Protokoll können Sie den Fehler schnell finden und beheben.",
+    "```json",
+    '{ "code": "validation_failed" }',
+    "```",
+  ].join("\n");
+  expect(detectedSourceLanguage(germanProse)).toBe("de");
+  expect(nonEnglishLanguageDrift("de/reference/sample.mdx", germanProse)).toEqual([]);
+});
+
+test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks and locale language, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
