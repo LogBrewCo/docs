@@ -148,9 +148,9 @@ Arabic pages mirrored from the start.
 
 The layout check opens every page in every language at 320, 390, 768, and
 1440 px wide. It fails when a page scrolls sideways, when a control is smaller
-than 44 x 44 px and has no free space around it, or when an Arabic page does
-not mirror its English page. Run it after a change to `style.css`, a script,
-or `docs.json`:
+than 44 x 44 px and has no free space around it, when 2 paragraphs run
+together on one line, or when an Arabic page does not mirror its English page.
+Run it after a change to `style.css`, a script, or `docs.json`:
 
 ```bash
 bun install
