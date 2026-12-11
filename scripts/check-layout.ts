@@ -1,6 +1,6 @@
 // Opens every page in the docs navigation, in every locale, at phone, tablet, and desktop widths,
-// and fails when a page scrolls sideways, a control is too small to hit, or an Arabic page does not
-// mirror its English page.
+// and fails when a page scrolls sideways, a control is too small to hit, 2 paragraphs run together
+// on one line, or an Arabic page does not mirror its English page.
 //
 //   bun install && bunx playwright install chromium
 //   bun scripts/check-layout.ts [--base URL] [--locales en,ar] [--pages guides/] [--json FILE]
@@ -36,7 +36,12 @@ const jobs = (docs.navigation.languages as { language: string }[])
   .flatMap((locale) => pagesOf(locale as Nav).map((page) => ({ locale: locale.language, page })))
   .filter(({ page }) => !pageFilter || page.includes(pageFilter));
 
-type Finding = { page: string; width: number; kind: "sideways scroll" | "small target" | "not mirrored" | "not loaded"; detail: string };
+type Finding = {
+  page: string;
+  width: number;
+  kind: "sideways scroll" | "small target" | "merged paragraphs" | "not mirrored" | "not loaded";
+  detail: string;
+};
 
 // Runs in the page. Returns one line per problem at the current viewport width.
 const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
@@ -101,8 +106,23 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
     }
   });
 
+  // Mintlify writes a paragraph as a span. A paragraph that stays inline joins the next paragraph
+  // with no space between the 2 sentences.
+  const paragraphs = [...document.querySelectorAll('#content-area span[data-as="p"]')].filter(shown);
+  const merged = paragraphs.find(
+    (el) => getComputedStyle(el).display === "inline" && el.nextElementSibling?.matches('span[data-as="p"]') && shown(el.nextElementSibling),
+  );
+  if (merged) problems.push({ kind: "merged paragraphs", detail: `"${merged.textContent?.trim().slice(-30)}" joins the next paragraph` });
+
   if (rtl) {
     if (getComputedStyle(document.body).direction !== "rtl") problems.push({ kind: "not mirrored", detail: "text direction is ltr" });
+    // A list bullet stands before its item, so it is on the right.
+    const item = [...document.querySelectorAll("#content-area .prose ul > li")].find(
+      (el) => shown(el) && getComputedStyle(el, "::before").content !== "none",
+    );
+    const bullet = item && getComputedStyle(item, "::before");
+    if (item && bullet && parseFloat(bullet.right) > parseFloat(bullet.left))
+      problems.push({ kind: "not mirrored", detail: `list bullet is on the left of ${name(item)}` });
     // A logo keeps its own form: the mug stays on the left of the name.
     const mark = [...document.querySelectorAll("a > img.nav-logo")].find(shown);
     const logo = mark?.parentElement?.getBoundingClientRect();
