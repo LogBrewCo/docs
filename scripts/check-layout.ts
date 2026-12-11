@@ -142,6 +142,14 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
     const markBox = mark?.getBoundingClientRect();
     if (logo && markBox && markBox.left + markBox.width / 2 > logo.left + logo.width / 2)
       problems.push({ kind: "not mirrored", detail: "logo mug is on the right of the name" });
+    // The search shortcut reads left to right. Its key stands on the left of its letter.
+    const keys = [...(document.querySelector('#search-bar-entry [data-search-item="trigger-hint"]')?.childNodes ?? [])].map((key) => {
+      const range = document.createRange();
+      range.selectNodeContents(key);
+      return range.getBoundingClientRect();
+    });
+    if (keys.length > 1 && keys.at(-1)!.width > 0 && keys[0].left > keys.at(-1)!.left)
+      problems.push({ kind: "not mirrored", detail: "search shortcut letter is on the left of its key" });
   }
   return problems;
 };
