@@ -1,6 +1,7 @@
 // Opens every page in the docs navigation, in every locale, at phone, tablet, and desktop widths,
 // and fails when a page scrolls sideways, a control is too small to hit, 2 paragraphs run together
-// on one line, or an Arabic page does not mirror its English page.
+// on one line, a code panel hides the end of a line, or an Arabic page does not mirror its English
+// page.
 //
 //   bun install && bunx playwright install chromium
 //   bun scripts/check-layout.ts [--base URL] [--locales en,ar] [--pages guides/] [--json FILE]
@@ -39,7 +40,7 @@ const jobs = (docs.navigation.languages as { language: string }[])
 type Finding = {
   page: string;
   width: number;
-  kind: "sideways scroll" | "small target" | "merged paragraphs" | "not mirrored" | "not loaded";
+  kind: "sideways scroll" | "small target" | "merged paragraphs" | "hidden code" | "not mirrored" | "not loaded";
   detail: string;
 };
 
@@ -113,6 +114,16 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
     (el) => getComputedStyle(el).display === "inline" && el.nextElementSibling?.matches('span[data-as="p"]') && shown(el.nextElementSibling),
   );
   if (merged) problems.push({ kind: "merged paragraphs", detail: `"${merged.textContent?.trim().slice(-30)}" joins the next paragraph` });
+
+  // A code line longer than its panel passes the right edge of the code. The panel must scroll that far.
+  for (const panel of document.querySelectorAll('#content-area [data-component-part="scroll-area-viewport"]:has(pre)')) {
+    const code = panel.querySelector("pre") as Element;
+    const rest = panel.scrollLeft;
+    panel.scrollLeft = panel.scrollWidth;
+    const past = Math.round(code.getBoundingClientRect().left + code.scrollWidth - panel.getBoundingClientRect().right);
+    panel.scrollLeft = rest;
+    if (shown(panel) && past > 1) problems.push({ kind: "hidden code", detail: `${past}px out of reach in ${name(code)}` });
+  }
 
   if (rtl) {
     if (getComputedStyle(document.body).direction !== "rtl") problems.push({ kind: "not mirrored", detail: "text direction is ltr" });
