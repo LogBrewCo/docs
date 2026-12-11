@@ -107,12 +107,14 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
     }
   });
 
-  // Mintlify writes a paragraph as a span. A paragraph that stays inline joins the next paragraph
-  // with no space between the 2 sentences.
+  // Mintlify writes a paragraph as a span. 2 paragraphs that both stay inline stand on one line
+  // with no space between the 2 sentences. A block paragraph after an inline one starts a new line.
   const paragraphs = [...document.querySelectorAll('#content-area span[data-as="p"]')].filter(shown);
-  const merged = paragraphs.find(
-    (el) => getComputedStyle(el).display === "inline" && el.nextElementSibling?.matches('span[data-as="p"]') && shown(el.nextElementSibling),
-  );
+  const inline = (el: Element) => getComputedStyle(el).display === "inline";
+  const merged = paragraphs.find((el) => {
+    const next = el.nextElementSibling;
+    return inline(el) && !!next?.matches('span[data-as="p"]') && shown(next) && inline(next);
+  });
   if (merged) problems.push({ kind: "merged paragraphs", detail: `"${merged.textContent?.trim().slice(-30)}" joins the next paragraph` });
 
   // A code line longer than its panel passes the right edge of the code. The panel must scroll that far.
