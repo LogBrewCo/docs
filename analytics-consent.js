@@ -155,6 +155,7 @@
     banner?.remove();
     banner = null;
     document.body.style.removeProperty("padding-bottom");
+    document.documentElement.style.removeProperty("--lb-consent-space");
     opener?.focus();
     opener = null;
   };
@@ -182,7 +183,8 @@
   };
 
   // The banner sits at the bottom of the window. The page gets room below its footer for it, so
-  // every line of the page can still scroll into view above it.
+  // every line of the page can still scroll into view above it, and `scroll-padding-bottom` keeps a
+  // focused link or a copy control above the banner on a phone.
   const openBanner = () => {
     if (banner) return;
     const locale = localeOf(location.pathname);
@@ -201,7 +203,10 @@
     banner.append(text, actions);
     document.body.prepend(banner);
     new ResizeObserver(() => {
-      if (banner) document.body.style.paddingBottom = `${banner.offsetHeight + 16}px`;
+      if (!banner) return;
+      const space = `${banner.offsetHeight + 16}px`;
+      document.body.style.paddingBottom = space;
+      document.documentElement.style.setProperty("--lb-consent-space", space);
     }).observe(banner);
   };
 
