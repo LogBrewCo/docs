@@ -40,13 +40,6 @@ test("passes plain sentences and the literal uses of a flagged word", () => {
   }
 });
 
-test("runs a translation's own slop words only on that locale", () => {
-  expect(hitsInText("Jornadas da sessão.", "pt-BR")).toHaveLength(1);
-  expect(hitsInText("Jornadas da sessão.", "es")).toHaveLength(0);
-  expect(hitsInText("oturum yolculukları", "tr")).toHaveLength(1);
-  expect(hitsInText("Le SDK utilise la clé.", "fr")).toHaveLength(0);
-});
-
 test("reads titles and prose and skips code, links, and attributes", () => {
   const page = [
     "---",
@@ -80,7 +73,9 @@ test("checks each navigation language with its own table", () => {
       navigation: {
         languages: [
           { language: "en", tabs: [{ tab: "Guides", groups: [{ group: "Your journey", pages: ["seamless"] }] }] },
-          { language: "pt-BR", tabs: [{ tab: "Jornada", groups: [{ group: "Seamless", pages: [] }] }] },
+          { language: "pt-BR", tabs: [{ tab: "Jornadas da sessão.", groups: [{ group: "Seamless", pages: [] }] }] },
+          { language: "tr", tabs: [{ tab: "oturum yolculukları", groups: [] }] },
+          { language: "fr", tabs: [{ tab: "Le SDK utilise la clé.", groups: [{ group: "Jornadas da sessão.", pages: [] }] }] },
         ],
       },
     },
@@ -90,6 +85,7 @@ test("checks each navigation language with its own table", () => {
   expect(hitsInNavigation(raw).map(({ line, locale, text }) => [line, locale, text])).toEqual([
     [2, "en", "seamless"],
     [12, "en", "journey"],
-    [25, "pt-BR", "Jornada"],
+    [25, "pt-BR", "Jornadas"],
+    [39, "tr", "yolculukları"],
   ]);
 });

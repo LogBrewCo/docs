@@ -52,63 +52,64 @@ const codeValue = fc.oneof(
   fc.string({ unit: "binary" }),
 );
 
-test("keeps every character of the value, so a copy, a search, and a screen reader read it unchanged", () => {
-  fc.assert(fc.property(codeValue, (value) => textOf(render(value)) === value), { numRuns: 2000 });
-});
-
-test("breaks only before a slash, a dot, an underscore, or an opening brace, or inside a camelCase name", () => {
-  fc.assert(
-    fc.property(codeValue, (value) =>
-      breakOffsets(render(value)).every((at) => {
-        const [before, after] = [value[at - 1] ?? "", value[at] ?? ""];
-        return (/[/._{]/.test(after) && !/[/._{]/.test(before)) || (/[a-z0-9]/.test(before) && /[A-Z]/.test(after));
-      }),
-    ),
-    { numRuns: 2000 },
-  );
-});
-
-test("never breaks inside a placeholder in braces", () => {
+test("keeps every character unchanged, breaks only at valid boundaries outside placeholders, and keeps opening quotes attached", () => {
   fc.assert(
     fc.property(codeValue, (value) => {
-      const breaks = breakOffsets(render(value));
-      return [...value.matchAll(/\{[^{}]*\}/g)].every(
+      const pieces = render(value);
+      if (textOf(pieces) !== value) return false;
+      const breaks = breakOffsets(pieces);
+      const validBoundaries = breaks.every((at) => {
+        const [before, after] = [value[at - 1] ?? "", value[at] ?? ""];
+        return (/[/._{]/.test(after) && !/[/._{]/.test(before)) || (/[a-z0-9]/.test(before) && /[A-Z]/.test(after));
+      });
+      if (!validBoundaries) return false;
+      const outsidePlaceholders = [...value.matchAll(/\{[^{}]*\}/g)].every(
         ({ index, 0: placeholder }) => !breaks.some((at) => at > index && at < index + placeholder.length),
       );
+      if (!outsidePlaceholders) return false;
+      return pieces
+        .filter((piece) => piece.kind === "nowrap")
+        .every((piece) => "text" in piece && /^"\S$/.test(piece.text));
     }),
     { numRuns: 2000 },
   );
-  expect(render('{a_ "}')).toEqual([
-    { kind: "text", text: "{a_ " },
-    { kind: "nowrap", text: '"}' },
-  ]);
 });
 
-test("keeps an opening quote on the same line as the character after it", () => {
-  fc.assert(
-    fc.property(codeValue, (value) =>
-      render(value)
-        .filter((piece) => piece.kind === "nowrap")
-        .every((piece) => "text" in piece && /^"\S$/.test(piece.text)),
-    ),
-    { numRuns: 2000 },
-  );
-  expect(render('run "logbrew.read"')).toEqual([
-    { kind: "text", text: "run " },
-    { kind: "nowrap", text: '"l' },
-    { kind: "text", text: "ogbrew" },
-    { kind: "break" },
-    { kind: "text", text: ".read\"" },
-  ]);
-  expect(render("/v1/issues/{issue_id}/eventCount")).toEqual([
-    { kind: "text", text: "/v1" },
-    { kind: "break" },
-    { kind: "text", text: "/issues" },
-    { kind: "break" },
-    { kind: "text", text: "/{issue_id}" },
-    { kind: "break" },
-    { kind: "text", text: "/event" },
-    { kind: "break" },
-    { kind: "text", text: "Count" },
-  ]);
+test("inserts breaks and nowrap spans for quotes, placeholders, paths, and camelCase", () => {
+  const cases: readonly [string, readonly Piece[]][] = [
+    [
+      '{a_ "}',
+      [
+        { kind: "text", text: "{a_ " },
+        { kind: "nowrap", text: '"}' },
+      ],
+    ],
+    [
+      'run "logbrew.read"',
+      [
+        { kind: "text", text: "run " },
+        { kind: "nowrap", text: '"l' },
+        { kind: "text", text: "ogbrew" },
+        { kind: "break" },
+        { kind: "text", text: '.read"' },
+      ],
+    ],
+    [
+      "/v1/issues/{issue_id}/eventCount",
+      [
+        { kind: "text", text: "/v1" },
+        { kind: "break" },
+        { kind: "text", text: "/issues" },
+        { kind: "break" },
+        { kind: "text", text: "/{issue_id}" },
+        { kind: "break" },
+        { kind: "text", text: "/event" },
+        { kind: "break" },
+        { kind: "text", text: "Count" },
+      ],
+    ],
+  ];
+  for (const [input, expected] of cases) {
+    expect(render(input)).toEqual([...expected]);
+  }
 });

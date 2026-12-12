@@ -64,19 +64,16 @@ class SelectionTest(unittest.TestCase):
 
 
 class RequestTest(unittest.TestCase):
-    def test_body(self):
-        [body] = indexnow.build_requests([f"{SITE}/quickstart"], KEY)
-        self.assertEqual(json.loads(body), {
+    def test_builds_bodies_of_at_most_10000_urls(self):
+        urls = [f"{SITE}/p{n}" for n in range(indexnow.MAX_URLS + 1)]
+        first, second = [json.loads(body) for body in indexnow.build_requests(urls, KEY)]
+        self.assertEqual(len(first["urlList"]), 10_000)
+        self.assertEqual(second, {
             "host": "docs.logbrew.co",
             "key": KEY,
             "keyLocation": f"{SITE}/{KEY}.json",
-            "urlList": [f"{SITE}/quickstart"],
+            "urlList": [f"{SITE}/p{indexnow.MAX_URLS}"],
         })
-
-    def test_at_most_10000_urls_per_request(self):
-        urls = [f"{SITE}/p{n}" for n in range(indexnow.MAX_URLS + 1)]
-        sizes = [len(json.loads(body)["urlList"]) for body in indexnow.build_requests(urls, KEY)]
-        self.assertEqual(sizes, [10_000, 1])
 
 
 def run_submit(*replies):
@@ -120,17 +117,13 @@ def run_everywhere(bodies, replies):
 
 
 class EndpointTest(unittest.TestCase):
-    def test_every_endpoint_gets_the_same_bodies(self):
-        results, sent, waits = run_everywhere([b"first", b"second"], {})
-        self.assertEqual(sent, {INDEXNOW: [b"first", b"second"], NAVER: [b"first", b"second"]})
-        self.assertEqual(results, {INDEXNOW: (True, 202, 1, ""), NAVER: (True, 202, 1, "")})
-        self.assertEqual(waits, [])
-
-    def test_a_failing_endpoint_keeps_the_other_result(self):
-        results, sent, _ = run_everywhere([b"first", b"second"], {NAVER: [(429, "", "busy")] * 3})
+    def test_every_endpoint_gets_the_same_bodies_and_failures_stay_isolated(self):
+        replies = {NAVER: [(202, "", ""), (429, "", "busy"), (429, "", "busy"), (429, "", "busy")]}
+        results, sent, waits = run_everywhere([b"first", b"second", b"third"], replies)
         self.assertEqual(results, {INDEXNOW: (True, 202, 1, ""), NAVER: (False, 429, 3, "busy")})
-        self.assertEqual(sent[INDEXNOW], [b"first", b"second"])
-        self.assertEqual(sent[NAVER], [b"first"] * 3)
+        self.assertEqual(sent[INDEXNOW], [b"first", b"second", b"third"])
+        self.assertEqual(sent[NAVER], [b"first", b"second", b"second", b"second"])
+        self.assertEqual(waits, [10, 30])
 
 
 class LiveTest(unittest.TestCase):
