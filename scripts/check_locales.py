@@ -5,8 +5,8 @@ A translated page lives at <locale>/<page>.mdx and translates <page>.mdx.
 The check fails when a locale misses or adds a page, or when a page changes
 code blocks, inline code, links, anchors, components, frontmatter keys, or
 navigation, or when it names the old `otlphttp` Collector exporter outside the
-note for Collectors before 0.144.0. It also fails any page in any locale whose
-title is longer than 60 characters. Run it with no arguments for every locale,
+note for Collectors before 0.144.0. It also checks for titles over 60 characters
+and paragraphs that run into tables. Run it with no arguments for every locale,
 or name locales.
 """
 
@@ -75,11 +75,13 @@ def localize(link, locale):
     return link
 
 
-def check_exporter_name(where, page, errors):
+def check_content(where, page, errors):
     old, new, since = EXPORTER_RENAME
     if any(old in fence for fence in page["fences"]):
         errors.append(f"{where}: a code block uses `{old}`; use `{new}`")
     for paragraph in page["paragraphs"]:
+        if re.search(r"^\|.*\|[ \t]*\n\w[^|\n]*$", paragraph, re.M):
+            errors.append(f"{where}: add a blank line after the table so the next paragraph is not a row")
         if old in paragraph and not (new in paragraph and since in paragraph):
             errors.append(f"{where}: `{old}` outside the note for Collectors before {since}; use `{new}`")
 
@@ -88,7 +90,7 @@ def check_page(page, locale, errors):
     source, target = ROOT / f"{page}.mdx", ROOT / locale / f"{page}.mdx"
     en, tr = parse(source), parse(target)
     where = f"{locale}/{page}.mdx"
-    check_exporter_name(where, tr, errors)
+    check_content(where, tr, errors)
     if set(en["meta"]) != set(tr["meta"]):
         errors.append(f"{where}: frontmatter keys differ from English")
     if any(not value for value in tr["meta"].values()):
@@ -131,7 +133,7 @@ def main(selected):
     english = pages(languages.get("en", nav))
     english_pages = [value for kind, value in english if kind == "page"]
     for page in english_pages:
-        check_exporter_name(f"{page}.mdx", parse(ROOT / f"{page}.mdx"), errors)
+        check_content(f"{page}.mdx", parse(ROOT / f"{page}.mdx"), errors)
     for locale in selected or LOCALES:
         folder = ROOT / locale
         if not folder.is_dir() and locale not in languages:
