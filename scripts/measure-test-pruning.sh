@@ -5,14 +5,16 @@
 #
 # Run the script on the base commit and on the changed commit, then compare
 # the two outputs:
-#   summary.txt         test counts, wall times and their median, and line
-#                       coverage of the scripts under test
-#   python-arcs.txt     each covered line and branch arc of scripts/indexnow.py
-#   python-mutants.txt  each mutant of scripts/indexnow.py: killed or survived
-#   ts-lines.txt        each covered line of scripts/check-site-audit.ts
-#   ts-mutants.txt      each Stryker mutant of scripts/check-site-audit.ts
-#   css-mutants.txt     each style.css font mutant and the font swap cases that
-#                       fail on it
+#   summary.txt            test counts, wall times and their median, and line
+#                          coverage of the scripts under test
+#   python-arcs.txt        each covered line and branch arc of scripts/indexnow.py
+#   python-mutants.txt     each mutant of scripts/indexnow.py: killed or survived
+#   ts-lines.txt           each covered line of the TypeScript scripts under test
+#   ts-mutants.txt         each Stryker mutant of scripts/check-site-audit.ts (HTML budget)
+#   copy-slop-mutants.txt  each Stryker mutant of scripts/check-copy-slop.ts
+#   table-breaks-mutants.txt each Stryker mutant of table-code-breaks.js
+#   css-mutants.txt        each style.css font mutant and the font swap cases that
+#                          fail on it
 # A deletion is safe when the arcs, lines, and killed mutants are the same.
 #
 # Environment: RUNS (timed runs, default 3), MAX_LOAD (a timed run waits until
@@ -136,26 +138,31 @@ for index in range(count):
 report.write_text("".join(lines))
 EOF
 
-# Line coverage and Stryker mutants of scripts/check-site-audit.ts.
+# Line coverage of the TypeScript scripts under test, and Stryker mutants for
+# each script whose tests were pruned.
 bun test --coverage --coverage-reporter=lcov --coverage-dir="$work/lcov" \
-  scripts/check-site-audit.test.ts >/dev/null 2>&1
-awk '/^SF:/ { file = substr($0, 4) } file ~ /scripts\/check-site-audit\.ts$/ && /^DA:/ {
-  split(substr($0, 4), d, ","); if (d[2] > 0) print "check-site-audit.ts:" d[1] }' \
-  "$work/lcov/lcov.info" | sort -t: -k2 -n >"$out/ts-lines.txt"
-copy "$work/stryker"
-cat >"$work/stryker/stryker.config.json" <<EOF
+  scripts/ >/dev/null 2>&1
+awk '/^SF:/ { file = substr($0, 4); name = file; sub(/^.*scripts\//, "", name) } file ~ /scripts\/(check-site-audit|check-copy-slop|check-api-mcp-links|check-docs-evals)\.ts$/ && /^DA:/ {
+  split(substr($0, 4), d, ","); if (d[2] > 0) print name ":" d[1] }' \
+  "$work/lcov/lcov.info" | sort -t: -k1,1 -k2,2n >"$out/ts-lines.txt"
+
+run_stryker() {
+  local name="$1" mutate="$2" test_cmd="$3" output="$4"
+  copy "$work/stryker-$name"
+  cat >"$work/stryker-$name/stryker.config.json" <<EOF
 {
-  "mutate": ["scripts/check-site-audit.ts"],
+  "mutate": ["$mutate"],
   "testRunner": "command",
-  "commandRunner": { "command": "bun test scripts/check-site-audit.test.ts" },
+  "commandRunner": { "command": "$test_cmd" },
   "reporters": ["json"],
-  "jsonReporter": { "fileName": "$work/stryker.json" },
-  "concurrency": 4,
+  "jsonReporter": { "fileName": "$work/stryker-$name.json" },
+  "concurrency": 2,
+  "timeoutMS": 15000,
   "cleanTempDir": "always"
 }
 EOF
-(cd "$work/stryker" && bunx @stryker-mutator/core@10.1.1 run stryker.config.json >"$work/stryker.log" 2>&1)
-python3 -I - "$work/stryker.json" "$out/ts-mutants.txt" <<'EOF'
+  (cd "$work/stryker-$name" && bunx @stryker-mutator/core@10.1.1 run stryker.config.json >"$work/stryker-$name.log" 2>&1)
+  python3 -I - "$work/stryker-$name.json" "$output" <<'EOF'
 import json, sys
 report = json.load(open(sys.argv[1]))
 rows = []
@@ -166,6 +173,11 @@ for file in report["files"].values():
         rows.append(f"{state}\tline {at['line']}:{at['column']}\t{m['mutatorName']}\t{m.get('replacement', '')}\n")
 open(sys.argv[2], "w").write("".join(sorted(rows, key=lambda r: r.split("\t")[1:])))
 EOF
+}
+
+run_stryker site-audit "scripts/check-site-audit.ts:79-96" "bun test scripts/check-site-audit.test.ts" "$out/ts-mutants.txt"
+run_stryker copy-slop "scripts/check-copy-slop.ts" "bun test scripts/check-copy-slop.test.ts" "$out/copy-slop-mutants.txt"
+run_stryker table-breaks "table-code-breaks.js" "bun test scripts/table-code-breaks.test.ts" "$out/table-breaks-mutants.txt"
 
 # style.css font mutants: each one breaks one rule that keeps text in place when
 # Outfit arrives late; the font swap cases that fail on it are listed.
@@ -194,8 +206,8 @@ done
   printf 'bun tests: %s, python tests: %s\n' "$bun_tests" "$python_tests"
   printf 'wall seconds: %s (median %s)\n' "${times[*]}" "$median"
   cat "$work/python-coverage.txt"
-  printf 'check-site-audit.ts covered lines: %s\n' "$(wc -l <"$out/ts-lines.txt" | tr -d ' ')"
-  for file in python-mutants ts-mutants css-mutants; do
+  printf 'TypeScript scripts covered lines: %s\n' "$(wc -l <"$out/ts-lines.txt" | tr -d ' ')"
+  for file in python-mutants ts-mutants copy-slop-mutants table-breaks-mutants css-mutants; do
     printf '%s: %s killed of %s\n' "$file" "$(grep -c '^killed' "$out/$file.txt" || true)" "$(wc -l <"$out/$file.txt" | tr -d ' ')"
   done
 } >"$out/summary.txt"

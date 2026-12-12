@@ -81,13 +81,6 @@ test("every retired URL redirects to a page that exists", () => {
   expect(missing).toEqual([]);
 });
 
-test("estimates served HTML from code and prose bytes", () => {
-  const code = "```json\n" + '{ "a": 1 }\n'.repeat(1000) + "```\n";
-  const prose = "Read the response.\n";
-  expect(estimatedHtmlBytes(prose)).toBeLessThan(estimatedHtmlBytes(prose + code));
-  expect(estimatedHtmlBytes(prose + code) - estimatedHtmlBytes(prose)).toBeGreaterThan(30 * 11_000);
-});
-
 test("flags a page over the HTML budget and passes one under it", () => {
   const block = "```json\n" + '{ "key": "value" }\n'.repeat(500) + "```\n\n";
   const small = "# Page\n\n" + block;
