@@ -151,10 +151,16 @@
   let banner = null;
   let opener = null;
 
+  const reserveSpace = () => {
+    document.documentElement.style.setProperty("--lb-consent-space", `${banner.offsetHeight + 8}px`);
+  };
+  const bannerSize = new ResizeObserver(reserveSpace);
+
   const closeBanner = () => {
+    bannerSize.disconnect();
     banner?.remove();
     banner = null;
-    document.body.style.removeProperty("padding-bottom");
+    document.documentElement.style.removeProperty("--lb-consent-space");
     opener?.focus();
     opener = null;
   };
@@ -200,16 +206,20 @@
     actions.append(button(copy.reject, "denied"), button(copy.accept, "granted"));
     banner.append(text, actions);
     document.body.prepend(banner);
-    new ResizeObserver(() => {
-      if (banner) document.body.style.paddingBottom = `${banner.offsetHeight + 16}px`;
-    }).observe(banner);
+    reserveSpace();
+    bannerSize.observe(banner);
   };
 
-  // Cookie Settings in the footer. The docs render the footer again on page changes, so it is
-  // added back whenever it is missing.
+  // Mintlify updates the page copy label after the clipboard operation completes.
+  // Code snippets already have their own status region.
   let pending = false;
-  const addSettingsButton = () => {
+  const prepareControls = () => {
     pending = false;
+    document.querySelectorAll("#page-context-menu-button:not([aria-live])").forEach((button) => {
+      button.setAttribute("aria-live", "polite");
+    });
+
+    // The docs replace the footer on page changes. Restore Cookie Settings if it is missing.
     const footer = document.getElementById("footer");
     if (!footer) return;
     const label = COPY[localeOf(location.pathname)].settings;
@@ -236,9 +246,9 @@
   new MutationObserver(() => {
     if (pending) return;
     pending = true;
-    requestAnimationFrame(addSettingsButton);
+    requestAnimationFrame(prepareControls);
   }).observe(document.body, { childList: true, subtree: true });
-  addSettingsButton();
+  prepareControls();
 
   const choice = savedChoice();
   if (choice === "granted") start();
