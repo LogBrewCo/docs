@@ -84,10 +84,11 @@ const codeByteCost = 36;
 const proseByteCost = 4.5;
 const fence = /^( *)(`{3,}|~{3,})[^\n]*\n([^]*?)^\1\2[ \t]*$/gmu;
 
+const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+
 export function estimatedHtmlBytes(page: string): number {
-  const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
-  const code = [...page.matchAll(fence)].reduce((sum, match) => sum + bytes(match[3] ?? ""), 0);
-  return Math.round(baseBytes + codeByteCost * code + proseByteCost * (bytes(page) - code));
+  const code = [...page.matchAll(fence)].reduce((sum, match) => sum + utf8Bytes(match[3] ?? ""), 0);
+  return Math.round(baseBytes + codeByteCost * code + proseByteCost * (utf8Bytes(page) - code));
 }
 
 export function oversizedPage(file: string, page: string): Finding[] {
@@ -111,7 +112,7 @@ const plainCodeLineCost = 0.969;
 
 const fencedWithLang = /^( *)(`{3,}|~{3,})([^\n]*)\n([^]*?)^\1\2[ \t]*$/gmu;
 const inlineMarkup = /`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\)/gu;
-const jsonToken = /"[^"\n]*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?|[{}\[\]:,]/gu;
+const jsonToken = /"[^"\n]*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?|[{}[\]:,]/gu;
 const bashToken = /"[^"\n]*"|'[^'\n]*'|\\\n?|\S+/gu;
 const codeToken = /"|'|\$[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|->|=>|::|[{}()[\].,:;=<>/+-]/gu;
 const tableSeparatorCell = /^:?-{3,}:?$/u;
@@ -486,10 +487,69 @@ export function collapsedNavigationGroups(raw: string): Finding[] {
 export type NavNode = string | { readonly pages?: readonly NavNode[]; readonly groups?: readonly NavNode[] };
 export type LanguageNav = { readonly language: string; readonly tabs?: readonly { readonly groups?: readonly NavNode[] }[] };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseNavNodes(raw: unknown): readonly NavNode[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const nodes: NavNode[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      nodes.push(item);
+    } else if (isRecord(item)) {
+      const groups = parseNavNodes(item["groups"]);
+      const pages = parseNavNodes(item["pages"]);
+      nodes.push({
+        ...(groups ? { groups } : {}),
+        ...(pages ? { pages } : {}),
+      });
+    }
+  }
+  return nodes;
+}
+
+function parseDocsConfig(raw: unknown): {
+  readonly redirects: readonly { readonly source: string }[];
+  readonly languages: readonly LanguageNav[];
+} {
+  if (!isRecord(raw)) return { redirects: [], languages: [] };
+  const redirects: { readonly source: string }[] = [];
+  if (Array.isArray(raw["redirects"])) {
+    for (const item of raw["redirects"]) {
+      if (isRecord(item) && typeof item["source"] === "string") {
+        redirects.push({ source: item["source"] });
+      }
+    }
+  }
+  const languages: LanguageNav[] = [];
+  if (isRecord(raw["navigation"]) && Array.isArray(raw["navigation"]["languages"])) {
+    for (const entry of raw["navigation"]["languages"]) {
+      if (!isRecord(entry) || typeof entry["language"] !== "string") continue;
+      const tabs: { readonly groups?: readonly NavNode[] }[] = [];
+      if (Array.isArray(entry["tabs"])) {
+        for (const tab of entry["tabs"]) {
+          if (!isRecord(tab)) continue;
+          const groups = parseNavNodes(tab["groups"]);
+          tabs.push(groups ? { groups } : {});
+        }
+      }
+      languages.push({ language: entry["language"], tabs });
+    }
+  }
+  return { redirects, languages };
+}
+
 function collectPages(nodes: readonly NavNode[] | undefined): string[] {
-  return (nodes ?? []).flatMap((node) =>
-    typeof node === "string" ? [node] : [...collectPages(node.groups), ...collectPages(node.pages)],
-  );
+  const collected: string[] = [];
+  for (const node of nodes ?? []) {
+    if (typeof node === "string") {
+      collected.push(node);
+    } else {
+      collected.push(...collectPages(node.groups), ...collectPages(node.pages));
+    }
+  }
+  return collected;
 }
 
 // Mintlify renders Markdown links in static HTML and hydrates <Card href> on the client, so
@@ -510,11 +570,9 @@ export function deepTabPages(languages: readonly LanguageNav[] | undefined, intr
 
 export function findingsInRepository(root: string): { pages: number; findings: Finding[] } {
   const raw = readFileSync(join(root, "docs.json"), "utf8");
-  const config = JSON.parse(raw) as {
-    redirects?: { source: string }[];
-    navigation?: { languages?: readonly LanguageNav[] };
-  };
-  const redirects = new Set((config.redirects ?? []).map(({ source }) => source));
+  const parsed: unknown = JSON.parse(raw);
+  const config = parseDocsConfig(parsed);
+  const redirects = new Set(config.redirects.map(({ source }) => source));
   const files = mdxFiles(root);
   const findings = files.flatMap((path) => {
     const file = relative(root, path);
@@ -534,7 +592,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
     ...redirectLinksInConfig(raw, redirects),
     ...literalParameterSources(raw),
     ...collapsedNavigationGroups(raw),
-    ...deepTabPages(config.navigation?.languages, intro),
+    ...deepTabPages(config.languages, intro),
   ];
   return { pages: files.length, findings: [...configFindings, ...findings] };
 }

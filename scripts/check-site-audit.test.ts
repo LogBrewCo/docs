@@ -53,13 +53,13 @@ test("flags a redirect source with a parameter and no wildcard", () => {
 });
 
 test("follows exact redirect sources before wildcard sources", () => {
-  const redirects: Redirect[] = [
+  const rules: Redirect[] = [
     { source: "/old/:slug*", destination: "/new" },
     { source: "/old/page", destination: "/page" },
   ];
-  expect(redirectDestination("/old/page", redirects)).toBe("/page");
-  expect(redirectDestination("/old/other/deep", redirects)).toBe("/new");
-  expect(redirectDestination("/older/page", redirects)).toBeUndefined();
+  expect(redirectDestination("/old/page", rules)).toBe("/page");
+  expect(redirectDestination("/old/other/deep", rules)).toBe("/new");
+  expect(redirectDestination("/older/page", rules)).toBeUndefined();
 });
 
 // Old URLs that search engines still crawl. Each must redirect to a page that exists.
@@ -74,11 +74,30 @@ const retiredUrls = [
   "/integrations/posthog",
 ];
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseRedirects(raw: unknown): Redirect[] {
+  if (!isRecord(raw) || !Array.isArray(raw["redirects"])) {
+    throw new Error("docs.json must contain a redirects array");
+  }
+  const items: unknown[] = raw["redirects"];
+  const result: Redirect[] = [];
+  for (const item of items) {
+    if (isRecord(item) && typeof item["source"] === "string" && typeof item["destination"] === "string") {
+      result.push({ source: item["source"], destination: item["destination"] });
+    }
+  }
+  return result;
+}
+
 test("every retired URL redirects to a page that exists", () => {
   const root = join(import.meta.dir, "..");
-  const { redirects } = JSON.parse(readFileSync(join(root, "docs.json"), "utf8")) as { redirects: Redirect[] };
+  const parsed: unknown = JSON.parse(readFileSync(join(root, "docs.json"), "utf8"));
+  const docRedirects = parseRedirects(parsed);
   const missing = retiredUrls.filter((url) => {
-    const destination = redirectDestination(url, redirects);
+    const destination = redirectDestination(url, docRedirects);
     return destination === undefined || !existsSync(join(root, `${destination}.mdx`));
   });
   expect(missing).toEqual([]);

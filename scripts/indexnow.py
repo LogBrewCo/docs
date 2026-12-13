@@ -20,14 +20,16 @@ endpoint. Each endpoint's result goes to the job summary, and the script exits 0
 whatever the endpoints answer, because the new pages are already live.
 """
 
+import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -42,8 +44,11 @@ LIVE_CHECKS = 10
 LIVE_WAIT = 30
 ROOT = Path(__file__).resolve().parent.parent
 
+SubmitReply = tuple[int, str, str]
+SubmitResult = tuple[bool, int, int, str]
 
-def find_key(root=ROOT):
+
+def find_key(root: Path = ROOT) -> str | None:
     """Return the key of the root file <key>.json that holds only <key>, or None."""
     for path in sorted(root.glob("*.json")):
         if KEY_NAME.fullmatch(path.stem) and path.read_text(encoding="utf-8").strip() == path.stem:
@@ -51,20 +56,20 @@ def find_key(root=ROOT):
     return None
 
 
-def page_url(path):
+def page_url(path: str) -> str | None:
     """Return the URL of a page file, or None for a file that is not a page."""
     if not path.endswith(".mdx"):
         return None
     return f"https://{HOST}/{path[: -len('.mdx')]}"
 
 
-def changed_pages(diff, sitemap):
+def changed_pages(diff: str, sitemap: set[str]) -> list[str]:
     """Return the URLs to send for `git diff --name-status -M` output.
 
     Added and changed pages count when the live sitemap lists them. Removed pages
     and the old path of a renamed page always count, so engines learn they moved.
     """
-    urls = []
+    urls: list[str] = []
     for line in diff.splitlines():
         status, *paths = line.split("\t")
         if not paths:
@@ -81,27 +86,31 @@ def changed_pages(diff, sitemap):
     return list(dict.fromkeys(urls))
 
 
-def sitemap_urls(xml):
+def sitemap_urls(xml: str) -> list[str]:
     """Return the URLs of this site that the sitemap lists, in order."""
     locs = (part.split("</loc>", 1)[0].strip() for part in xml.split("<loc>")[1:])
     urls = (loc.replace("&amp;", "&") for loc in locs)
     return list(dict.fromkeys(url for url in urls if url.startswith(f"https://{HOST}/")))
 
 
-def build_requests(urls, key):
+def build_requests(urls: Sequence[str], key: str) -> list[bytes]:
     """Return the IndexNow request bodies, at most MAX_URLS URLs each."""
     return [
         json.dumps({
             "host": HOST,
             "key": key,
             "keyLocation": f"https://{HOST}/{key}.json",
-            "urlList": urls[start:start + MAX_URLS],
+            "urlList": list(urls[start:start + MAX_URLS]),
         }).encode()
         for start in range(0, len(urls), MAX_URLS)
     ]
 
 
-def submit(body, post, sleep):
+def submit(
+    body: bytes,
+    post: Callable[[bytes], SubmitReply],
+    sleep: Callable[[int], object],
+) -> SubmitResult:
     """Post one request and return (accepted, status, attempts, detail)."""
     attempt = 0
     while True:
@@ -118,72 +127,110 @@ def submit(body, post, sleep):
             sleep(WAITS[min(attempt - 1, len(WAITS) - 1)])
 
 
-def submit_everywhere(bodies, post, sleep):
+def submit_everywhere(
+    bodies: Sequence[bytes],
+    post: Callable[[str, bytes], SubmitReply],
+    sleep: Callable[[int], object],
+) -> dict[str, SubmitResult]:
     """Send every body to each endpoint at the same time.
 
     Return {endpoint: (accepted, status, attempts, detail)}. An endpoint stops at
     its first body that it does not accept; the other endpoints carry on.
     """
-    def send(endpoint):
-        result = True, 0, 0, ""
+    def send(endpoint: str) -> SubmitResult:
+        result: SubmitResult = (True, 0, 0, "")
         for body in bodies:
-            result = submit(body, lambda body: post(endpoint, body), sleep)
+            result = submit(body, lambda payload: post(endpoint, payload), sleep)
             if not result[0]:
                 break
         return result
 
     with ThreadPoolExecutor(max_workers=len(ENDPOINTS)) as pool:
-        return dict(zip(ENDPOINTS, pool.map(send, ENDPOINTS)))
+        return dict(zip(ENDPOINTS, pool.map(send, ENDPOINTS), strict=True))
 
 
-def post_indexnow(endpoint, body):
+def _https_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+    max_read: int | None = None,
+) -> tuple[int, str, bytes]:
+    """Send one HTTPS request; return (status, Retry-After, body bytes)."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"expected an https URL, got {url!r}")
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=30)
+    try:
+        conn.request(method, target, body=body, headers=headers)
+        response = conn.getresponse()
+        retry_after = response.getheader("Retry-After") or ""
+        data = response.read(max_read) if max_read is not None else response.read()
+        return response.status, retry_after, data
+    finally:
+        conn.close()
+
+
+def post_indexnow(endpoint: str, body: bytes) -> SubmitReply:
     """Send one request to an IndexNow endpoint; return (status, Retry-After, detail)."""
-    request = urllib.request.Request(
-        endpoint, data=body,
-        headers={"Content-Type": "application/json; charset=utf-8"})
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, "", ""
-    except urllib.error.HTTPError as error:
-        text = " ".join(error.read(200).decode(errors="replace").split())
-        return error.code, error.headers.get("Retry-After") or "", text
-    except OSError as error:
+        status, retry_after, data = _https_request(
+            "POST",
+            endpoint,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            body=body,
+            max_read=200,
+        )
+    except (OSError, http.client.HTTPException) as error:
         return 0, "", str(error)
+    if status in (200, 202):
+        return status, "", ""
+    text = " ".join(data.decode(errors="replace").split())
+    return status, retry_after, text
 
 
-def github(method, url, token, payload=None):
+def github(method: str, url: str, token: str, payload: dict[str, str] | None = None) -> tuple[int, str]:
     """Return (status, body) for a GitHub API request."""
-    request = urllib.request.Request(
-        url, method=method, data=None if payload is None else json.dumps(payload).encode(),
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-                 "User-Agent": "logbrew-docs-indexnow"})
+    data = None if payload is None else json.dumps(payload).encode()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "logbrew-docs-indexnow",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status, response.read().decode(errors="replace")
-    except urllib.error.HTTPError as error:
-        return error.code, ""
-    except OSError:
+        status, _, raw = _https_request(method, url, headers=headers, body=data)
+    except (OSError, http.client.HTTPException):
         return 0, ""
+    if 200 <= status < 300:
+        return status, raw.decode(errors="replace")
+    return status, ""
 
 
-def get(url):
+def get(url: str) -> tuple[int, str]:
     """Return (status, body) for a GET request."""
-    headers = {"User-Agent": "logbrew-docs-indexnow"}
     try:
-        with urllib.request.urlopen(
-                urllib.request.Request(url, headers=headers), timeout=30) as response:
-            return response.status, response.read().decode(errors="replace")
-    except urllib.error.HTTPError as error:
-        return error.code, ""
-    except OSError:
+        status, _, raw = _https_request("GET", url, headers={"User-Agent": "logbrew-docs-indexnow"})
+    except (OSError, http.client.HTTPException):
         return 0, ""
+    if 200 <= status < 300:
+        return status, raw.decode(errors="replace")
+    return status, ""
 
 
 STATUS_CONTEXT = "IndexNow"
 HISTORY = 50
 
 
-def last_accepted_sha(fetch_json, repository, shas):
+def last_accepted_sha(
+    fetch_json: Callable[[str], list[dict[str, str]] | None],
+    repository: str,
+    shas: Sequence[str],
+) -> str | None:
     """Return the newest of these commits that has an accepted IndexNow status."""
     for sha in shas:
         statuses = fetch_json(f"/repos/{repository}/commits/{sha}/statuses?per_page=100")
@@ -193,16 +240,24 @@ def last_accepted_sha(fetch_json, repository, shas):
     return None
 
 
-def git(*args):
+def git(*args: str) -> tuple[int, str]:
     """Run git in the repository and return (exit code, output)."""
-    done = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        raise FileNotFoundError("git executable not found on PATH")
+    done = subprocess.run([git_bin, *args], cwd=ROOT, capture_output=True, text=True,
                           check=False)
     return done.returncode, done.stdout
 
 
-def wait_until_live(fetch, sleep, expected, key):
+def wait_until_live(
+    fetch: Callable[[str], tuple[int, str]],
+    sleep: Callable[[int], object],
+    expected: set[str],
+    key: str,
+) -> tuple[list[str], bool]:
     """Wait until the key file and the expected pages are live; return the sitemap."""
-    sitemap = []
+    sitemap: list[str] = []
     for check in range(LIVE_CHECKS):
         if check:
             sleep(LIVE_WAIT)
@@ -216,7 +271,7 @@ def wait_until_live(fetch, sleep, expected, key):
     return sitemap, False
 
 
-def select(previous, current, sitemap, key):
+def select(previous: str | None, current: str, sitemap: Sequence[str], key: str) -> tuple[list[str], str]:
     """Return the URLs to send: all of the sitemap on the first run, else the changes."""
     if previous is None or git("cat-file", "-e", f"{previous}:{key}.json")[0] != 0:
         return list(sitemap), "every sitemap URL (no earlier accepted version)"
@@ -226,7 +281,7 @@ def select(previous, current, sitemap, key):
     return changed_pages(diff, set(sitemap)), f"pages changed since {previous[:12]}"
 
 
-def expected_pages(previous, current):
+def expected_pages(previous: str | None, current: str) -> set[str]:
     """Return the page URLs that this version adds or changes."""
     if previous is None:
         return set()
@@ -234,10 +289,15 @@ def expected_pages(previous, current):
                      current, "--")
     if code != 0:
         return set()
-    return {page_url(line.split("\t")[-1]) for line in diff.splitlines()} - {None}
+    urls: set[str] = set()
+    for line in diff.splitlines():
+        url = page_url(line.split("\t")[-1])
+        if url is not None:
+            urls.add(url)
+    return urls
 
 
-def report(text, warning=False):
+def report(text: str, warning: bool = False) -> None:
     """Print the result and add it to the job summary."""
     print(f"::warning::{text}" if warning else text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -246,7 +306,7 @@ def report(text, warning=False):
             handle.write(f"IndexNow: {text}\n")
 
 
-def main():
+def main() -> int:
     repository = os.environ["GITHUB_REPOSITORY"]
     token = os.environ["GITHUB_TOKEN"]
     current = os.environ["DEPLOYMENT_SHA"]
@@ -257,11 +317,14 @@ def main():
         report("skipped: the repository has no key file", warning=True)
         return 0
 
-    def fetch_json(path):
+    def fetch_json(path: str) -> list[dict[str, str]] | None:
         status, body = github("GET", f"https://api.github.com{path}", token)
-        return json.loads(body) if status == 200 else None
+        if status != 200:
+            return None
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, list) else None
 
-    def mark_accepted(description):
+    def mark_accepted(description: str) -> None:
         status, _ = github("POST", f"https://api.github.com/repos/{repository}/statuses/{current}",
                            token, {"state": "success", "context": STATUS_CONTEXT,
                                    "description": description[:140], "target_url": run_url})

@@ -9,6 +9,8 @@ from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location(
     "indexnow", Path(__file__).resolve().parent / "indexnow.py")
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError("could not load scripts/indexnow.py")
 indexnow = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(indexnow)
 
@@ -98,6 +100,11 @@ class SubmitTest(unittest.TestCase):
     def test_other_answers_are_not_tried_again(self):
         for status in (400, 403, 422):
             self.assertEqual(run_submit((status, "", "no")), ((False, status, 1, "no"), [], 1))
+
+    def test_rejects_non_https_urls(self):
+        for bad_url in ("file:///etc/passwd", "http://docs.logbrew.co/sitemap.xml"):
+            with self.assertRaises(ValueError):
+                indexnow.post_indexnow(bad_url, b"{}")
 
 
 INDEXNOW = "https://api.indexnow.org/indexnow"

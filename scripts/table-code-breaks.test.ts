@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import { assert, constantFrom, oneof, property, string } from "fast-check";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../table-code-breaks.js", import.meta.url), "utf8");
 
@@ -21,12 +22,12 @@ function render(value: string): Piece[] {
   const observer = class {
     observe() {}
   };
-  new Function("document", "MutationObserver", "requestAnimationFrame", "NodeFilter", source)(
+  runInNewContext(source, {
     document,
-    observer,
-    () => 0,
-    { SHOW_TEXT: 4 },
-  );
+    MutationObserver: observer,
+    requestAnimationFrame: () => 0,
+    NodeFilter: { SHOW_TEXT: 4 },
+  });
   return replaced.map((part) => {
     if (typeof part === "string") return { kind: "text", text: part };
     if (part.tagName === "wbr") return { kind: "break" };
@@ -47,14 +48,14 @@ function breakOffsets(pieces: Piece[]): number[] {
   return offsets;
 }
 
-const codeValue = fc.oneof(
-  fc.string({ unit: fc.constantFrom("a", "z", "Q", "7", "/", ".", "_", "-", "{", "}", '"', " ", ":") }),
-  fc.string({ unit: "binary" }),
+const codeValue = oneof(
+  string({ unit: constantFrom("a", "z", "Q", "7", "/", ".", "_", "-", "{", "}", '"', " ", ":") }),
+  string({ unit: "binary" }),
 );
 
 test("keeps every character unchanged, breaks only at valid boundaries outside placeholders, and keeps opening quotes attached", () => {
-  fc.assert(
-    fc.property(codeValue, (value) => {
+  assert(
+    property(codeValue, (value) => {
       const pieces = render(value);
       if (textOf(pieces) !== value) return false;
       const breaks = breakOffsets(pieces);

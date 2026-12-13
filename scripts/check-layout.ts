@@ -10,8 +10,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { chromium, type Page } from "playwright";
 
-const WIDTHS = [320, 390, 768, 1440];
+const WIDTHS = [320, 390, 768, 1440] as const;
 const TARGET = 44; // px. The theme's --lb-target. A smaller control needs this much room around it.
+const LABEL_MAX = 40;
 const RTL_LOCALES = new Set(["ar"]);
 const CONCURRENCY = 4;
 
@@ -23,19 +24,39 @@ const base = (arg("base") ?? "https://docs.logbrew.co").replace(/\/$/, "");
 const onlyLocales = arg("locales")?.split(",");
 const pageFilter = arg("pages");
 
-type Nav = string | Nav[] | { [key: string]: Nav };
-const pagesOf = (node: Nav): string[] =>
-  typeof node === "string"
-    ? [node]
-    : Array.isArray(node)
-      ? node.flatMap(pagesOf)
-      : ["tabs", "anchors", "dropdowns", "groups", "pages"].flatMap((key) => (key in node ? pagesOf(node[key]) : []));
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
-const docs = JSON.parse(readFileSync(new URL("../docs.json", import.meta.url), "utf8"));
-const jobs = (docs.navigation.languages as { language: string }[])
-  .filter(({ language }) => !onlyLocales || onlyLocales.includes(language))
-  .flatMap((locale) => pagesOf(locale as Nav).map((page) => ({ locale: locale.language, page })))
-  .filter(({ page }) => !pageFilter || page.includes(pageFilter));
+const pagesOf = (node: unknown): string[] => {
+  if (typeof node === "string") return [node];
+  if (Array.isArray(node)) return node.flatMap((child) => pagesOf(child));
+  if (!isRecord(node)) return [];
+  return ["tabs", "anchors", "dropdowns", "groups", "pages"].flatMap((key) =>
+    key in node ? pagesOf(node[key]) : [],
+  );
+};
+
+function parseJobs(raw: unknown): { locale: string; page: string }[] {
+  if (!isRecord(raw) || !isRecord(raw["navigation"]) || !Array.isArray(raw["navigation"]["languages"])) {
+    throw new Error("docs.json must contain navigation.languages");
+  }
+  const result: { locale: string; page: string }[] = [];
+  for (const locale of raw["navigation"]["languages"]) {
+    if (!isRecord(locale) || typeof locale["language"] !== "string") continue;
+    const lang = locale["language"];
+    if (onlyLocales && !onlyLocales.includes(lang)) continue;
+    for (const page of pagesOf(locale)) {
+      if (!pageFilter || page.includes(pageFilter)) {
+        result.push({ locale: lang, page });
+      }
+    }
+  }
+  return result;
+}
+
+const docs: unknown = JSON.parse(readFileSync(new URL("../docs.json", import.meta.url), "utf8"));
+const jobs = parseJobs(docs);
 
 type Finding = {
   page: string;
@@ -45,11 +66,11 @@ type Finding = {
 };
 
 // Runs in the page. Returns one line per problem at the current viewport width.
-const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
-  const problems: { kind: string; detail: string }[] = [];
+const inspect = ({ target, labelMax, rtl }: { target: number; labelMax: number; rtl: boolean }) => {
+  const problems: { kind: Finding["kind"]; detail: string }[] = [];
   const width = innerWidth;
   const name = (el: Element) => {
-    const label = (el.getAttribute("aria-label") ?? el.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 40);
+    const label = (el.getAttribute("aria-label") ?? el.textContent).trim().replace(/\s+/g, " ").slice(0, labelMax);
     return `${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ""} "${label}"`;
   };
   const shown = (el: Element) => {
@@ -72,18 +93,20 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
       const box = el.getBoundingClientRect();
       return box.width > 0 && (box.right > width + 1 || box.left < -1) && !scrolls(el.parentElement);
     });
-    const outermost = wide.filter((el) => !wide.includes(el.parentElement as Element)).slice(0, 3);
-    problems.push({ kind: "sideways scroll", detail: `${extra}px by ${outermost.map(name).join(", ")}` });
+    const outermost = wide.filter((el) => el.parentElement === null || !wide.includes(el.parentElement)).slice(0, 3);
+    problems.push({ kind: "sideways scroll", detail: `${extra}px by ${outermost.map((el) => name(el)).join(", ")}` });
   }
 
   const CONTROL =
     "a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=tab], [role=radio], [role=switch], [role=checkbox], [role=menuitem], [tabindex]:not([tabindex='-1'])";
-  const inSentence = (el: Element) =>
-    getComputedStyle(el).display === "inline" &&
-    [...(el.parentElement?.childNodes ?? [])].some((node) => node !== el && node.nodeType === Node.TEXT_NODE && node.textContent?.trim());
-  const controls = [...document.querySelectorAll(CONTROL)].filter(
-    (el) => shown(el) && !el.parentElement?.closest(CONTROL) && !inSentence(el),
-  );
+  const controls = [...document.querySelectorAll(CONTROL)].filter((el) => {
+    const inSentence =
+      getComputedStyle(el).display === "inline" &&
+      [...(el.parentElement?.childNodes ?? [])].some(
+        (node) => node !== el && node.nodeType === Node.TEXT_NODE && node.textContent?.trim(),
+      );
+    return shown(el) && !el.parentElement?.closest(CONTROL) && !inSentence;
+  });
   const boxes = controls.map((el) => el.getBoundingClientRect());
   const small = (box: DOMRect) => box.width < target - 0.5 || box.height < target - 0.5;
   // WCAG 2.2 2.5.8 spacing test, with the theme's 44 px in place of 24 px: a circle of that size on
@@ -103,23 +126,35 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
       return small(other) && Math.hypot(other.left + other.width / 2 - x, other.top + other.height / 2 - y) < target - 0.5;
     });
     if (crowded >= 0) {
-      problems.push({ kind: "small target", detail: `${Math.round(box.width)}x${Math.round(box.height)} ${name(controls[i])} near ${name(controls[crowded])}` });
+      const current = controls[i];
+      const neighbor = controls[crowded];
+      if (current && neighbor) {
+        problems.push({
+          kind: "small target",
+          detail: `${Math.round(box.width)}x${Math.round(box.height)} ${name(current)} near ${name(neighbor)}`,
+        });
+      }
     }
   });
 
   // Mintlify writes a paragraph as a span. 2 paragraphs that both stay inline stand on one line
   // with no space between the 2 sentences. A block paragraph after an inline one starts a new line.
-  const paragraphs = [...document.querySelectorAll('#content-area span[data-as="p"]')].filter(shown);
-  const inline = (el: Element) => getComputedStyle(el).display === "inline";
+  const paragraphs = [...document.querySelectorAll('#content-area span[data-as="p"]')].filter((el) => shown(el));
   const merged = paragraphs.find((el) => {
     const next = el.nextElementSibling;
-    return inline(el) && !!next?.matches('span[data-as="p"]') && shown(next) && inline(next);
+    return (
+      getComputedStyle(el).display === "inline" &&
+      !!next?.matches('span[data-as="p"]') &&
+      shown(next) &&
+      getComputedStyle(next).display === "inline"
+    );
   });
-  if (merged) problems.push({ kind: "merged paragraphs", detail: `"${merged.textContent?.trim().slice(-30)}" joins the next paragraph` });
+  if (merged) problems.push({ kind: "merged paragraphs", detail: `"${merged.textContent.trim().slice(-30)}" joins the next paragraph` });
 
   // A code line longer than its panel passes the right edge of the code. The panel must scroll that far.
   for (const panel of document.querySelectorAll('#content-area [data-component-part="scroll-area-viewport"]:has(pre)')) {
-    const code = panel.querySelector("pre") as Element;
+    const code = panel.querySelector("pre");
+    if (!code) continue;
     const rest = panel.scrollLeft;
     panel.scrollLeft = panel.scrollWidth;
     const past = Math.round(code.getBoundingClientRect().left + code.scrollWidth - panel.getBoundingClientRect().right);
@@ -137,7 +172,7 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
     if (item && bullet && parseFloat(bullet.right) > parseFloat(bullet.left))
       problems.push({ kind: "not mirrored", detail: `list bullet is on the left of ${name(item)}` });
     // A logo keeps its own form: the mug stays on the left of the name.
-    const mark = [...document.querySelectorAll("a > img.nav-logo")].find(shown);
+    const mark = [...document.querySelectorAll("a > img.nav-logo")].find((el) => shown(el));
     const logo = mark?.parentElement?.getBoundingClientRect();
     const markBox = mark?.getBoundingClientRect();
     if (logo && markBox && markBox.left + markBox.width / 2 > logo.left + logo.width / 2)
@@ -148,7 +183,9 @@ const inspect = ({ target, rtl }: { target: number; rtl: boolean }) => {
       range.selectNodeContents(key);
       return range.getBoundingClientRect();
     });
-    if (keys.length > 1 && keys.at(-1)!.width > 0 && keys[0].left > keys.at(-1)!.left)
+    const firstKey = keys[0];
+    const lastKey = keys.at(-1);
+    if (keys.length > 1 && firstKey && lastKey && lastKey.width > 0 && firstKey.left > lastKey.left)
       problems.push({ kind: "not mirrored", detail: "search shortcut letter is on the left of its key" });
   }
   return problems;
@@ -167,15 +204,16 @@ const LANDMARKS = {
   "copy page menu": "#page-context-menu",
   "previous or next page link": "#pagination a[href]",
 };
-const edges = (landmarks: Record<string, string>) =>
-  Object.fromEntries(
-    Object.entries(landmarks).flatMap(([part, selector]) => {
-      const box = [...document.querySelectorAll(selector)]
-        .map((el) => el.getBoundingClientRect())
-        .find((b) => b.width > 0 && b.height > 0 && b.right > 0 && b.left < innerWidth);
-      return box ? [[part, [box.left, box.right]]] : [];
-    }),
-  ) as Record<string, [number, number]>;
+const edges = (landmarks: Record<string, string>): Record<string, [number, number]> => {
+  const result: Record<string, [number, number]> = {};
+  for (const [part, selector] of Object.entries(landmarks)) {
+    const box = [...document.querySelectorAll(selector)]
+      .map((el) => el.getBoundingClientRect())
+      .find((b) => b.width > 0 && b.height > 0 && b.right > 0 && b.left < innerWidth);
+    if (box) result[part] = [box.left, box.right];
+  }
+  return result;
+};
 
 // An Arabic page mirrors its English page: a part that starts at the left edge in English starts
 // at the right edge in Arabic. Text lengths differ, so either the start or the end edge must match.
@@ -189,7 +227,16 @@ const unmirrored = (english: Record<string, [number, number]>, arabic: Record<st
 
 const settle = async (page: Page, width: number) => {
   await page.setViewportSize({ width, height: 900 });
-  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await page.evaluate(
+    () =>
+      new Promise<void>((done) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            done();
+          });
+        });
+      }),
+  );
   await page.waitForTimeout(150);
 };
 
@@ -200,43 +247,56 @@ const open = async (page: Page, path: string) => {
   await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
 };
 
+const runSequential = <T>(items: readonly T[], fn: (item: T) => Promise<void>): Promise<void> =>
+  items.reduce<Promise<void>>(async (prev, item) => {
+    await prev;
+    await fn(item);
+  }, Promise.resolve());
+
 const check = async (page: Page, { locale, page: path }: (typeof jobs)[number]): Promise<Finding[]> => {
   const rtl = RTL_LOCALES.has(locale);
   const english: Record<number, Record<string, [number, number]>> = {};
   if (rtl) {
     await open(page, path.slice(locale.length + 1));
-    for (const width of WIDTHS) {
+    await runSequential(WIDTHS, async (width) => {
       await settle(page, width);
       english[width] = await page.evaluate(edges, LANDMARKS);
-    }
+    });
   }
   await open(page, path);
   const findings: Finding[] = [];
-  for (const width of WIDTHS) {
+  await runSequential(WIDTHS, async (width) => {
     await settle(page, width);
-    const problems = await page.evaluate(inspect, { target: TARGET, rtl });
-    if (rtl) {
-      const parts = unmirrored(english[width], await page.evaluate(edges, LANDMARKS), width);
-      problems.push(...parts.map((detail) => ({ kind: "not mirrored", detail })));
+    const problems = await page.evaluate(inspect, { target: TARGET, labelMax: LABEL_MAX, rtl });
+    const englishEdges = english[width];
+    if (rtl && englishEdges) {
+      const parts = unmirrored(englishEdges, await page.evaluate(edges, LANDMARKS), width);
+      problems.push(...parts.map((detail): { kind: Finding["kind"]; detail: string } => ({ kind: "not mirrored", detail })));
     }
-    findings.push(...problems.map((p) => ({ page: path, width, kind: p.kind as Finding["kind"], detail: p.detail })));
-  }
+    findings.push(...problems.map((p) => ({ page: path, width, kind: p.kind, detail: p.detail })));
+  });
   return findings;
 };
 
-const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+const channel = process.env["PLAYWRIGHT_CHANNEL"];
+const browser = await chromium.launch(channel ? { channel } : {});
 const queue = [...jobs];
 const findings: Finding[] = [];
 await Promise.all(
   Array.from({ length: CONCURRENCY }, async () => {
     const page = await browser.newPage();
-    for (let job = queue.shift(); job; job = queue.shift()) {
+    const drain = async (): Promise<void> => {
+      const job = queue.shift();
+      if (!job) return;
       try {
         findings.push(...(await check(page, job)));
       } catch (error) {
-        findings.push({ page: job.page, width: 0, kind: "not loaded", detail: `could not check: ${(error as Error).message.split("\n")[0]}` });
+        const message = error instanceof Error ? error.message : String(error);
+        findings.push({ page: job.page, width: 0, kind: "not loaded", detail: `could not check: ${message.split("\n")[0]}` });
       }
-    }
+      return drain();
+    };
+    await drain();
     await page.close();
   }),
 );
@@ -246,10 +306,12 @@ const json = arg("json");
 if (json) writeFileSync(json, JSON.stringify(findings, null, 2));
 const byKind = Object.groupBy(findings, (f) => f.kind);
 for (const [kind, list] of Object.entries(byKind)) {
-  console.log(`\n${kind}: ${list?.length}`);
-  const lines = Object.groupBy(list ?? [], (f) => `${f.width}px ${f.detail}`);
-  for (const [line, same] of Object.entries(lines).sort(([, a], [, b]) => (b?.length ?? 0) - (a?.length ?? 0)))
-    console.log(`  ${same?.length} pages  ${line}${same?.length === 1 ? `  (${same[0].page})` : ""}`);
+  console.log(`\n${kind}: ${list.length}`);
+  const lines = Object.groupBy(list, (f) => `${f.width}px ${f.detail}`);
+  for (const [line, same] of Object.entries(lines).toSorted(([, a], [, b]) => (b?.length ?? 0) - (a?.length ?? 0))) {
+    const first = same?.[0];
+    console.log(`  ${same?.length} pages  ${line}${same?.length === 1 && first ? `  (${first.page})` : ""}`);
+  }
 }
 console.log(`\nChecked ${jobs.length} pages at ${WIDTHS.join(", ")} px: ${findings.length} problems.`);
 process.exit(findings.length ? 1 : 0);
