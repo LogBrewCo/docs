@@ -5,9 +5,10 @@ A translated page lives at <locale>/<page>.mdx and translates <page>.mdx.
 The check fails when a locale misses or adds a page, or when a page changes
 code blocks, inline code, links, anchors, components, frontmatter keys, or
 navigation, or when it names the old `otlphttp` Collector exporter outside the
-note for Collectors before 0.144.0. It also checks for titles over 60 characters
-and paragraphs that run into tables. Run it with no arguments for every locale,
-or name locales.
+note for Collectors before 0.144.0. It also checks for titles over 60 characters,
+paragraphs that run into tables, and product terms that drifted from the
+approved term in <locale>/reference/terminology.mdx. Run it with no arguments
+for every locale, or name locales.
 """
 
 import json
@@ -29,6 +30,26 @@ EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
 # The site serves "<title> - LogBrew". Search tools flag a served title over 70
 # characters, so the page title keeps 10 characters for that suffix.
 MAX_TITLE = 60
+# Variants that drifted into translated pages, mapped to the approved term in
+# each locale's reference/terminology.mdx. Code, links, anchors, bold UI
+# labels, and English UI or CLI names are exempt.
+TERMS: dict[str, dict[str, str]] = {
+    "ar": {r"(?:مفتاح|مفاتيح)\s+(?:ال)?إدخال": "مفتاح الاستيعاب", r"آثار\s+التنقل": "Breadcrumb",
+           r"التكديس": "إطار المكدّس"},
+    "de": {r"Stack-Frame": "Stackframe", r"Exception-Kette": "Ausnahmekette"},
+    "es": {r"migas?\s+de\s+(?:rastro|pan)": "paso anterior", r"(?<!\()\bbreadcrumbs?\b(?!\))": "paso anterior"},
+    "fr": {r"\bissues?\b(?!\s+d[eu'’])": "problème"},
+    "id": {r"\b[Ii]ssues?\b": "masalah"},
+    "it": {r"\b[Cc]hiav[ei]\s+di\s+acquisizione": "chiave di ingestione", r"\b[Ss]tack\s+frame": "frame dello stack"},
+    "ja": {r"イシュー": "課題"},
+    "nl": {r"invoersleutel": "ingest-sleutel"},
+    "pl": {r"\bklucz\w*\s+przesyłania": "klucz wysyłania", r"\bślad\w*\s+nawigacji": "breadcrumb"},
+    "tr": {r"\bveri\s+alma\s+anahtar": "alım anahtarı", r"\biz\s+kırıntı": "önceki adım", r"\b[Ee]ylem": "aksiyon"},
+    "vi": {r"\bkhóa\s+nạp\b": "khóa gửi dữ liệu"},
+    "zh-Hans": {r"采集密钥": "接入密钥", r"产品行为": "产品操作", r"面包屑": "操作记录"},
+}
+TERM_EXEMPT = re.compile(r"\]\([^)]*\)|\b(?:id|href)=\"[^\"]*\"|\btitle=\"[a-z]+\"|\*\*[^*\n]+\*\*"
+                         r"|\bNew Issue\b|\ban issue\b|\blogs, issues, actions\b|\| issues \(")
 
 
 class ParsedPage(TypedDict):
@@ -101,11 +122,20 @@ def check_content(where: str, page: ParsedPage, errors: list[str]) -> None:
             errors.append(f"{where}: `{old}` outside the note for Collectors before {since}; use `{new}`")
 
 
+def check_terms(where: str, locale: str, page: ParsedPage, errors: list[str]) -> None:
+    text = INLINE.sub(" ", TERM_EXEMPT.sub(" ", FENCE.sub("", page["text"])))
+    for variant, term in TERMS.get(locale, {}).items():
+        errors.extend(f"{where}: \"{' '.join(found.split())}\" is not the approved term; use \"{term}\""
+                      for found in re.findall(variant, text))
+
+
 def check_page(page: str, locale: str, errors: list[str]) -> None:
     source, target = ROOT / f"{page}.mdx", ROOT / locale / f"{page}.mdx"
     en, tr = parse(source), parse(target)
     where = f"{locale}/{page}.mdx"
     check_content(where, tr, errors)
+    if page != "reference/terminology":
+        check_terms(where, locale, tr, errors)
     if set(en["meta"]) != set(tr["meta"]):
         errors.append(f"{where}: frontmatter keys differ from English")
     if any(not value for value in tr["meta"].values()):
