@@ -1,4 +1,4 @@
-// Finds 8 site audit issues in the page sources before they reach the live site:
+// Finds 9 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
@@ -9,6 +9,8 @@
 //   low semantic HTML usage;
 // - a non-English page whose first 10,000 characters of rendered text read as English or another
 //   language instead of its declared locale, which site audits flag as hreflang language mismatch;
+// - a page whose frontmatter description is missing or shorter than 120 graphemes, which search
+//   audits flag as a short meta description;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
@@ -404,6 +406,56 @@ export function nonEnglishLanguageDrift(file: string, page: string): Finding[] {
   ];
 }
 
+export const minDescriptionGraphemes = 120;
+const graphemeSegmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
+const frontmatterBlock = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
+const frontmatterDescriptionLine = /^description:[ \t]*(.*)$/mu;
+
+export function graphemeLength(text: string): number {
+  let count = 0;
+  for (const _ of graphemeSegmenter.segment(text)) count += 1;
+  return count;
+}
+
+function parseYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return typeof parsed === "string" ? parsed : trimmed.slice(1, -1);
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replaceAll("''", "'");
+  }
+  return trimmed;
+}
+
+export function shortMetaDescription(file: string, page: string): Finding[] {
+  const block = frontmatterBlock.exec(page);
+  if (block?.[1] === undefined) {
+    return [{ file, line: 1, message: `missing frontmatter description; write at least ${minDescriptionGraphemes} graphemes` }];
+  }
+  const match = frontmatterDescriptionLine.exec(block[1]);
+  if (match?.[1] === undefined) {
+    return [{ file, line: 1, message: `missing frontmatter description; write at least ${minDescriptionGraphemes} graphemes` }];
+  }
+  const value = parseYamlScalar(match[1]);
+  const count = graphemeLength(value);
+  if (count >= minDescriptionGraphemes) return [];
+  const headOffset = page.indexOf("\n") + 1;
+  const line = lineAt(page, headOffset + match.index);
+  return [
+    {
+      file,
+      line,
+      message: `frontmatter description has ${count} graphemes, under the ${minDescriptionGraphemes}-grapheme floor; expand it with concrete facts from the page`,
+    },
+  ];
+}
+
 const headingOrFence = /^( *)(`{3,}|~{3,})[^\n]*\n[^]*?^\1\2[ \t]*$|^(#{1,6})[ \t]+(.*)$/gmu;
 
 export function markdownHeadings(file: string, page: string): Finding[] {
@@ -473,6 +525,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...tooManyTextNodes(file, page),
       ...lowSemanticHtml(file, page),
       ...nonEnglishLanguageDrift(file, page),
+      ...shortMetaDescription(file, page),
       ...markdownHeadings(file, page),
     ];
   });

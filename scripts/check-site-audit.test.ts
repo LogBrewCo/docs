@@ -9,16 +9,19 @@ import {
   estimatedLandmarkRatio,
   estimatedVisibleTextNodes,
   findingsInRepository,
+  graphemeLength,
   htmlBudget,
   literalParameterSources,
   lowSemanticHtml,
   markdownHeadings,
+  minDescriptionGraphemes,
   minLandmarkRatio,
   nonEnglishLanguageDrift,
   oversizedPage,
   redirectLinks,
   redirectDestination,
   redirectLinksInConfig,
+  shortMetaDescription,
   textNodeBudget,
   tooManyTextNodes,
   type Redirect,
@@ -192,7 +195,25 @@ test("flags a non-English page whose first 10,000 characters read as English and
   expect(nonEnglishLanguageDrift("de/reference/sample.mdx", germanProse)).toEqual([]);
 });
 
-test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks and locale language, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
+test("flags missing and short frontmatter descriptions by grapheme count and passes at the 120-grapheme floor", () => {
+  expect(shortMetaDescription("missing.mdx", "---\ntitle: \"Guide\"\n---\nBody\n")).toHaveLength(1);
+
+  const shortPage = '---\ntitle: "Guide"\ndescription: "Short summary."\n---\nBody\n';
+  const shortFindings = shortMetaDescription("short.mdx", shortPage);
+  expect(shortFindings).toHaveLength(1);
+  expect(shortFindings[0]?.line).toBe(3);
+
+  // Combining marks raise UTF-16 code units above 120 while grapheme clusters stay below 120.
+  const combined = `${"بَ".repeat(6)}${"ا".repeat(113)}`;
+  expect(combined.length).toBeGreaterThanOrEqual(minDescriptionGraphemes);
+  expect(graphemeLength(combined)).toBe(119);
+  expect(shortMetaDescription("ar/sample.mdx", `---\ntitle: "T"\ndescription: "${combined}"\n---\n`)).toHaveLength(1);
+
+  const exact = "a".repeat(minDescriptionGraphemes);
+  expect(shortMetaDescription("exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
+});
+
+test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120+ grapheme descriptions, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
