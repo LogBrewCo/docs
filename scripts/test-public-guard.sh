@@ -41,7 +41,7 @@ git -C "$repo" push -q origin main
 base="$(git -C "$repo" rev-parse HEAD)"
 
 run_guard() {
-  (cd "$repo" && PUBLIC_GUARD_TERMS="$terms" bash scripts/public-guard.sh "$@") >"$work/out" 2>&1
+  (cd "${run_dir:-$repo}" && PUBLIC_GUARD_TERMS="$terms" bash "$repo/scripts/public-guard.sh" "$@") >"$work/out" 2>&1
 }
 
 expect() {
@@ -53,7 +53,7 @@ expect() {
     sed 's/^/  | /' "$work/out"
     failures=$((failures + 1))
   elif [[ -n "$leak" ]] && grep -qF -- "$leak" "$work/out"; then
-    printf 'FAIL %s: output repeats the matched text\n' "$name"
+    printf 'FAIL %s: output shows text it must not show\n' "$name"
     failures=$((failures + 1))
   else
     printf 'ok   %s\n' "$name"
@@ -132,8 +132,13 @@ expect_commit "changelog stays allowed" 0 "clean" "" CHANGELOG.md "public"
 expect_commit "published skill file stays allowed" 0 "clean" "" plugins/app/skills/use/references/cli.md "public"
 expect_commit "bundled package skill file stays allowed" 0 "clean" "" js/app/.agents/skills/use/SKILL.md "public"
 expect_commit "bundled package skill reference stays allowed" 0 "clean" "" python/pkg/src/pkg/.agents/skills/use/references/cli.md "public"
+expect_commit "bundled package TanStack Intent skill file stays allowed" 0 "clean" "" js/app/skills/use/SKILL.md "public"
+expect_commit "bundled package TanStack Intent skill reference stays allowed" 0 "clean" "" js/app/skills/use/references/cli.md "public"
 expect_commit "repo-root agent skill stays blocked" 1 "markdown: .agents/skills/use/SKILL.md" "" .agents/skills/use/SKILL.md "public"
+expect_commit "repo-root skills file stays blocked" 1 "markdown: skills/use/SKILL.md" "" skills/use/SKILL.md "public"
+expect_commit "hidden non-agents skills dir stays blocked" 1 "markdown: js/app/.hidden/skills/use/SKILL.md" "" js/app/.hidden/skills/use/SKILL.md "public"
 expect_commit "bundled package non-skill markdown stays blocked" 1 "markdown: js/app/.agents/skills/use/notes.md" "" js/app/.agents/skills/use/notes.md "public"
+expect_commit "bundled package non-skill markdown under skills stays blocked" 1 "markdown: js/app/skills/use/notes.md" "" js/app/skills/use/notes.md "public"
 git -C "$repo" checkout -q -B "case" "$base"
 printf 'public\n' >"$repo/notes.md"
 git -C "$repo" add notes.md
@@ -152,6 +157,7 @@ expect "existing history before base is not rescanned" 0 "clean" "" range "$old"
 printf 'feat: add %s\n' "$term" >"$work/title"
 printf 'body without content\n' >"$work/body"
 expect "pull request title" 1 "infrastructure: pr-title line 1" "$term" text pr-title="$work/title" pr-body="$work/body"
+run_dir="$work" expect "text scan outside a Git checkout shows no Git error" 0 "clean" "fatal" text pr-body="$work/body"
 expect "guard sources pass their own rules" 0 "clean" "" text \
   guard-script="$guard_source/public-guard.sh" guard-rules="$guard_source/public-guard.toml" \
   guard-test="$guard_source/test-public-guard.sh" guard-workflow="$guard_source/../.github/workflows/public-text-guard.yml"
