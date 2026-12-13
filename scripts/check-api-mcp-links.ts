@@ -144,7 +144,7 @@ export function catalogToolsFromOperations(raw: unknown): CatalogTool[] {
     }
     const id = item["id"];
     const match = OPERATION_ID.exec(id);
-    if (!match || match[1] === undefined) {
+    if (match?.[1] === undefined) {
       throw new Error(`invalid operation id in operations.json: ${id}`);
     }
     const permission = item["info"]["permission"];
@@ -159,7 +159,7 @@ export function catalogToolsFromOperations(raw: unknown): CatalogTool[] {
     }
   }
   return [...newest.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
+    .toSorted(([left], [right]) => left.localeCompare(right))
     .map(([tool, entry]) => ({ tool, operation: entry.operation, permission: entry.permission }));
 }
 
@@ -229,7 +229,7 @@ function parseMcpToolCell(
   const matches = [...cell.matchAll(INLINE_CODE)];
   for (let i = 0; i < matches.length; i += 1) {
     const match = matches[i];
-    if (!match || match[1] === undefined) continue;
+    if (match?.[1] === undefined) continue;
     const token = match[1].trim();
     const after = cell.slice(match.index + match[0].length);
     const before = cell.slice(0, match.index);
@@ -239,7 +239,7 @@ function parseMcpToolCell(
     }
     const nextMatch = matches[i + 1];
     let methodQualifier: HttpMethod | undefined;
-    if (nextMatch && nextMatch[1] !== undefined) {
+    if (nextMatch?.[1] !== undefined) {
       const between = cell.slice(match.index + match[0].length, nextMatch.index).trim();
       const nextToken = nextMatch[1].trim();
       const afterNext = cell.slice(nextMatch.index + nextMatch[0].length).trimStart();
@@ -257,7 +257,7 @@ function parseEndpointSpec(
   layout: "method-path" | "task-endpoint",
 ): { methods: HttpMethod[]; path: string } | undefined {
   if (layout === "method-path") {
-    const methods = inlineTokens(cells[0] ?? "").filter(isHttpMethod);
+    const methods = inlineTokens(cells[0] ?? "").filter((token): token is HttpMethod => isHttpMethod(token));
     const pathToken = inlineTokens(cells[1] ?? "")[0];
     if (methods.length === 0 || !pathToken || !pathToken.startsWith("/")) return undefined;
     return { methods, path: pathToken };
@@ -269,7 +269,7 @@ function parseEndpointSpec(
   if (parts.length === 2 && first !== undefined && second !== undefined && isHttpMethod(first) && second.startsWith("/")) {
     return { methods: [first], path: second };
   }
-  if (parts.length === 1 && first !== undefined && first.startsWith("/")) {
+  if (parts.length === 1 && first?.startsWith("/")) {
     return { methods: [], path: first };
   }
   return undefined;
@@ -311,7 +311,7 @@ export function extractEndpointRows(pageContent: string): {
     const firstCells = bodyRows[0]?.cells ?? [];
     const looksMethodPath =
       header.length >= 3 &&
-      inlineTokens(firstCells[0] ?? "").some(isHttpMethod) &&
+      inlineTokens(firstCells[0] ?? "").some((token) => isHttpMethod(token)) &&
       (inlineTokens(firstCells[1] ?? "")[0] ?? "").startsWith("/");
     const looksTaskEndpoint =
       !looksMethodPath &&

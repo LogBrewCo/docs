@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import { assert, boolean, jsonValue, property } from "fast-check";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../json-example-colors.js", import.meta.url), "utf8");
 
@@ -20,20 +21,28 @@ function render(text: string, open = false): Piece[][] {
         replaceChildren: (...parts: (string | FakeSpan)[]) => (line.parts = parts),
       })),
   };
-  const section = { open, querySelectorAll: () => (code.dataset.jsonColors === undefined ? [code] : []) };
-  let onToggle: (event: { target: unknown }) => void = () => {};
+  const section = { open, querySelectorAll: () => (code.dataset["jsonColors"] === undefined ? [code] : []) };
+  let onToggle: ((event: { target: unknown }) => void) | undefined;
   const document = {
     querySelectorAll: () => (section.open ? [section] : []),
-    addEventListener: (_type: string, listener: typeof onToggle) => (onToggle = listener),
+    addEventListener: (_type: string, listener: (event: { target: unknown }) => void) => {
+      onToggle = listener;
+    },
     createElement: (): FakeSpan => {
       const span: FakeSpan = {
         textContent: "",
-        style: { color: "", setProperty: (name, value) => name === "--shiki-dark" && (span.style.dark = value) },
+        style: {
+          color: "",
+          setProperty: (name, value) => {
+            if (name === "--shiki-dark") span.style.dark = value;
+          },
+        },
       };
       return span;
     },
   };
-  new Function("document", source)(document);
+  runInNewContext(source, { document });
+  if (!onToggle) throw new Error("json-example-colors.js did not register a toggle listener");
   if (!open) {
     expect(lines.every((line) => line.parts.length === 1)).toBe(true);
     section.open = true;
@@ -52,10 +61,10 @@ function render(text: string, open = false): Piece[][] {
 const lineText = (pieces: Piece[]) => pieces.map((piece) => piece.text).join("");
 
 test("keeps every character of the example, so a copy, a search, and a screen reader read it unchanged", () => {
-  fc.assert(
-    fc.property(fc.jsonValue(), fc.boolean(), (value, open) => {
+  assert(
+    property(jsonValue(), boolean(), (value, open) => {
       const text = JSON.stringify(value, null, 2);
-      return render(text, open).map(lineText).join("\n") === text;
+      return render(text, open).map((pieces) => lineText(pieces)).join("\n") === text;
     }),
     { numRuns: 1000 },
   );
@@ -92,7 +101,7 @@ test("colors keys, strings, numbers, literals, and punctuation with the theme's 
     ],
     [{ text: "}", color: "punctuation" }],
   ]);
-  expect(render('{"say \\"hi\\"": "\\\\"}')[0].flatMap((piece) => piece.color ?? [])).toEqual([
+  expect(render('{"say \\"hi\\"": "\\\\"}')[0]?.flatMap((piece) => piece.color ?? [])).toEqual([
     "punctuation",
     "keyword",
     "punctuation",

@@ -97,6 +97,23 @@ export function hitsInPage(file: string, page: string, locale: string): Hit[] {
 
 const navigationKeys = new Set(["tab", "group", "anchor", "label", "description", "og:description"]);
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseLocales(raw: unknown): Set<string> {
+  if (!isRecord(raw) || !isRecord(raw["navigation"]) || !Array.isArray(raw["navigation"]["languages"])) {
+    throw new Error("docs.json must contain navigation.languages");
+  }
+  const locales = new Set<string>();
+  for (const entry of raw["navigation"]["languages"]) {
+    if (isRecord(entry) && typeof entry["language"] === "string") {
+      locales.add(entry["language"]);
+    }
+  }
+  return locales;
+}
+
 export function hitsInNavigation(raw: string): Hit[] {
   const visit = (value: unknown, key: string, locale: string): Hit[] => {
     if (typeof value === "string") {
@@ -105,10 +122,9 @@ export function hitsInNavigation(raw: string): Hit[] {
       return hitsInText(value, locale).map(({ text, name }) => ({ file: "docs.json", line, locale, text, name }));
     }
     if (Array.isArray(value)) return value.flatMap((item) => visit(item, key, locale));
-    if (value === null || typeof value !== "object") return [];
-    const record = value as Record<string, unknown>;
-    const own = typeof record["language"] === "string" ? record["language"] : locale;
-    return Object.entries(record).flatMap(([child, item]) => visit(item, child, own));
+    if (!isRecord(value)) return [];
+    const own = typeof value["language"] === "string" ? value["language"] : locale;
+    return Object.entries(value).flatMap(([child, item]) => visit(item, child, own));
   };
   return visit(JSON.parse(raw), "", "en");
 }
@@ -123,11 +139,8 @@ function mdxFiles(folder: string): string[] {
 
 export function hitsInRepository(root: string): { pages: number; hits: Hit[] } {
   const raw = readFileSync(join(root, "docs.json"), "utf8");
-  const locales = new Set(
-    (JSON.parse(raw) as { navigation: { languages: { language: string }[] } }).navigation.languages.map(
-      ({ language }) => language,
-    ),
-  );
+  const parsed: unknown = JSON.parse(raw);
+  const locales = parseLocales(parsed);
   const files = mdxFiles(root);
   const hits = files.flatMap((path) => {
     const file = relative(root, path);
@@ -141,7 +154,7 @@ function tally(hits: readonly Hit[], key: (hit: Hit) => string): string {
   const counts = new Map<string, number>();
   for (const hit of hits) counts.set(key(hit), (counts.get(key(hit)) ?? 0) + 1);
   return [...counts]
-    .sort(([, a], [, b]) => b - a)
+    .toSorted(([, a], [, b]) => b - a)
     .map(([name, count]) => `${name} ${count}`)
     .join(", ");
 }

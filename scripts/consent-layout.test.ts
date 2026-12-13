@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { chromium } from "playwright";
 
 test("keyboard focus clears the consent banner and either choice restores the reading area", async () => {
-  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+  const channel = process.env["PLAYWRIGHT_CHANNEL"];
+  const browser = await chromium.launch(channel ? { channel } : {});
   try {
     const page = await browser.newPage({ viewport: { width: 320, height: 568 } });
     await page.route("**/*", (route) => route.fulfill({

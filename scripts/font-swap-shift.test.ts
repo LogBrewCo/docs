@@ -12,8 +12,7 @@ const font = readFileSync(new URL("../fonts/Outfit-Variable.woff2", import.meta.
 
 // The paragraphs of a page, without its front matter, headings, tables, code, and components.
 const paragraphs = (path: string) =>
-  readFileSync(new URL(`../${path}.mdx`, import.meta.url), "utf8")
-    .split(/^---$/m)[2]
+  (readFileSync(new URL(`../${path}.mdx`, import.meta.url), "utf8").split(/^---$/m)[2] ?? "")
     .split(/\n\s*\n/)
     .map((block) => block.replace(/\s+/g, " ").replace(/`/g, "").trim())
     .filter((block) => block && !/^[<|#`-]|^\d+\./.test(block));
@@ -26,44 +25,57 @@ const html = (lang: string, path: string) => `<!doctype html>
 <style>body { margin: 0; width: 577px; font: 16px/28px var(--font-family-body-custom); }</style>
 </head><body>${paragraphs(path).map((text) => `<p>${text}</p>`).join("")}</body></html>`;
 
-const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
+const channel = process.env["PLAYWRIGHT_CHANNEL"];
+const browser = await chromium.launch(channel ? { channel } : {});
 afterAll(() => browser.close());
 
 // Returns the layout shift score from the moment the browser gets Outfit.
 const shiftWhenOutfitArrives = async (lang: string, path: string) => {
   const page = await browser.newPage();
-  let release = () => {};
-  const held = new Promise<void>((done) => (release = done));
-  let served = () => {};
-  const arrived = new Promise<void>((done) => (served = done));
+  const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
+  const { promise: arrived, resolve: served } = Promise.withResolvers<undefined>();
   await page.route("https://docs.test/**", async (route) => {
     if (!route.request().url().endsWith(".woff2")) return route.fulfill({ contentType: "text/html", body: html(lang, path) });
     await held;
     await route.fulfill({ contentType: "font/woff2", body: font });
-    served();
+    served(undefined);
   });
   await page.goto("https://docs.test/", { waitUntil: "domcontentloaded" });
-  const frames = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const frames = () =>
+    page.evaluate(
+      () =>
+        new Promise<void>((done) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              done();
+            });
+          });
+        }),
+    );
   await frames();
   await page.evaluate(() => {
-    const w = window as unknown as { shift: number };
-    w.shift = 0;
+    document.documentElement.dataset["lbShift"] = "0";
     new PerformanceObserver((list) => {
-      for (const entry of list.getEntries()) w.shift += (entry as unknown as { value: number }).value;
+      for (const entry of list.getEntries()) {
+        if ("value" in entry && typeof entry.value === "number") {
+          const current = Number(document.documentElement.dataset["lbShift"] ?? "0");
+          document.documentElement.dataset["lbShift"] = String(current + entry.value);
+        }
+      }
     }).observe({ type: "layout-shift" });
   });
-  release();
+  release(undefined);
   await arrived;
   await page.evaluate(() => document.fonts.ready);
   await frames();
-  const shift = await page.evaluate(() => (window as unknown as { shift: number }).shift);
+  const shift = await page.evaluate(() => Number(document.documentElement.dataset["lbShift"] ?? "0"));
   await page.close();
   return shift;
 };
 
 // The Arabic page checks the system font for Arabic pages. The English page checks the
 // metrics of the Latin fallback font.
-const pages = [
+const pages: readonly (readonly [string, string])[] = [
   ["ar", "ar/introduction"],
   ["en", "introduction"],
 ];

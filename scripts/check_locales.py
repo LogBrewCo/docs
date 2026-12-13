@@ -15,6 +15,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import TypedDict
 
 LOCALES = ["tr", "de", "es", "ja", "fr", "pt-BR", "it", "nl", "vi",
            "zh-Hans", "ko", "id", "pl", "ar"]
@@ -30,26 +31,40 @@ EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
 MAX_TITLE = 60
 
 
-def pages(nav):
+class ParsedPage(TypedDict):
+    meta: dict[str, str]
+    fences: list[str]
+    inline: set[str]
+    links: list[str]
+    components: Counter[str]
+    paragraphs: list[str]
+    text: str
+
+
+def pages(nav: object) -> list[tuple[str, str | int]]:
     """Flatten tabs, groups, and pages into a list of (kind, value) items."""
-    out = []
-    for item in nav if isinstance(nav, list) else [nav]:
+    out: list[tuple[str, str | int]] = []
+    items = nav if isinstance(nav, list) else [nav]
+    for item in items:
         if isinstance(item, str):
             out.append(("page", item))
             continue
-        if "href" in item:
-            out.append(("href", item["href"]))
+        if not isinstance(item, dict):
+            continue
+        href = item.get("href")
+        if isinstance(href, str):
+            out.append(("href", href))
         for key in ("tabs", "groups", "pages"):
-            if key in item:
+            if key in item and isinstance(item[key], list):
                 out.append((key, len(item[key])))
                 out += pages(item[key])
     return out
 
 
-def parse(path):
+def parse(path: Path) -> ParsedPage:
     text = path.read_text(encoding="utf-8")
     match = FRONTMATTER.match(text)
-    meta = {}
+    meta: dict[str, str] = {}
     if match:
         for line in match.group(1).splitlines():
             key, _, value = line.partition(":")
@@ -69,13 +84,13 @@ def parse(path):
     }
 
 
-def localize(link, locale):
+def localize(link: str, locale: str) -> str:
     if link.startswith("/") and not re.search(r"\.\w+(#|$)", link):
         return f"/{locale}{link}"
     return link
 
 
-def check_content(where, page, errors):
+def check_content(where: str, page: ParsedPage, errors: list[str]) -> None:
     old, new, since = EXPORTER_RENAME
     if any(old in fence for fence in page["fences"]):
         errors.append(f"{where}: a code block uses `{old}`; use `{new}`")
@@ -86,7 +101,7 @@ def check_content(where, page, errors):
             errors.append(f"{where}: `{old}` outside the note for Collectors before {since}; use `{new}`")
 
 
-def check_page(page, locale, errors):
+def check_page(page: str, locale: str, errors: list[str]) -> None:
     source, target = ROOT / f"{page}.mdx", ROOT / locale / f"{page}.mdx"
     en, tr = parse(source), parse(target)
     where = f"{locale}/{page}.mdx"
@@ -97,13 +112,10 @@ def check_page(page, locale, errors):
         errors.append(f"{where}: empty frontmatter value")
     if en["fences"] != tr["fences"]:
         errors.append(f"{where}: code blocks differ from English")
-    for code in sorted(en["inline"] ^ tr["inline"]):
-        errors.append(f"{where}: inline code differs from English: {code}")
+    errors.extend(f"{where}: inline code differs from English: {code}" for code in sorted(en["inline"] ^ tr["inline"]))
     want = Counter(localize(link, locale) for link in en["links"])
-    for link, count in (want - Counter(tr["links"])).items():
-        errors.append(f"{where}: missing link {link} (x{count})")
-    for link, count in (Counter(tr["links"]) - want).items():
-        errors.append(f"{where}: unexpected link {link} (x{count})")
+    errors.extend(f"{where}: missing link {link} (x{count})" for link, count in (want - Counter(tr["links"])).items())
+    errors.extend(f"{where}: unexpected link {link} (x{count})" for link, count in (Counter(tr["links"]) - want).items())
     if en["components"] != tr["components"]:
         errors.append(f"{where}: components differ from English")
     for link in set(tr["links"]):
@@ -115,7 +127,7 @@ def check_page(page, locale, errors):
             errors.append(f"{where}: no id=\"{anchor}\" in {file.relative_to(ROOT)}")
 
 
-def check_titles(errors):
+def check_titles(errors: list[str]) -> None:
     for path in sorted(ROOT.rglob("*.mdx")):
         if "node_modules" in path.parts:
             continue
@@ -125,13 +137,13 @@ def check_titles(errors):
                           f"keep it at {MAX_TITLE} or fewer: {title}")
 
 
-def main(selected):
-    errors = []
+def main(selected: list[str]) -> int:
+    errors: list[str] = []
     check_titles(errors)
     nav = json.loads((ROOT / "docs.json").read_text("utf-8"))["navigation"]
     languages = {item["language"]: item for item in nav.get("languages", [])}
     english = pages(languages.get("en", nav))
-    english_pages = [value for kind, value in english if kind == "page"]
+    english_pages = [value for kind, value in english if kind == "page" and isinstance(value, str)]
     for page in english_pages:
         check_content(f"{page}.mdx", parse(ROOT / f"{page}.mdx"), errors)
     for locale in selected or LOCALES:
@@ -139,10 +151,8 @@ def main(selected):
         if not folder.is_dir() and locale not in languages:
             continue
         found = {str(p.relative_to(folder))[:-4] for p in folder.rglob("*.mdx")}
-        for page in sorted(set(english_pages) - found):
-            errors.append(f"{locale}: missing page {page}")
-        for page in sorted(found - set(english_pages)):
-            errors.append(f"{locale}: page {page} has no English source")
+        errors.extend(f"{locale}: missing page {page}" for page in sorted(set(english_pages) - found))
+        errors.extend(f"{locale}: page {page} has no English source" for page in sorted(found - set(english_pages)))
         for page in sorted(found & set(english_pages)):
             check_page(page, locale, errors)
         if locale in languages:

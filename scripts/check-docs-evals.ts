@@ -287,7 +287,7 @@ function englishNavPages(root: string): ReadonlySet<string> {
   const raw: unknown = JSON.parse(readFileSync(docsPath, "utf8"));
   if (!isRecord(raw) || !isRecord(raw["navigation"])) return new Set();
   const nav = raw["navigation"];
-  const languages = Array.isArray(nav["languages"]) ? nav["languages"] : [];
+  const languages: unknown[] = Array.isArray(nav["languages"]) ? nav["languages"] : [];
   const english = languages.find((entry) => isRecord(entry) && entry["language"] === "en");
   const collected = new Set<string>();
   const walk = (node: unknown): void => {
@@ -553,7 +553,7 @@ export function loadEvalSuites(root: string, filterId?: string): readonly EvalSu
   }
   const files = readdirSync(evalsDir)
     .filter((name) => name.endsWith(".eval.yaml"))
-    .sort((left, right) => left.localeCompare(right));
+    .toSorted((left, right) => left.localeCompare(right));
   if (files.length === 0) {
     throw new Error("evals/ must contain at least one .eval.yaml file");
   }
@@ -702,7 +702,7 @@ async function runWithOpenAiApi(prompt: string, model: string): Promise<string> 
   if (!isRecord(body) || !Array.isArray(body["choices"])) {
     throw new Error("unexpected live eval API response shape");
   }
-  const firstChoice = body["choices"][0];
+  const firstChoice: unknown = body["choices"][0];
   if (!isRecord(firstChoice) || !isRecord(firstChoice["message"]) || typeof firstChoice["message"]["content"] !== "string") {
     throw new Error("live eval API response did not contain message content");
   }
@@ -716,19 +716,15 @@ async function runLiveEvals(
   model: string,
 ): Promise<{ readonly suites: number; readonly cases: number; readonly findings: readonly Finding[] }> {
   const suites = loadEvalSuites(root, filterId);
-  const findings: Finding[] = [];
-  let caseCount = 0;
-  for (const suite of suites) {
-    for (const evalCase of suite.cases) {
-      caseCount += 1;
-      const prompt = buildLivePrompt(root, suite, evalCase);
-      const output = runnerCmd
-        ? await runWithCli(runnerCmd, prompt)
-        : await runWithOpenAiApi(prompt, model);
-      findings.push(...gradeAgentOutput(suite.file, evalCase, output));
-    }
-  }
-  return { suites: suites.length, cases: caseCount, findings };
+  const caseJobs = suites.flatMap((suite) => suite.cases.map((evalCase) => ({ suite, evalCase })));
+  const findings = await caseJobs.reduce<Promise<Finding[]>>(async (accPromise, { suite, evalCase }) => {
+    const acc = await accPromise;
+    const prompt = buildLivePrompt(root, suite, evalCase);
+    const output = runnerCmd ? await runWithCli(runnerCmd, prompt) : await runWithOpenAiApi(prompt, model);
+    acc.push(...gradeAgentOutput(suite.file, evalCase, output));
+    return acc;
+  }, Promise.resolve([]));
+  return { suites: suites.length, cases: caseJobs.length, findings };
 }
 
 function readFlag(argv: readonly string[], name: string): string | undefined {
