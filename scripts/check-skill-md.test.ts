@@ -28,4 +28,15 @@ test("root skill.md satisfies the Agent Skills frontmatter contract", () => {
   expect(body).not.toContain("\u2013");
   expect(body).toContain("https://docs.logbrew.co/llms.txt");
   expect(body).toContain("https://logbrew.co/mcp");
+
+  for (const line of body.split("\n")) {
+    if (/^\s*\|/.test(line)) {
+      const codeSpans = line.match(/`[^`]*`/g) ?? [];
+      for (const span of codeSpans) {
+        expect(span).not.toContain("|");
+      }
+    }
+    const outsideCode = line.replace(/`[^`]*`/g, "");
+    expect(outsideCode).not.toMatch(/<[a-zA-Z_][a-zA-Z0-9_-]*>/);
+  }
 });
