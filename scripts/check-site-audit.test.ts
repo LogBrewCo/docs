@@ -24,6 +24,7 @@ import {
   shortMetaDescription,
   textNodeBudget,
   tooManyTextNodes,
+  unindexedNavigationPages,
   type Redirect,
 } from "./check-site-audit";
 
@@ -232,7 +233,46 @@ test("flags missing and short frontmatter descriptions by grapheme count and pas
   expect(shortMetaDescription("exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
 });
 
-test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120+ grapheme descriptions, use HTML headings, stay within 3 clicks, and match redirect sources", () => {
+test("flags .mdx pages omitted from docs.json navigation, duplicate entries, and missing files so llms.txt never drifts", () => {
+  const languages = [
+    {
+      language: "en",
+      tabs: [{ groups: [{ pages: ["introduction", "guides/docker", "guides/docker", "guides/ghost"] }] }],
+    },
+    {
+      language: "tr",
+      tabs: [{ groups: [{ pages: ["tr/introduction"] }] }],
+    },
+  ];
+  const files = [
+    "introduction.mdx",
+    "guides/docker.mdx",
+    "guides/kubernetes.mdx",
+    "tr/introduction.mdx",
+    "tr/guides/docker.mdx",
+  ];
+  const findings = unindexedNavigationPages(languages, files);
+  expect(findings.map(({ file, message }) => `${file} ${message}`)).toEqual([
+    "docs.json guides/docker: duplicate page in docs.json navigation for en",
+    "docs.json guides/ghost: listed in docs.json navigation for en but guides/ghost.mdx does not exist",
+    "guides/kubernetes.mdx guides/kubernetes: page is missing from docs.json navigation for en; Mintlify omits it from llms.txt and _llms/en/",
+    "tr/guides/docker.mdx tr/guides/docker: page is missing from docs.json navigation for tr; Mintlify omits it from llms.txt and _llms/tr/",
+  ]);
+
+  const synced = [
+    {
+      language: "en",
+      tabs: [{ groups: [{ pages: ["introduction", "guides/docker", "guides/kubernetes"] }] }],
+    },
+    {
+      language: "tr",
+      tabs: [{ groups: [{ pages: ["tr/introduction", "tr/guides/docker"] }] }],
+    },
+  ];
+  expect(unindexedNavigationPages(synced, files)).toEqual([]);
+});
+
+test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120+ grapheme descriptions, use HTML headings, stay within 3 clicks, match redirect sources, and index every page in docs.json", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);

@@ -1,4 +1,4 @@
-// Finds 9 site audit issues in the page sources before they reach the live site:
+// Finds 10 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
@@ -14,7 +14,9 @@
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
-//   localized copies more than 3 clicks from the website home page when JavaScript is off.
+//   localized copies more than 3 clicks from the website home page when JavaScript is off;
+// - an .mdx page missing from docs.json navigation (or a listed page duplicated or missing on
+//   disk), which causes Mintlify to omit it from llms.txt, _llms/<locale>/*.txt, and sitemap.xml.
 //
 //   bun test scripts/check-site-audit.test.ts
 import { readdirSync, readFileSync } from "node:fs";
@@ -568,14 +570,62 @@ export function deepTabPages(languages: readonly LanguageNav[] | undefined, intr
     }));
 }
 
+// Mintlify builds llms.txt, _llms/<locale>/*.txt, and sitemap.xml from docs.json navigation.
+// Any .mdx file absent from navigation still serves HTTP 200 but disappears from agent indexes.
+export function unindexedNavigationPages(
+  languages: readonly LanguageNav[] | undefined,
+  files: readonly string[],
+): Finding[] {
+  const findings: Finding[] = [];
+  const diskPages = new Set(files.map((file) => file.replaceAll("\\", "/").replace(/\.mdx$/u, "")));
+  const navByLocale = new Map<string, Set<string>>();
+  for (const entry of languages ?? []) {
+    const seen = new Set<string>();
+    const pages = (entry.tabs ?? []).flatMap((tab) => collectPages(tab.groups));
+    for (const page of pages) {
+      if (seen.has(page)) {
+        findings.push({
+          file: "docs.json",
+          line: 1,
+          message: `${page}: duplicate page in docs.json navigation for ${entry.language}`,
+        });
+      } else {
+        seen.add(page);
+      }
+      if (!diskPages.has(page)) {
+        findings.push({
+          file: "docs.json",
+          line: 1,
+          message: `${page}: listed in docs.json navigation for ${entry.language} but ${page}.mdx does not exist`,
+        });
+      }
+    }
+    navByLocale.set(entry.language, seen);
+  }
+  for (const file of files) {
+    const normalized = file.replaceAll("\\", "/");
+    const slug = normalized.replace(/\.mdx$/u, "");
+    const locale = pageLocale(normalized) ?? "en";
+    if (!navByLocale.get(locale)?.has(slug)) {
+      findings.push({
+        file: normalized,
+        line: 1,
+        message: `${slug}: page is missing from docs.json navigation for ${locale}; Mintlify omits it from llms.txt and _llms/${locale}/`,
+      });
+    }
+  }
+  return findings;
+}
+
 export function findingsInRepository(root: string): { pages: number; findings: Finding[] } {
   const raw = readFileSync(join(root, "docs.json"), "utf8");
   const parsed: unknown = JSON.parse(raw);
   const config = parseDocsConfig(parsed);
   const redirects = new Set(config.redirects.map(({ source }) => source));
   const files = mdxFiles(root);
-  const findings = files.flatMap((path) => {
-    const file = relative(root, path);
+  const relativeFiles = files.map((path) => relative(root, path));
+  const findings = files.flatMap((path, index) => {
+    const file = relativeFiles[index] ?? relative(root, path);
     const page = readFileSync(path, "utf8");
     return [
       ...redirectLinks(file, page, redirects),
@@ -593,7 +643,22 @@ export function findingsInRepository(root: string): { pages: number; findings: F
     ...literalParameterSources(raw),
     ...collapsedNavigationGroups(raw),
     ...deepTabPages(config.languages, intro),
+    ...unindexedNavigationPages(config.languages, relativeFiles),
   ];
   return { pages: files.length, findings: [...configFindings, ...findings] };
+}
+
+if (import.meta.main) {
+  const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
+  if (findings.length > 0) {
+    console.error(
+      [
+        `Site audit found ${findings.length} problem(s).`,
+        ...findings.map(({ file, line, message }) => `${file}:${line} ${message}`),
+      ].join("\n"),
+    );
+    process.exit(1);
+  }
+  console.log(`site audit ok (${pages} pages and docs.json)`);
 }
 
