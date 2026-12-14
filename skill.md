@@ -41,7 +41,7 @@ Do not use this skill for generic logging libraries that do not send to LogBrew.
 | One issue | `logbrew read issue <issue_id> --json` |
 | Issue evidence | `logbrew investigate issue <issue_id> --occurrence recommended --json` |
 | One trace | `logbrew read trace <trace_id> --project <id> --json` |
-| Change status | `logbrew issues resolve|archive|reopen <issue_id> --json` |
+| Change status | `logbrew issues resolve <issue_id> --json` (or `archive`, `reopen`) |
 | Change priority or assignee | `logbrew issues priority low <issue_id>`, `logbrew issues assign me <issue_id>` |
 | Live stream (JSON only) | `logbrew watch logs --json` |
 | Usage and quota | `logbrew usage --json` |
