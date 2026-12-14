@@ -4,23 +4,30 @@
   <img src="logo/logbrew-logo-transparent-512.png" alt="LogBrew pixel-art beer mug" width="96" height="96">
 </p>
 
-LogBrew is agent-first observability for developers. It helps developers and AI
-coding agents understand production from the terminal by reading logs, traces,
-issues, actions, releases, projects, and environments through the native
-`logbrew` CLI and API.
+LogBrew is agent-first observability for developers and any AI agent. Collect
+errors, logs, distributed traces, app metrics, and product analytics across
+releases, projects, and environments. Read production evidence through the
+[web app](https://logbrew.co/en), the native `logbrew` CLI, the REST API, or
+the hosted MCP server at `https://logbrew.co/mcp`. Send telemetry with 49
+official SDK packages or OpenTelemetry (OTLP/HTTP).
 
-Telemetry is the structured data an app sends while it runs: log messages,
-trace spans, grouped issues, product actions, releases, and environments.
-LogBrew keeps that data readable from the CLI so agents can collect evidence
-before proposing code changes.
+Start with a generous free tier, no card needed: 100,000 errors, 50 GB of logs
+and actions, 50 GB of app metrics, 50 million trace spans, up to 5 GB of
+release artifacts, 30-day retention, and unlimited team members and projects.
+Every feature is included on every plan. See [LogBrew pricing](https://logbrew.co/en/pricing).
 
 ## What LogBrew helps with
 
-- Read production context without opening a dashboard.
-- Use stable `--json` output for AI coding agents and local tools.
-- Connect logs, traces, issues, and actions with release and environment
-  filters.
-- Triage grouped issues from the terminal.
+- Read production errors, logs, traces, metrics, and product analytics from the
+  terminal, web app, REST API, or hosted MCP server.
+- Use stable `--json` CLI output and machine-readable Markdown docs for AI
+  coding agents and local scripts.
+- Connect logs, traces, grouped issues, metrics, and actions with release and
+  environment filters.
+- Ingest from 49 official SDK packages or standard OpenTelemetry (OTLP/HTTP)
+  exporters and collectors.
+- Triage grouped issues, inspect root-cause evidence, and verify fixes from the
+  terminal or an MCP client.
 
 ## Start here
 
@@ -38,27 +45,40 @@ Other install paths include the GitHub Release installers,
 
 | Page | Use it for |
 | --- | --- |
-| Introduction | What LogBrew is and what it tracks. |
-| Quickstart | Log in, set up telemetry, and read JSON from the CLI. |
-| AI coding agents | Follow a read-first investigation loop for coding agents. |
-| Troubleshooting | Fix common CLI, telemetry, filter, and trace lookup problems. |
-| CLI reference | Check command grammar and common filters. |
-| Response formats | Read the JSON shapes for lists, cursor pages, and errors. |
+| [Introduction](https://docs.logbrew.co/introduction) | What LogBrew is and what signals it tracks. |
+| [Quickstart](https://docs.logbrew.co/quickstart) | Sign in, set up telemetry, and read JSON from the CLI. |
+| [SDK integration](https://docs.logbrew.co/guides/sdk-ingestion) | Pick a LogBrew SDK or OTLP path for your runtime. |
+| [Connect an AI agent with MCP](https://docs.logbrew.co/guides/mcp) | Connect any MCP client to `https://logbrew.co/mcp`. |
+| [AI coding agents](https://docs.logbrew.co/guides/ai-agents) | Follow a read-first investigation loop for coding agents. |
+| [Troubleshooting](https://docs.logbrew.co/guides/troubleshooting) | Fix common CLI, telemetry, filter, and trace lookup problems. |
+| [CLI reference](https://docs.logbrew.co/reference/cli) | Check command grammar and common filters. |
+| [Response formats](https://docs.logbrew.co/reference/telemetry-response-shapes) | Read the JSON shapes for lists, cursor pages, and errors. |
 
 ## Documentation map
 
 | Section | What it covers |
 | --- | --- |
-| Start | Product overview and first working CLI flow. |
+| Start | Product overview, quickstart, and setup verification. |
 | Concepts | Telemetry, structured logging, error logs and error tracking, distributed tracing, product analytics, releases, and projects. |
-| Guides | SDK setup, Browser JavaScript, FastAPI, Django, Bun, Fastify, NestJS, Hono, Prisma, BullMQ, KafkaJS, RabbitMQ, AWS SQS, Cloudflare Workers, AWS Lambda, React, Vue, Svelte, Angular, PHP, Symfony, Ruby, Swift, ASP.NET Core, Go, Go Gin, Rust, C and C++, Java, Kotlin, Objective-C, and Unity guides, OpenTelemetry (OTLP), Deno and Langflow telemetry, Prometheus metrics, Docker and Kubernetes telemetry, Fluent Bit and Vector log shipping, Temporal metrics and traces, OpenRouter, Ollama, and LiteLLM LLM traces, Google ADK, Strands Agents, LangChain, LlamaIndex, and OpenAI Agents SDK agent traces, Claude Code and Cline telemetry and MCP setup, Supabase, Vercel, and Coolify log drains, safe capture, key rotation, product events, source maps, CLI usage, AI-agent workflow, the VS Code and Cursor extension, the n8n node, troubleshooting, and issue triage. |
-| Reference | Terminology, CLI grammar, telemetry API, filters, response shapes, errors, and account API. |
+| Guides | SDK integration across 49 packages (JavaScript, Browser, Node.js, Bun, Express, Fastify, NestJS, Hono, Prisma, BullMQ, KafkaJS, RabbitMQ, AWS SQS, Cloudflare Workers, AWS Lambda, React, Next.js, Vue, Nuxt, Svelte, Angular, Astro, React Native, Python, Flask, FastAPI, Django, LangChain, LlamaIndex, OpenAI Agents SDK, PHP, Laravel, Symfony, Ruby, Rails, Go, Go Gin, Rust, C and C++, Java, Kotlin, Android, Swift, Objective-C, Apple crashes and hangs, ASP.NET Core, and Unity), OpenTelemetry (OTLP/HTTP), Deno, Prometheus metrics, Docker, Kubernetes, Fluent Bit, Vector, Temporal, OpenRouter, Ollama, LiteLLM, Google ADK, Strands Agents, Langflow, Claude Code telemetry, Supabase, Vercel, and Coolify log drains, safe capture, key rotation, product events, source maps, GitHub Action, CLI usage, AI-agent workflow, MCP, MCP clients, Cline, the VS Code and Cursor extension, the n8n node, troubleshooting, issue triage, and the Support API. |
+| Reference | Terminology, CLI grammar, CLI issue commands, telemetry API, direct native envelope, filters, response shapes, analytics and investigation responses, errors, rate limits, webhooks, versioning, and account API. |
 
 ## Links
 
-- [LogBrew docs](https://docs.logbrew.co)
+- [LogBrew docs](https://docs.logbrew.co/introduction)
 - [LogBrew website](https://logbrew.co/en)
+- [LogBrew pricing](https://logbrew.co/en/pricing)
+- [Full docs index (llms.txt)](https://docs.logbrew.co/llms.txt)
+- [Docs agent skill (skill.md)](https://docs.logbrew.co/skill.md)
+- [Agent card (agent-card.json)](https://logbrew.co/.well-known/agent-card.json)
+- [Tessl skill registry](https://tessl.io/registry/logbrew/logbrew)
+- [APIs.io provider entry](https://apis.io/providers/logbrew/)
 - [LogBrewCo on GitHub](https://github.com/LogBrewCo)
+- [LogBrewCo/sdk](https://github.com/LogBrewCo/sdk)
+- [LogBrewCo/cli](https://github.com/LogBrewCo/cli)
+- [LogBrewCo/mcp](https://github.com/LogBrewCo/mcp)
+- [LogBrewCo/observability](https://github.com/LogBrewCo/observability)
+- [LogBrewCo/homebrew-tap](https://github.com/LogBrewCo/homebrew-tap)
 
 ## Brand asset check
 
@@ -85,6 +105,18 @@ python3 scripts/check_locales.py
 
 Every locale is in the `docs.json` language switcher. A new locale joins it
 only when all its pages exist.
+
+## Site audit and navigation coverage check
+
+The site audit check verifies links, redirect rules, page size and text-node
+budgets, semantic landmarks, locale language detection, meta descriptions, HTML
+headings, click depth, and 1:1 coverage between `.mdx` files and `docs.json`
+navigation so every published page appears in `llms.txt` and `_llms/<locale>/`:
+
+```bash
+bun test scripts/check-site-audit.test.ts
+bun scripts/check-site-audit.ts
+```
 
 ## Copy check
 
