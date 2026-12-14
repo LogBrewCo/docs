@@ -31,25 +31,28 @@ EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
 # characters, so the page title keeps 10 characters for that suffix.
 MAX_TITLE = 60
 # Variants that drifted into translated pages, mapped to the approved term in
-# each locale's reference/terminology.mdx. Code, links, anchors, bold UI
-# labels, and English UI or CLI names are exempt.
+# each locale's reference/terminology.mdx. Code, links, anchors, API paths,
+# bold UI labels, and English UI or CLI names are exempt.
 TERMS: dict[str, dict[str, str]] = {
     "ar": {r"(?:مفتاح|مفاتيح)\s+(?:ال)?إدخال": "مفتاح الاستيعاب", r"آثار\s+التنقل": "Breadcrumb",
            r"التكديس": "إطار المكدّس"},
-    "de": {r"Stack-Frame": "Stackframe", r"Exception-Kette": "Ausnahmekette"},
+    "de": {r"Stack-Frame": "Stackframe", r"Exception-Kette": "Ausnahmekette", r"\bBreadcrumbs?\b": "vorheriger Schritt"},
     "es": {r"migas?\s+de\s+(?:rastro|pan)": "paso anterior", r"(?<!\()\bbreadcrumbs?\b(?!\))": "paso anterior"},
     "fr": {r"\bissues?\b(?!\s+d[eu'’])": "problème"},
-    "id": {r"\b[Ii]ssues?\b": "masalah"},
-    "it": {r"\b[Cc]hiav[ei]\s+di\s+acquisizione": "chiave di ingestione", r"\b[Ss]tack\s+frame": "frame dello stack"},
-    "ja": {r"イシュー": "課題"},
+    "id": {r"\b[Ii]ssues?\b": "masalah", r"\b[Ee]vents?\b(?!\s+(?:loop|handler|Viewer)\b)": "peristiwa"},
+    "it": {r"\b[Cc]hiav[ei]\s+di\s+acquisizione": "chiave di ingestione", r"\b[Ss]tack\s+frame": "frame dello stack",
+           r"\b[Ii]ssues?\b": "problema"},
+    "ja": {r"イシュー": "課題", r"(?<!直前の手順（)ブレッドクラム|パンくず": "直前の手順"},
     "nl": {r"invoersleutel": "ingest-sleutel"},
     "pl": {r"\bklucz\w*\s+przesyłania": "klucz wysyłania", r"\bślad\w*\s+nawigacji": "breadcrumb"},
-    "tr": {r"\bveri\s+alma\s+anahtar": "alım anahtarı", r"\biz\s+kırıntı": "önceki adım", r"\b[Ee]ylem": "aksiyon"},
-    "vi": {r"\bkhóa\s+nạp\b": "khóa gửi dữ liệu"},
-    "zh-Hans": {r"采集密钥": "接入密钥", r"产品行为": "产品操作", r"面包屑": "操作记录"},
+    "pt-BR": {r"\b[Ii]ssues?\b": "problema"},
+    "tr": {r"\bveri\s+alma\s+anahtar": "alım anahtarı", r"\biz\s+kırıntı": "önceki adım", r"\b[Ee]ylem": "aksiyon",
+           r"\b[Yy]apay\s+zek[aâ]\s+(?:asistan|ajan|agent)": "AI agent"},
+    "vi": {r"\bkhóa\s+nạp\b": "khóa gửi dữ liệu", r"\bnhật\s+ký\b(?!\s+thay\s+đổi)": "log"},
+    "zh-Hans": {r"采集密钥": "接入密钥", r"产品行为": "产品操作", r"面包屑": "操作记录", r"故障排查": "排查常见问题"},
 }
 TERM_EXEMPT = re.compile(r"\]\([^)]*\)|\b(?:id|href)=\"[^\"]*\"|\btitle=\"[a-z]+\"|\*\*[^*\n]+\*\*"
-                         r"|\bNew Issue\b|\ban issue\b|\blogs, issues, actions\b|\| issues \(")
+                         r"|\bNew Issue\b|\ban issue\b|\blogs, issues, actions\b|\| issues \(|/api/[^\s,\"`]+")
 
 
 class ParsedPage(TypedDict):
