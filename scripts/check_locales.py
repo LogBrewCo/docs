@@ -27,6 +27,7 @@ LINK = re.compile(r"\]\(([^)\s]+)\)|href=\"([^\"]+)\"")
 COMPONENT = re.compile(r"<([A-Z][A-Za-z]*)[\s>/]")
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
+EXPORTER_RENAME_RE = re.compile(r"(?<!otelcol\.exporter\.)\botlphttp\b")
 # The site serves "<title> - LogBrew". Search tools flag a served title over 70
 # characters, so the page title keeps 10 characters for that suffix.
 MAX_TITLE = 60
@@ -118,12 +119,12 @@ def localize(link: str, locale: str) -> str:
 
 def check_content(where: str, page: ParsedPage, errors: list[str]) -> None:
     old, new, since = EXPORTER_RENAME
-    if any(old in fence for fence in page["fences"]):
+    if any(EXPORTER_RENAME_RE.search(fence) for fence in page["fences"]):
         errors.append(f"{where}: a code block uses `{old}`; use `{new}`")
     for paragraph in page["paragraphs"]:
         if re.search(r"^\|.*\|[ \t]*\n\w[^|\n]*$", paragraph, re.M):
             errors.append(f"{where}: add a blank line after the table so the next paragraph is not a row")
-        if old in paragraph and not (new in paragraph and since in paragraph):
+        if EXPORTER_RENAME_RE.search(paragraph) and not (new in paragraph and since in paragraph):
             errors.append(f"{where}: `{old}` outside the note for Collectors before {since}; use `{new}`")
 
 
