@@ -47,8 +47,10 @@ TERMS: dict[str, dict[str, str]] = {
     "pl": {r"\bklucz\w*\s+przesyłania": "klucz wysyłania", r"\bślad\w*\s+nawigacji": "breadcrumb"},
     "pt-BR": {r"\b[Ii]ssues?\b": "problema"},
     "tr": {r"\bveri\s+alma\s+anahtar": "alım anahtarı", r"\biz\s+kırıntı": "önceki adım", r"\b[Ee]ylem": "aksiyon",
-           r"\b[Yy]apay\s+zek[aâ]\s+(?:asistan|ajan|agent)": "AI agent"},
-    "vi": {r"\bkhóa\s+nạp\b": "khóa gửi dữ liệu", r"\bnhật\s+ký\b(?!\s+thay\s+đổi)": "log"},
+           r"\b[Yy]apay\s+zek[aâ]\s+(?:asistan|ajan|agent)": "AI agent",
+           r"\b[Kk]odlama\s+asistan": "AI agent"},
+    "vi": {r"\bkhóa\s+nạp\b": "khóa gửi dữ liệu", r"\bnhật\s+ký\b(?!\s+thay\s+đổi)": "log",
+           r"\b[Dd]ấu\s+vết\b(?!\s+ngăn\s+xếp)": "trace"},
     "zh-Hans": {r"采集密钥": "接入密钥", r"产品行为": "产品操作", r"面包屑": "操作记录", r"故障排查": "排查常见问题"},
 }
 TERM_EXEMPT = re.compile(r"\]\([^)]*\)|\b(?:id|href)=\"[^\"]*\"|\btitle=\"[a-z]+\"|\*\*[^*\n]+\*\*"
