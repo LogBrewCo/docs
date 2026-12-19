@@ -67,10 +67,16 @@ def check() -> None:
         raise ValueError("documentation must use the shared Outfit font")
     if not (ROOT / font["source"].lstrip("/")).is_file():
         raise ValueError("Outfit font is missing")
-    if "geist" in (ROOT / "style.css").read_text(encoding="utf-8").lower():
+    css = (ROOT / "style.css").read_text(encoding="utf-8").lower()
+    if "geist" in css:
         raise ValueError("retired typography must not override Outfit")
-    if docs_config.get("colors") != {"primary": "#9A4A12", "light": "#F2A20C", "dark": "#FECB17"}:
-        raise ValueError("documentation colors must be copper #9A4A12, amber #F2A20C, and lager #FECB17")
+    # Use the same copper and ink mix as links in light mode.
+    # Mintlify uses the dark accent as a mark on both backgrounds. Deep amber
+    # has 3.49:1 contrast on paper and 4.98:1 on the dark background.
+    if docs_config.get("colors") != {"primary": "#783C10", "light": "#F2A20C", "dark": "#C46E0A"}:
+        raise ValueError("documentation colors must be the copper and ink mix #783C10, amber #F2A20C, and deep amber #C46E0A")
+    if "--lb-lager: #fecb17;" not in css:
+        raise ValueError("the primary action and dark focus ring must keep lager #FECB17")
     if docs_config.get("background") != {"color": {"light": "#FBF6EA", "dark": "#14120B"}}:
         raise ValueError("documentation pages must be paper #FBF6EA in light mode and stout #14120B in dark mode")
     # A root-relative logo path loads from a separate image host that many

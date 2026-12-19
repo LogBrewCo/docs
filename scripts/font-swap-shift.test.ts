@@ -2,8 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
 
-// On a slow connection, Outfit arrives after the first paint and replaces the fallback font. Text
-// must keep its line breaks and height then, or the page below it moves (Lighthouse layout shift).
+// If Outfit arrives after first paint, the text must keep its line breaks and height.
 // Each case renders the prose of 1 real page with style.css and, like the live site, preloads Outfit.
 // The test holds the font until after the first paint.
 
@@ -22,7 +21,7 @@ const html = (lang: string, path: string) => `<!doctype html>
 <link rel="preload" href="/fonts/Outfit-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <style>@font-face { font-family: "Outfit"; src: url("/fonts/Outfit-Variable.woff2") format("woff2"); font-display: swap; }</style>
 <style>${css}</style>
-<style>body { margin: 0; width: 577px; font: 16px/28px var(--font-family-body-custom); }</style>
+<style>body { margin: 0; max-width: 577px; font: 16px/28px var(--font-family-body-custom); }</style>
 </head><body>${paragraphs(path).map((text) => `<p>${text}</p>`).join("")}</body></html>`;
 
 const channel = process.env["PLAYWRIGHT_CHANNEL"];
@@ -30,17 +29,17 @@ const browser = await chromium.launch(channel ? { channel } : {});
 afterAll(() => browser.close());
 
 // Returns the layout shift score from the moment the browser gets Outfit.
-const shiftWhenOutfitArrives = async (lang: string, path: string) => {
-  const page = await browser.newPage();
+const shiftWhenOutfitArrives = async (lang: string, path: string, width: number) => {
+  const page = await browser.newPage({ viewport: { width, height: 900 } });
   const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
   const { promise: arrived, resolve: served } = Promise.withResolvers<undefined>();
-  await page.route("https://docs.test/**", async (route) => {
+  await page.route("http://127.0.0.1/**", async (route) => {
     if (!route.request().url().endsWith(".woff2")) return route.fulfill({ contentType: "text/html", body: html(lang, path) });
     await held;
     await route.fulfill({ contentType: "font/woff2", body: font });
     served(undefined);
   });
-  await page.goto("https://docs.test/", { waitUntil: "domcontentloaded" });
+  await page.goto("http://127.0.0.1/", { waitUntil: "domcontentloaded" });
   const frames = () =>
     page.evaluate(
       () =>
@@ -52,6 +51,7 @@ const shiftWhenOutfitArrives = async (lang: string, path: string) => {
           });
         }),
     );
+  await page.waitForFunction(() => performance.getEntriesByType("paint").length > 0);
   await frames();
   await page.evaluate(() => {
     document.documentElement.dataset["lbShift"] = "0";
@@ -73,15 +73,14 @@ const shiftWhenOutfitArrives = async (lang: string, path: string) => {
   return shift;
 };
 
-// The Arabic page checks the system font for Arabic pages. The English page checks the
-// metrics of the Latin fallback font.
-const pages: readonly (readonly [string, string])[] = [
-  ["ar", "ar/introduction"],
-  ["en", "introduction"],
+const pages: readonly (readonly [string, string, number])[] = [
+  ["ar", "ar/introduction", 577],
+  ["en", "introduction", 577],
+  ["en", "reference/telemetry-api", 320],
 ];
 
-for (const [lang, path] of pages) {
-  test(`${path} keeps its layout when Outfit arrives after the first paint`, async () => {
-    expect(await shiftWhenOutfitArrives(lang, path)).toBe(0);
+for (const [lang, path, width] of pages) {
+  test(`${path} keeps its layout at ${width}px when Outfit arrives after first paint`, async () => {
+    expect(await shiftWhenOutfitArrives(lang, path, width)).toBe(0);
   });
 }
