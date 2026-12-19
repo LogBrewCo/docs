@@ -210,6 +210,12 @@
     bannerSize.observe(banner);
   };
 
+  // Closing search with Escape can leave keyboard focus on the page body.
+  let closingSearch = null;
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closingSearch = document.querySelector('[data-search-item="dialog"]');
+  }, true);
+
   // Mintlify updates the page copy label after the clipboard operation completes.
   // Code snippets already have their own status region.
   let pending = false;
@@ -218,6 +224,29 @@
     document.querySelectorAll("#page-context-menu-button:not([aria-live])").forEach((button) => {
       button.setAttribute("aria-live", "polite");
     });
+
+    if (closingSearch && !closingSearch.isConnected) {
+      closingSearch = null;
+      if (document.activeElement === document.body) {
+        const triggers = document.querySelectorAll("#search-bar-entry, #search-bar-entry-mobile");
+        Array.from(triggers).find((trigger) => trigger.getClientRects().length)?.focus();
+      }
+    }
+
+    // Include the visible shortcut in the search name and the description in each card link.
+    for (const label of document.querySelectorAll('[data-search-item="trigger-label"]')) {
+      if (label.textContent.trim()) label.closest("button")?.removeAttribute("aria-label");
+    }
+
+    for (const card of document.querySelectorAll('.card[role="link"][aria-labelledby]')) {
+      const title = card.querySelector('[data-component-part="card-title"]');
+      const content = card.querySelector('[data-component-part="card-content"]');
+      if (title?.id && content?.id && card.getAttribute("aria-labelledby") === title.id) {
+        // Separate adjacent text when the card is copied or read aloud.
+        if (title.nextSibling === content) title.after(" ");
+        card.setAttribute("aria-labelledby", title.id + " " + content.id);
+      }
+    }
 
     // The docs replace the footer on page changes. Restore Cookie Settings if it is missing.
     const footer = document.getElementById("footer");
