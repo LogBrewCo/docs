@@ -511,7 +511,7 @@ function parseNavNodes(raw: unknown): readonly NavNode[] | undefined {
   return nodes;
 }
 
-function parseDocsConfig(raw: unknown): {
+export function parseDocsConfig(raw: unknown): {
   readonly redirects: readonly { readonly source: string }[];
   readonly languages: readonly LanguageNav[];
 } {
@@ -542,7 +542,7 @@ function parseDocsConfig(raw: unknown): {
   return { redirects, languages };
 }
 
-function collectPages(nodes: readonly NavNode[] | undefined): string[] {
+export function collectPages(nodes: readonly NavNode[] | undefined): string[] {
   const collected: string[] = [];
   for (const node of nodes ?? []) {
     if (typeof node === "string") {

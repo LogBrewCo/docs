@@ -131,6 +131,25 @@ bun test scripts/check-copy-slop.test.ts
 bun scripts/check-copy-slop.ts
 ```
 
+## Ask the docs
+
+Select **Ask the docs** or press **Alt + /**. Enter a question and press
+**Enter**. Follow the link below the answer to read the source page.
+Press **Esc** to return to the page.
+
+The first time you open the question box, your browser loads the index for
+the current language. Questions stay in your browser. The index contains
+excerpts and commands from the pages in `docs.json`.
+
+After editing a page, navigation, or the answer scripts, rebuild the
+language indexes in `answers/` and the browser script `ask.js`.
+Include the updated files with your changes.
+
+```bash
+bun scripts/build-answers.ts
+bun test scripts/answers.test.ts
+```
+
 ## Table code line breaks
 
 `table-code-breaks.js` lets a long code value in a table wrap between its
