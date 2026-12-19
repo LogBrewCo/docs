@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { prepare } from "./answers";
-import { bundle, indexes } from "./build-answers";
+import { bundle, indexes, mcpIntro } from "./build-answers";
 
 const english = prepare(JSON.parse(readFileSync("answers/en.txt", "utf8")), "en");
 
@@ -23,6 +23,13 @@ test("each example answers from the current docs in the reader's language", asyn
       expect(second?.path).toBe(prefix + "/guides/mcp");
       expect(second?.text).toContain("https://logbrew.co/mcp");
     }
+  }
+});
+
+test("the MCP introduction must name the exact endpoint in inline code", () => {
+  expect(mcpIntro("서버는 `https://logbrew.co/mcp`에서 작동합니다.")).toBe("서버는 https://logbrew.co/mcp에서 작동합니다.");
+  for (const url of ["https://example.org/https://logbrew.co/mcp", "https://logbrew.co/mcp-preview", "https://logbrew.co/mcp?test"]) {
+    expect(mcpIntro("Connect to `" + url + "`.")).toBeUndefined();
   }
 });
 
