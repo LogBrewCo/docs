@@ -91,6 +91,14 @@ function plain(text: string): string {
     .replaceAll(/\s+/gu, " ").trim();
 }
 
+export function mcpIntro(body: string) {
+  const first = body.trim().split(/\n\s*\n/u, 1)[0] ?? "";
+  for (const [, value] of first.matchAll(/`([^`\n]+)`/gu)) {
+    if (value === "https://logbrew.co/mcp") return plain(first);
+  }
+  return undefined;
+}
+
 function extract(route: string, copy: Language): Page {
   const mdx = readFileSync(join(root, route + ".mdx"), "utf8");
   const [, metadata, body] = mdx.split(/^---\s*$/mu);
@@ -138,8 +146,8 @@ function extract(route: string, copy: Language): Page {
     if (step) page.push([(copy.examples[1].includes("MCP") ? "" : copy.examples[1]) + " rotate ingest key", plain(step)]);
   }
   if (slug === "mcp") {
-    const lead = intro(body.trim());
-    if (lead.includes("https://logbrew.co/mcp")) {
+    const lead = mcpIntro(body);
+    if (lead) {
       page.push(["setup MCP", lead]);
       page.push(["MCP URL setup connect client " + (copy.examples[1].includes("MCP") ? copy.examples[1] : ""), lead]);
     }
