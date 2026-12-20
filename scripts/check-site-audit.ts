@@ -436,6 +436,25 @@ function parseYamlScalar(raw: string): string {
   return trimmed;
 }
 
+export function bareUrlsInDescription(file: string, page: string): Finding[] {
+  const block = frontmatterBlock.exec(page);
+  if (block?.[1] === undefined) return [];
+  const match = frontmatterDescriptionLine.exec(block[1]);
+  if (match?.[1] === undefined) return [];
+  const value = parseYamlScalar(match[1]);
+  if (!/https?:\/\//iu.test(value)) return [];
+  const headOffset = page.indexOf("\n") + 1;
+  const line = lineAt(page, headOffset + match.index);
+  return [
+    {
+      file,
+      line,
+      message:
+        "frontmatter description contains a bare URL; Mintlify auto-links it into an unanchored or broken page link (name the service in prose and keep the exact URL in backticks in the page body)",
+    },
+  ];
+}
+
 export function shortMetaDescription(file: string, page: string): Finding[] {
   const block = frontmatterBlock.exec(page);
   if (block?.[1] === undefined) {
@@ -634,6 +653,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...lowSemanticHtml(file, page),
       ...nonEnglishLanguageDrift(file, page),
       ...shortMetaDescription(file, page),
+      ...bareUrlsInDescription(file, page),
       ...markdownHeadings(file, page),
     ];
   });
