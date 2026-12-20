@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  bareUrlsInDescription,
   collapsedNavigationGroups,
   deepTabPages,
   detectedSourceLanguage,
@@ -29,6 +30,23 @@ import {
 } from "./check-site-audit";
 
 const redirects = new Set(["/concepts/logs"]);
+
+test("flags bare URLs in frontmatter descriptions", () => {
+  const withUrl = [
+    "---",
+    'title: "Cline setup"',
+    'description: "Connect Cline to https://logbrew.co/mcp and export telemetry over OTLP/HTTP with environment variables and CLI verification."',
+    "---",
+  ].join("\n");
+  const clean = [
+    "---",
+    'title: "Cline setup"',
+    'description: "Connect Cline to the hosted LogBrew MCP server and export telemetry over OTLP/HTTP with environment variables and CLI verification."',
+    "---",
+  ].join("\n");
+  expect(bareUrlsInDescription("guides/cline.mdx", withUrl)).toHaveLength(1);
+  expect(bareUrlsInDescription("guides/cline.mdx", clean)).toEqual([]);
+});
 
 test("flags links to the website root and to redirect sources", () => {
   const page = [
