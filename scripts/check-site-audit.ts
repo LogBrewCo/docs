@@ -1,4 +1,4 @@
-// Finds 13 site audit issues in the page sources before they reach the live site:
+// Finds 14 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
@@ -17,6 +17,8 @@
 //   engines truncate in snippets;
 // - an English page with fewer than 2 incoming internal links from other English pages, which
 //   weakens internal discovery;
+// - an English page with fewer than 400 rendered prose words (excluding frontmatter and fenced
+//   code blocks), which search audits flag as thin content;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
@@ -419,6 +421,9 @@ export const minDescriptionGraphemes = 120;
 export const maxEnglishTitleGraphemes = 50;
 export const maxDescriptionGraphemes = 160;
 export const minEnglishInlinks = 2;
+export const minEnglishProseWords = 400;
+const markdownLinkLabel = /\[([^\]]+)\]\([^)]+\)/gu;
+const proseWordPattern = /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/gu;
 const graphemeSegmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
 const frontmatterBlock = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
 const frontmatterTitleLine = /^title:[ \t]*(.*)$/mu;
@@ -480,6 +485,27 @@ export function shortMetaDescription(file: string, page: string): Finding[] {
       file,
       line: description.line,
       message: `frontmatter description has ${count} graphemes, under the ${minDescriptionGraphemes}-grapheme floor; expand it with concrete facts from the page`,
+    },
+  ];
+}
+
+export function englishProseWordCount(page: string): number {
+  const stripped = stripFrontmatter(page)
+    .replaceAll(fence, " ")
+    .replaceAll(htmlTagPattern, " ")
+    .replaceAll(markdownLinkLabel, "$1");
+  return [...stripped.matchAll(proseWordPattern)].length;
+}
+
+export function thinEnglishPage(file: string, page: string): Finding[] {
+  if (pageLocale(file) !== undefined) return [];
+  const words = englishProseWordCount(page);
+  if (words >= minEnglishProseWords) return [];
+  return [
+    {
+      file,
+      line: 1,
+      message: `English page has ${words} prose words (excluding frontmatter and code blocks), under the ${minEnglishProseWords}-word floor; expand it with concrete guidance or consolidate thin stubs`,
     },
   ];
 }
@@ -766,6 +792,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...lowSemanticHtml(file, page),
       ...nonEnglishLanguageDrift(file, page),
       ...englishTitleLength(file, page),
+      ...thinEnglishPage(file, page),
       ...shortMetaDescription(file, page),
       ...longMetaDescription(file, page),
       ...bareUrlsInDescription(file, page),

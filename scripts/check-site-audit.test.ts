@@ -7,6 +7,7 @@ import {
   deepTabPages,
   detectedSourceLanguage,
   docsConfigDescription,
+  englishProseWordCount,
   englishTitleLength,
   estimatedHtmlBytes,
   estimatedLandmarkRatio,
@@ -22,6 +23,7 @@ import {
   maxEnglishTitleGraphemes,
   minDescriptionGraphemes,
   minEnglishInlinks,
+  minEnglishProseWords,
   minLandmarkRatio,
   nonEnglishLanguageDrift,
   oversizedPage,
@@ -30,6 +32,7 @@ import {
   redirectLinksInConfig,
   shortMetaDescription,
   textNodeBudget,
+  thinEnglishPage,
   tooManyTextNodes,
   underlinkedEnglishPages,
   unindexedNavigationPages,
@@ -271,6 +274,22 @@ test("flags missing or over-50-grapheme English titles while allowing 50 graphem
 
   // Localized pages stay governed by the locale check rather than the 50-grapheme English cap.
   expect(englishTitleLength("de/guides/over.mdx", `---\ntitle: "${over}"\n---\n`)).toEqual([]);
+});
+
+test("flags English pages under 400 prose words excluding frontmatter and code blocks while passing at 400 and skipping localized pages", () => {
+  const codeBlock = "```json\n" + '{ "field": "ignored value inside fenced code" }\n'.repeat(120) + "```\n";
+  const thinBody = `${"word ".repeat(minEnglishProseWords - 1).trim()}\n\n${codeBlock}`;
+  const thinPage = `---\ntitle: "Thin"\ndescription: "${"summary ".repeat(20).trim()}"\n---\n\n<h2 noAnchor>Heading</h2>\n\n${thinBody}`;
+  expect(englishProseWordCount(thinPage)).toBe(minEnglishProseWords);
+
+  const underPage = `---\ntitle: "Thin"\ndescription: "${"summary ".repeat(20).trim()}"\n---\n\n${"word ".repeat(minEnglishProseWords - 1).trim()}\n\n${codeBlock}`;
+  expect(englishProseWordCount(underPage)).toBe(minEnglishProseWords - 1);
+  const findings = thinEnglishPage("guides/thin.mdx", underPage);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]?.message).toContain(`under the ${minEnglishProseWords}-word floor`);
+
+  expect(thinEnglishPage("guides/exact.mdx", thinPage)).toEqual([]);
+  expect(thinEnglishPage("de/guides/thin.mdx", underPage)).toEqual([]);
 });
 
 test("flags frontmatter and docs.json descriptions over 160 graphemes across all locales and passes at 160", () => {
