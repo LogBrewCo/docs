@@ -9,9 +9,9 @@ requests to api.indexnow.org and to Naver's own IndexNow endpoint at the same ti
 and reports each answer on its own. A version that every endpoint accepted gets a
 successful "IndexNow" commit status. When no recent version has one, or that
 version did not have the key file, it sends every URL in the sitemap. The key file
-is the file <key>.json at the repository root, which holds only <key> as plain
-text. The site serves .json files from the repository root as they are, so engines
-read the key at https://docs.logbrew.co/<key>.json.
+is the file <key>.txt (or <key>.json fallback) at the repository root, which holds
+only <key> as plain text. Engines read the key at https://docs.logbrew.co/<key>.txt
+when served, falling back to https://docs.logbrew.co/<key>.json.
 
 The workflow sets GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
 GITHUB_RUN_ID, and DEPLOYMENT_SHA. An endpoint accepts a list with a 200 or 202
@@ -35,6 +35,7 @@ from pathlib import Path
 
 HOST = "docs.logbrew.co"
 KEY_NAME = re.compile(r"[A-Za-z0-9-]{8,128}")
+KEY_EXTENSIONS = (".txt", ".json")
 ENDPOINTS = ("https://api.indexnow.org/indexnow", "https://searchadvisor.naver.com/indexnow")
 MAX_URLS = 10_000
 ATTEMPTS = 3
@@ -49,10 +50,11 @@ SubmitResult = tuple[bool, int, int, str]
 
 
 def find_key(root: Path = ROOT) -> str | None:
-    """Return the key of the root file <key>.json that holds only <key>, or None."""
-    for path in sorted(root.glob("*.json")):
-        if KEY_NAME.fullmatch(path.stem) and path.read_text(encoding="utf-8").strip() == path.stem:
-            return path.stem
+    """Return the key of the root <key>.txt (or <key>.json) file holding only <key>."""
+    for ext in KEY_EXTENSIONS:
+        for path in sorted(root.glob(f"*{ext}")):
+            if KEY_NAME.fullmatch(path.stem) and path.read_text(encoding="utf-8").strip() == path.stem:
+                return path.stem
     return None
 
 
@@ -93,13 +95,18 @@ def sitemap_urls(xml: str) -> list[str]:
     return list(dict.fromkeys(url for url in urls if url.startswith(f"https://{HOST}/")))
 
 
-def build_requests(urls: Sequence[str], key: str) -> list[bytes]:
+def build_requests(
+    urls: Sequence[str],
+    key: str,
+    key_location: str | None = None,
+) -> list[bytes]:
     """Return the IndexNow request bodies, at most MAX_URLS URLs each."""
+    location = key_location or f"https://{HOST}/{key}.txt"
     return [
         json.dumps({
             "host": HOST,
             "key": key,
-            "keyLocation": f"https://{HOST}/{key}.json",
+            "keyLocation": location,
             "urlList": list(urls[start:start + MAX_URLS]),
         }).encode()
         for start in range(0, len(urls), MAX_URLS)
@@ -250,30 +257,47 @@ def git(*args: str) -> tuple[int, str]:
     return done.returncode, done.stdout
 
 
+def live_key_url(fetch: Callable[[str], tuple[int, str]], key: str) -> str | None:
+    """Return the first live key URL (.txt preferred, .json fallback), or None."""
+    for ext in KEY_EXTENSIONS:
+        url = f"https://{HOST}/{key}{ext}"
+        status, body = fetch(url)
+        if status == 200 and body.strip() == key:
+            return url
+    return None
+
+
 def wait_until_live(
     fetch: Callable[[str], tuple[int, str]],
     sleep: Callable[[int], object],
     expected: set[str],
     key: str,
-) -> tuple[list[str], bool]:
-    """Wait until the key file and the expected pages are live; return the sitemap."""
+) -> tuple[list[str], bool, str]:
+    """Wait until the key file and the expected pages are live; return sitemap and key URL."""
     sitemap: list[str] = []
+    key_url = ""
     for check in range(LIVE_CHECKS):
         if check:
             sleep(LIVE_WAIT)
-        key_status, key_body = fetch(f"https://{HOST}/{key}.json")
-        if key_status != 200 or key_body.strip() != key:
+        live_url = live_key_url(fetch, key)
+        if live_url is None:
             continue
+        key_url = live_url
         map_status, xml = fetch(f"https://{HOST}/sitemap.xml")
         sitemap = sitemap_urls(xml) if map_status == 200 else []
         if sitemap and expected <= set(sitemap):
-            return sitemap, True
-    return sitemap, False
+            return sitemap, True, key_url
+    return sitemap, False, key_url
+
+
+def has_key_in_commit(commit: str, key: str) -> bool:
+    """Return True if the commit contains <key>.txt or <key>.json at the root."""
+    return any(git("cat-file", "-e", f"{commit}:{key}{ext}")[0] == 0 for ext in KEY_EXTENSIONS)
 
 
 def select(previous: str | None, current: str, sitemap: Sequence[str], key: str) -> tuple[list[str], str]:
     """Return the URLs to send: all of the sitemap on the first run, else the changes."""
-    if previous is None or git("cat-file", "-e", f"{previous}:{key}.json")[0] != 0:
+    if previous is None or not has_key_in_commit(previous, key):
         return list(sitemap), "every sitemap URL (no earlier accepted version)"
     code, diff = git("diff", "--name-status", "-M", previous, current, "--")
     if code != 0:
@@ -333,9 +357,9 @@ def main() -> int:
 
     shas = git("rev-list", "--first-parent", f"--max-count={HISTORY}", current)[1].split()
     previous = last_accepted_sha(fetch_json, repository, shas)
-    sitemap, live = wait_until_live(get, time.sleep, expected_pages(previous, current), key)
-    if not sitemap:
-        report(f"skipped: https://{HOST}/{key}.json or the sitemap is not live", warning=True)
+    sitemap, live, key_url = wait_until_live(get, time.sleep, expected_pages(previous, current), key)
+    if not sitemap or not key_url:
+        report(f"skipped: https://{HOST}/{key}.txt or the sitemap is not live", warning=True)
         return 0
     if not live:
         print("Some changed pages are not in the sitemap yet; sending the ones that are.")
@@ -344,7 +368,7 @@ def main() -> int:
         report(f"nothing to send: no page changed ({scope})")
         mark_accepted("No page changed")
         return 0
-    results = submit_everywhere(build_requests(urls, key), post_indexnow, time.sleep)
+    results = submit_everywhere(build_requests(urls, key, key_url), post_indexnow, time.sleep)
     for endpoint, (accepted, status, attempts, detail) in results.items():
         host = endpoint.split("/")[2]
         if accepted:
