@@ -15,10 +15,10 @@ import {
   graphemeLength,
   htmlBudget,
   literalParameterSources,
-  longEnglishMetaDescription,
+  longMetaDescription,
   lowSemanticHtml,
   markdownHeadings,
-  maxEnglishDescriptionGraphemes,
+  maxDescriptionGraphemes,
   maxEnglishTitleGraphemes,
   minDescriptionGraphemes,
   minEnglishInlinks,
@@ -273,15 +273,25 @@ test("flags missing or over-50-grapheme English titles while allowing 50 graphem
   expect(englishTitleLength("de/guides/over.mdx", `---\ntitle: "${over}"\n---\n`)).toEqual([]);
 });
 
-test("flags English frontmatter and docs.json descriptions over 160 graphemes and passes at 160", () => {
-  const exact = "a".repeat(maxEnglishDescriptionGraphemes);
-  const over = "a".repeat(maxEnglishDescriptionGraphemes + 1);
-  expect(longEnglishMetaDescription("guides/exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
+test("flags frontmatter and docs.json descriptions over 160 graphemes across all locales and passes at 160", () => {
+  const exact = "a".repeat(maxDescriptionGraphemes);
+  const over = "a".repeat(maxDescriptionGraphemes + 1);
+  expect(longMetaDescription("guides/exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
+  expect(longMetaDescription("tr/guides/exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
 
-  const pageFindings = longEnglishMetaDescription("guides/over.mdx", `---\ntitle: "T"\ndescription: "${over}"\n---\n`);
-  expect(pageFindings).toHaveLength(1);
-  expect(pageFindings[0]?.line).toBe(3);
-  expect(longEnglishMetaDescription("tr/guides/over.mdx", `---\ntitle: "T"\ndescription: "${over}"\n---\n`)).toEqual([]);
+  // Combining marks raise UTF-16 code units above 160 while grapheme clusters stay at 160.
+  const combinedExact = `${"بَ".repeat(6)}${"ا".repeat(maxDescriptionGraphemes - 6)}`;
+  expect(combinedExact.length).toBeGreaterThan(maxDescriptionGraphemes);
+  expect(graphemeLength(combinedExact)).toBe(maxDescriptionGraphemes);
+  expect(longMetaDescription("ar/guides/exact.mdx", `---\ntitle: "T"\ndescription: "${combinedExact}"\n---\n`)).toEqual([]);
+
+  const enFindings = longMetaDescription("guides/over.mdx", `---\ntitle: "T"\ndescription: "${over}"\n---\n`);
+  expect(enFindings).toHaveLength(1);
+  expect(enFindings[0]?.line).toBe(3);
+
+  const localeFindings = longMetaDescription("tr/guides/over.mdx", `---\ntitle: "T"\ndescription: "${over}"\n---\n`);
+  expect(localeFindings).toHaveLength(1);
+  expect(localeFindings[0]?.line).toBe(3);
 
   expect(docsConfigDescription(JSON.stringify({ name: "LogBrew", description: exact }, null, 2))).toEqual([]);
   const shortConfig = docsConfigDescription(JSON.stringify({ name: "LogBrew", description: "Too short." }, null, 2));
@@ -366,7 +376,7 @@ test("flags .mdx pages omitted from docs.json navigation, duplicate entries, and
   expect(unindexedNavigationPages(synced, files)).toEqual([]);
 });
 
-test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120+ grapheme descriptions, use HTML headings, stay within 3 clicks, match redirect sources, and index every page in docs.json", () => {
+test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120-160 grapheme descriptions, use HTML headings, stay within 3 clicks, match redirect sources, and index every page in docs.json", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
