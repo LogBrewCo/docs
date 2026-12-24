@@ -26,11 +26,13 @@ class KeyFileTest(unittest.TestCase):
     def test_key_file_is_the_root_txt_file_that_holds_its_own_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "notes.json").write_text("notes\n", encoding="utf-8")
-            (root / "short.json").write_text("short\n", encoding="utf-8")
-            (root / "example-other-key.json").write_text("different\n", encoding="utf-8")
+            (root / "notes.txt").write_text("notes\n", encoding="utf-8")
+            (root / "short.txt").write_text("short\n", encoding="utf-8")
+            (root / "example-other-key.txt").write_text("different\n", encoding="utf-8")
             self.assertIsNone(indexnow.find_key(root))
             (root / f"{KEY}.json").write_text(f"{KEY}\n", encoding="utf-8")
+            self.assertEqual(indexnow.find_key(root), KEY)
+            (root / f"{KEY}.txt").write_text(f"{KEY}\n", encoding="utf-8")
             self.assertEqual(indexnow.find_key(root), KEY)
 
 
@@ -73,7 +75,7 @@ class RequestTest(unittest.TestCase):
         self.assertEqual(second, {
             "host": "docs.logbrew.co",
             "key": KEY,
-            "keyLocation": f"{SITE}/{KEY}.json",
+            "keyLocation": f"{SITE}/{KEY}.txt",
             "urlList": [f"{SITE}/p{indexnow.MAX_URLS}"],
         })
 
@@ -144,22 +146,38 @@ class LiveTest(unittest.TestCase):
         return fetch, calls
 
     def test_waits_for_the_key_file_and_new_pages(self):
-        key_url = f"{SITE}/{KEY}.json"
+        txt_url = f"{SITE}/{KEY}.txt"
+        json_url = f"{SITE}/{KEY}.json"
         old = "<loc>https://docs.logbrew.co/quickstart</loc>"
         fetch, _ = self.site({
-            key_url: [(404, ""), (200, KEY + "\n")],
+            txt_url: [(404, ""), (200, KEY + "\n")],
+            json_url: [(404, "")],
             f"{SITE}/sitemap.xml": [(200, old), (200, old + old.replace("quickstart", "new"))],
         })
         waits = []
-        sitemap, live = indexnow.wait_until_live(fetch, waits.append, {f"{SITE}/new"}, KEY)
-        self.assertEqual((sitemap, live), ([f"{SITE}/quickstart", f"{SITE}/new"], True))
+        sitemap, live, key_url = indexnow.wait_until_live(fetch, waits.append, {f"{SITE}/new"}, KEY)
+        self.assertEqual((sitemap, live, key_url), ([f"{SITE}/quickstart", f"{SITE}/new"], True, txt_url))
         self.assertEqual(waits, [30, 30])
 
-    def test_gives_up_after_bounded_checks(self):
-        fetch, calls = self.site({f"{SITE}/{KEY}.json": [(404, "")]})
+    def test_falls_back_to_json_key_file_when_txt_is_not_served(self):
+        txt_url = f"{SITE}/{KEY}.txt"
+        json_url = f"{SITE}/{KEY}.json"
+        sitemap_xml = "<loc>https://docs.logbrew.co/quickstart</loc>"
+        fetch, _ = self.site({
+            txt_url: [(404, "")],
+            json_url: [(200, KEY + "\n")],
+            f"{SITE}/sitemap.xml": [(200, sitemap_xml)],
+        })
         waits = []
-        self.assertEqual(indexnow.wait_until_live(fetch, waits.append, set(), KEY), ([], False))
-        self.assertEqual((len(calls), len(waits)), (indexnow.LIVE_CHECKS, indexnow.LIVE_CHECKS - 1))
+        sitemap, live, key_url = indexnow.wait_until_live(fetch, waits.append, {f"{SITE}/quickstart"}, KEY)
+        self.assertEqual((sitemap, live, key_url), ([f"{SITE}/quickstart"], True, json_url))
+        self.assertEqual(waits, [])
+
+    def test_gives_up_after_bounded_checks(self):
+        fetch, calls = self.site({f"{SITE}/{KEY}.txt": [(404, "")], f"{SITE}/{KEY}.json": [(404, "")]})
+        waits = []
+        self.assertEqual(indexnow.wait_until_live(fetch, waits.append, set(), KEY), ([], False, ""))
+        self.assertEqual((len(calls), len(waits)), (indexnow.LIVE_CHECKS * 2, indexnow.LIVE_CHECKS - 1))
 
 
 class PreviousVersionTest(unittest.TestCase):
