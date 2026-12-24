@@ -34,6 +34,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HOST = "docs.logbrew.co"
+NON_ENGLISH_LOCALES = frozenset({
+    "ar", "de", "es", "fr", "id", "it", "ja", "ko", "nl", "pl", "pt-BR", "tr", "vi", "zh-Hans",
+})
 KEY_NAME = re.compile(r"[A-Za-z0-9-]{8,128}")
 KEY_EXTENSIONS = (".txt", ".json")
 ENDPOINTS = ("https://api.indexnow.org/indexnow", "https://searchadvisor.naver.com/indexnow")
@@ -59,8 +62,11 @@ def find_key(root: Path = ROOT) -> str | None:
 
 
 def page_url(path: str) -> str | None:
-    """Return the URL of a page file, or None for a file that is not a page."""
+    """Return the canonical English sitemap URL of a page file, or None."""
     if not path.endswith(".mdx"):
+        return None
+    head, sep, _ = path.partition("/")
+    if sep and head in NON_ENGLISH_LOCALES:
         return None
     return f"https://{HOST}/{path[: -len('.mdx')]}"
 
@@ -305,20 +311,25 @@ def select(previous: str | None, current: str, sitemap: Sequence[str], key: str)
     return changed_pages(diff, set(sitemap)), f"pages changed since {previous[:12]}"
 
 
-def expected_pages(previous: str | None, current: str) -> set[str]:
-    """Return the page URLs that this version adds or changes."""
-    if previous is None:
-        return set()
-    code, diff = git("diff", "--name-status", "--diff-filter=AMRC", "-M", previous,
-                     current, "--")
-    if code != 0:
-        return set()
+def expected_pages_from_diff(diff: str) -> set[str]:
+    """Return the canonical English page URLs added or changed in `git diff --name-status`."""
     urls: set[str] = set()
     for line in diff.splitlines():
         url = page_url(line.split("\t")[-1])
         if url is not None:
             urls.add(url)
     return urls
+
+
+def expected_pages(previous: str | None, current: str) -> set[str]:
+    """Return the canonical English page URLs that this version adds or changes."""
+    if previous is None:
+        return set()
+    code, diff = git("diff", "--name-status", "--diff-filter=AMRC", "-M", previous,
+                     current, "--")
+    if code != 0:
+        return set()
+    return expected_pages_from_diff(diff)
 
 
 def report(text: str, warning: bool = False) -> None:

@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     "indexnow", Path(__file__).resolve().parent / "indexnow.py")
@@ -38,13 +39,15 @@ class KeyFileTest(unittest.TestCase):
 
 class SelectionTest(unittest.TestCase):
     def test_changed_pages(self):
-        sitemap = {f"{SITE}/quickstart", f"{SITE}/guides/new", f"{SITE}/de/guides/moved"}
+        sitemap = {f"{SITE}/quickstart", f"{SITE}/guides/new", f"{SITE}/guides/renamed"}
         diff = "\n".join([
             "M\tquickstart.mdx",
             "A\tguides/new.mdx",
             "A\tguides/unlisted.mdx",
             "D\tguides/old.mdx",
-            "R095\tguides/moved.mdx\tde/guides/moved.mdx",
+            "D\tde/guides/old.mdx",
+            "M\ttr/quickstart.mdx",
+            "R095\tguides/moved.mdx\tguides/renamed.mdx",
             "M\tdocs.json",
             "M\tquickstart.mdx",
         ])
@@ -53,8 +56,35 @@ class SelectionTest(unittest.TestCase):
             f"{SITE}/guides/new",
             f"{SITE}/guides/old",
             f"{SITE}/guides/moved",
-            f"{SITE}/de/guides/moved",
+            f"{SITE}/guides/renamed",
         ])
+
+    def test_expected_pages_includes_only_english_mdx_pages(self):
+        diff = "\n".join([
+            "M\tquickstart.mdx",
+            "A\tguides/docker.mdx",
+            "R095\tguides/old.mdx\tguides/new.mdx",
+            "M\tdocs.json",
+            *(f"M\t{locale}/quickstart.mdx" for locale in sorted(indexnow.NON_ENGLISH_LOCALES)),
+        ])
+        with mock.patch.object(indexnow, "git", return_value=(0, diff)) as git_mock:
+            self.assertEqual(
+                indexnow.expected_pages("prev", "curr"),
+                {f"{SITE}/quickstart", f"{SITE}/guides/docker", f"{SITE}/guides/new"},
+            )
+            git_mock.assert_called_once()
+
+        localized_only = "\n".join([
+            "M\tar/introduction.mdx",
+            "A\tpt-BR/guides/docker.mdx",
+            "M\tzh-Hans/reference/cli.mdx",
+        ])
+        with mock.patch.object(indexnow, "git", return_value=(0, localized_only)):
+            self.assertEqual(indexnow.expected_pages("prev", "curr"), set())
+
+        self.assertEqual(indexnow.expected_pages(None, "curr"), set())
+        with mock.patch.object(indexnow, "git", return_value=(1, diff)):
+            self.assertEqual(indexnow.expected_pages("prev", "curr"), set())
 
     def test_sitemap_urls(self):
         xml = (

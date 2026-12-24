@@ -1,4 +1,4 @@
-// Finds 10 site audit issues in the page sources before they reach the live site:
+// Finds 13 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
@@ -11,6 +11,12 @@
 //   language instead of its declared locale, which site audits flag as hreflang language mismatch;
 // - a page whose frontmatter description is missing or shorter than 120 graphemes, which search
 //   audits flag as a short meta description;
+// - an English page whose frontmatter title is missing or longer than 50 graphemes (over 60
+//   rendered graphemes once Mintlify appends " - LogBrew");
+// - an English page or docs.json whose description is longer than 160 graphemes, which search
+//   engines truncate in snippets;
+// - an English page with fewer than 2 incoming internal links from other English pages, which
+//   weakens internal discovery;
 // - a Markdown heading: the theme gives it a heading link with no text, which site audits flag as
 //   a link with no anchor text. An HTML heading with noAnchor keeps the same id and outline entry;
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
@@ -410,8 +416,12 @@ export function nonEnglishLanguageDrift(file: string, page: string): Finding[] {
 }
 
 export const minDescriptionGraphemes = 120;
+export const maxEnglishTitleGraphemes = 50;
+export const maxEnglishDescriptionGraphemes = 160;
+export const minEnglishInlinks = 2;
 const graphemeSegmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
 const frontmatterBlock = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
+const frontmatterTitleLine = /^title:[ \t]*(.*)$/mu;
 const frontmatterDescriptionLine = /^description:[ \t]*(.*)$/mu;
 
 export function graphemeLength(text: string): number {
@@ -436,19 +446,22 @@ function parseYamlScalar(raw: string): string {
   return trimmed;
 }
 
-export function bareUrlsInDescription(file: string, page: string): Finding[] {
+function frontmatterField(page: string, pattern: RegExp): { readonly value: string; readonly line: number } | undefined {
   const block = frontmatterBlock.exec(page);
-  if (block?.[1] === undefined) return [];
-  const match = frontmatterDescriptionLine.exec(block[1]);
-  if (match?.[1] === undefined) return [];
-  const value = parseYamlScalar(match[1]);
-  if (!/https?:\/\//iu.test(value)) return [];
+  if (block?.[1] === undefined) return undefined;
+  const match = pattern.exec(block[1]);
+  if (match?.[1] === undefined) return undefined;
   const headOffset = page.indexOf("\n") + 1;
-  const line = lineAt(page, headOffset + match.index);
+  return { value: parseYamlScalar(match[1]), line: lineAt(page, headOffset + match.index) };
+}
+
+export function bareUrlsInDescription(file: string, page: string): Finding[] {
+  const description = frontmatterField(page, frontmatterDescriptionLine);
+  if (description === undefined || !/https?:\/\//iu.test(description.value)) return [];
   return [
     {
       file,
-      line,
+      line: description.line,
       message:
         "frontmatter description contains a bare URL; Mintlify auto-links it into an unanchored or broken page link (name the service in prose and keep the exact URL in backticks in the page body)",
     },
@@ -456,26 +469,125 @@ export function bareUrlsInDescription(file: string, page: string): Finding[] {
 }
 
 export function shortMetaDescription(file: string, page: string): Finding[] {
-  const block = frontmatterBlock.exec(page);
-  if (block?.[1] === undefined) {
+  const description = frontmatterField(page, frontmatterDescriptionLine);
+  if (description === undefined) {
     return [{ file, line: 1, message: `missing frontmatter description; write at least ${minDescriptionGraphemes} graphemes` }];
   }
-  const match = frontmatterDescriptionLine.exec(block[1]);
-  if (match?.[1] === undefined) {
-    return [{ file, line: 1, message: `missing frontmatter description; write at least ${minDescriptionGraphemes} graphemes` }];
-  }
-  const value = parseYamlScalar(match[1]);
-  const count = graphemeLength(value);
+  const count = graphemeLength(description.value);
   if (count >= minDescriptionGraphemes) return [];
-  const headOffset = page.indexOf("\n") + 1;
-  const line = lineAt(page, headOffset + match.index);
   return [
     {
       file,
-      line,
+      line: description.line,
       message: `frontmatter description has ${count} graphemes, under the ${minDescriptionGraphemes}-grapheme floor; expand it with concrete facts from the page`,
     },
   ];
+}
+
+export function englishTitleLength(file: string, page: string): Finding[] {
+  if (pageLocale(file) !== undefined) return [];
+  const title = frontmatterField(page, frontmatterTitleLine);
+  if (title === undefined || title.value === "") {
+    return [{ file, line: 1, message: `missing frontmatter title; write at most ${maxEnglishTitleGraphemes} graphemes` }];
+  }
+  const count = graphemeLength(title.value);
+  if (count <= maxEnglishTitleGraphemes) return [];
+  return [
+    {
+      file,
+      line: title.line,
+      message: `English frontmatter title has ${count} graphemes, over the ${maxEnglishTitleGraphemes}-grapheme cap (rendered title with " - LogBrew" exceeds 60 graphemes)`,
+    },
+  ];
+}
+
+export function longEnglishMetaDescription(file: string, page: string): Finding[] {
+  if (pageLocale(file) !== undefined) return [];
+  const description = frontmatterField(page, frontmatterDescriptionLine);
+  if (description === undefined) return [];
+  const count = graphemeLength(description.value);
+  if (count <= maxEnglishDescriptionGraphemes) return [];
+  return [
+    {
+      file,
+      line: description.line,
+      message: `English frontmatter description has ${count} graphemes, over the ${maxEnglishDescriptionGraphemes}-grapheme cap; shorten it so search snippets stay complete`,
+    },
+  ];
+}
+
+export function docsConfigDescription(raw: string): Finding[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!isRecord(parsed) || typeof parsed["description"] !== "string" || parsed["description"].trim() === "") {
+    return [
+      {
+        file: "docs.json",
+        line: 1,
+        message: `missing docs.json description; write ${minDescriptionGraphemes}-${maxEnglishDescriptionGraphemes} graphemes`,
+      },
+    ];
+  }
+  const count = graphemeLength(parsed["description"]);
+  const lineMatch = /^ {2}"description":/mu.exec(raw) ?? /"description":/u.exec(raw);
+  const line = lineMatch ? lineAt(raw, lineMatch.index) : 1;
+  if (count < minDescriptionGraphemes) {
+    return [
+      {
+        file: "docs.json",
+        line,
+        message: `docs.json description has ${count} graphemes, under the ${minDescriptionGraphemes}-grapheme floor`,
+      },
+    ];
+  }
+  if (count > maxEnglishDescriptionGraphemes) {
+    return [
+      {
+        file: "docs.json",
+        line,
+        message: `docs.json description has ${count} graphemes, over the ${maxEnglishDescriptionGraphemes}-grapheme cap`,
+      },
+    ];
+  }
+  return [];
+}
+
+export function underlinkedEnglishPages(pages: ReadonlyMap<string, string>): Finding[] {
+  const english = new Map<string, { readonly file: string; readonly content: string }>();
+  for (const [rawFile, content] of pages) {
+    const file = rawFile.replaceAll("\\", "/");
+    if (pageLocale(file) !== undefined || !file.endsWith(".mdx")) continue;
+    english.set(file.replace(/\.mdx$/u, ""), { file, content });
+  }
+  const inlinks = new Map<string, Set<string>>();
+  for (const slug of english.keys()) inlinks.set(slug, new Set());
+  for (const [sourceSlug, { content }] of english) {
+    const prose = stripFrontmatter(content).replaceAll(fence, "");
+    for (const match of prose.matchAll(linkPattern)) {
+      const rawTarget = match[1] ?? match[2] ?? "";
+      const clean = (rawTarget.replace(docsOrigin, "").split(/[?#]/u)[0] ?? "").replace(/(.)\/$/u, "$1");
+      if (!clean.startsWith("/")) continue;
+      const targetSlug = clean === "/" ? "introduction" : clean.slice(1);
+      if (targetSlug !== sourceSlug) inlinks.get(targetSlug)?.add(sourceSlug);
+    }
+  }
+  return [...english.entries()]
+    .toSorted(([, left], [, right]) => left.file.localeCompare(right.file))
+    .flatMap(([slug, { file }]) => {
+      const count = inlinks.get(slug)?.size ?? 0;
+      if (count >= minEnglishInlinks) return [];
+      return [
+        {
+          file,
+          line: 1,
+          message: `English page /${slug} has ${count} incoming internal link(s) from other English pages, under the ${minEnglishInlinks}-link floor; link it from related English pages`,
+        },
+      ];
+    });
 }
 
 const headingOrFence = /^( *)(`{3,}|~{3,})[^\n]*\n[^]*?^\1\2[ \t]*$|^(#{1,6})[ \t]+(.*)$/gmu;
@@ -643,16 +755,20 @@ export function findingsInRepository(root: string): { pages: number; findings: F
   const redirects = new Set(config.redirects.map(({ source }) => source));
   const files = mdxFiles(root);
   const relativeFiles = files.map((path) => relative(root, path));
+  const englishPages = new Map<string, string>();
   const findings = files.flatMap((path, index) => {
     const file = relativeFiles[index] ?? relative(root, path);
     const page = readFileSync(path, "utf8");
+    if (pageLocale(file) === undefined) englishPages.set(file, page);
     return [
       ...redirectLinks(file, page, redirects),
       ...oversizedPage(file, page),
       ...tooManyTextNodes(file, page),
       ...lowSemanticHtml(file, page),
       ...nonEnglishLanguageDrift(file, page),
+      ...englishTitleLength(file, page),
       ...shortMetaDescription(file, page),
+      ...longEnglishMetaDescription(file, page),
       ...bareUrlsInDescription(file, page),
       ...markdownHeadings(file, page),
     ];
@@ -662,8 +778,10 @@ export function findingsInRepository(root: string): { pages: number; findings: F
     ...redirectLinksInConfig(raw, redirects),
     ...literalParameterSources(raw),
     ...collapsedNavigationGroups(raw),
+    ...docsConfigDescription(raw),
     ...deepTabPages(config.languages, intro),
     ...unindexedNavigationPages(config.languages, relativeFiles),
+    ...underlinkedEnglishPages(englishPages),
   ];
   return { pages: files.length, findings: [...configFindings, ...findings] };
 }

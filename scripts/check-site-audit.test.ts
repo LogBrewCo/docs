@@ -6,6 +6,8 @@ import {
   collapsedNavigationGroups,
   deepTabPages,
   detectedSourceLanguage,
+  docsConfigDescription,
+  englishTitleLength,
   estimatedHtmlBytes,
   estimatedLandmarkRatio,
   estimatedVisibleTextNodes,
@@ -13,9 +15,13 @@ import {
   graphemeLength,
   htmlBudget,
   literalParameterSources,
+  longEnglishMetaDescription,
   lowSemanticHtml,
   markdownHeadings,
+  maxEnglishDescriptionGraphemes,
+  maxEnglishTitleGraphemes,
   minDescriptionGraphemes,
+  minEnglishInlinks,
   minLandmarkRatio,
   nonEnglishLanguageDrift,
   oversizedPage,
@@ -25,6 +31,7 @@ import {
   shortMetaDescription,
   textNodeBudget,
   tooManyTextNodes,
+  underlinkedEnglishPages,
   unindexedNavigationPages,
   type Redirect,
 } from "./check-site-audit";
@@ -249,6 +256,75 @@ test("flags missing and short frontmatter descriptions by grapheme count and pas
 
   const exact = "a".repeat(minDescriptionGraphemes);
   expect(shortMetaDescription("exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
+});
+
+test("flags missing or over-50-grapheme English titles while allowing 50 graphemes and localized pages", () => {
+  expect(englishTitleLength("guides/missing.mdx", '---\ndescription: "Body"\n---\n')).toHaveLength(1);
+
+  const exact = "a".repeat(maxEnglishTitleGraphemes);
+  expect(englishTitleLength("guides/exact.mdx", `---\ntitle: "${exact}"\n---\n`)).toEqual([]);
+
+  const over = "a".repeat(maxEnglishTitleGraphemes + 1);
+  const findings = englishTitleLength("guides/over.mdx", `---\ntitle: "${over}"\n---\n`);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]?.line).toBe(2);
+
+  // Localized pages stay governed by the locale check rather than the 50-grapheme English cap.
+  expect(englishTitleLength("de/guides/over.mdx", `---\ntitle: "${over}"\n---\n`)).toEqual([]);
+});
+
+test("flags English frontmatter and docs.json descriptions over 160 graphemes and passes at 160", () => {
+  const exact = "a".repeat(maxEnglishDescriptionGraphemes);
+  const over = "a".repeat(maxEnglishDescriptionGraphemes + 1);
+  expect(longEnglishMetaDescription("guides/exact.mdx", `---\ntitle: "T"\ndescription: "${exact}"\n---\n`)).toEqual([]);
+
+  const pageFindings = longEnglishMetaDescription("guides/over.mdx", `---\ntitle: "T"\ndescription: "${over}"\n---\n`);
+  expect(pageFindings).toHaveLength(1);
+  expect(pageFindings[0]?.line).toBe(3);
+  expect(longEnglishMetaDescription("tr/guides/over.mdx", `---\ntitle: "T"\ndescription: "${over}"\n---\n`)).toEqual([]);
+
+  expect(docsConfigDescription(JSON.stringify({ name: "LogBrew", description: exact }, null, 2))).toEqual([]);
+  const shortConfig = docsConfigDescription(JSON.stringify({ name: "LogBrew", description: "Too short." }, null, 2));
+  expect(shortConfig).toHaveLength(1);
+  expect(shortConfig[0]?.line).toBe(3);
+
+  const longConfig = docsConfigDescription(JSON.stringify({ name: "LogBrew", description: over }, null, 2));
+  expect(longConfig).toHaveLength(1);
+  expect(longConfig[0]?.line).toBe(3);
+  expect(docsConfigDescription(JSON.stringify({ name: "LogBrew" }, null, 2))).toHaveLength(1);
+});
+
+test("flags English pages with fewer than 2 distinct incoming internal links from other English pages", () => {
+  const pages = new Map<string, string>([
+    ["introduction.mdx", "---\ntitle: \"Intro\"\n---\nRead [A](/guides/a) and [B](/guides/b#setup).\n"],
+    [
+      "guides/a.mdx",
+      [
+        "---",
+        'title: "A"',
+        "---",
+        "Back to [home](/) and [B](https://docs.logbrew.co/guides/b/).",
+        "Duplicate self-link [A](/guides/a) and [A](/guides/a#top).",
+        "```md",
+        "[Orphan](/guides/orphan)",
+        "```",
+      ].join("\n"),
+    ],
+    [
+      "guides/b.mdx",
+      '---\ntitle: "B"\n---\nSee <Card href="/introduction">Intro</Card>, [A](/guides/a) twice [A](/guides/a), and [One](/guides/one-link).\n',
+    ],
+    ["guides/orphan.mdx", '---\ntitle: "Orphan"\n---\nOnly linked from code and localized pages.\n'],
+    ["guides/one-link.mdx", '---\ntitle: "One"\n---\nSee [A](/guides/a).\n'],
+    ["de/guides/a.mdx", '---\ntitle: "A"\n---\nSee [Orphan](/guides/orphan) and [One](/guides/one-link).\n'],
+  ]);
+
+  expect(minEnglishInlinks).toBe(2);
+  const findings = underlinkedEnglishPages(pages);
+  expect(findings.map(({ file, message }) => `${file} ${message.split(";")[0]}`)).toEqual([
+    "guides/one-link.mdx English page /guides/one-link has 1 incoming internal link(s) from other English pages, under the 2-link floor",
+    "guides/orphan.mdx English page /guides/orphan has 0 incoming internal link(s) from other English pages, under the 2-link floor",
+  ]);
 });
 
 test("flags .mdx pages omitted from docs.json navigation, duplicate entries, and missing files so llms.txt never drifts", () => {
