@@ -13,7 +13,7 @@
 //   audits flag as a short meta description;
 // - an English page whose frontmatter title is missing or longer than 50 graphemes (over 60
 //   rendered graphemes once Mintlify appends " - LogBrew");
-// - an English page or docs.json whose description is longer than 160 graphemes, which search
+// - a page or docs.json whose description is longer than 160 graphemes, which search
 //   engines truncate in snippets;
 // - an English page with fewer than 2 incoming internal links from other English pages, which
 //   weakens internal discovery;
@@ -417,7 +417,7 @@ export function nonEnglishLanguageDrift(file: string, page: string): Finding[] {
 
 export const minDescriptionGraphemes = 120;
 export const maxEnglishTitleGraphemes = 50;
-export const maxEnglishDescriptionGraphemes = 160;
+export const maxDescriptionGraphemes = 160;
 export const minEnglishInlinks = 2;
 const graphemeSegmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
 const frontmatterBlock = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u;
@@ -501,17 +501,16 @@ export function englishTitleLength(file: string, page: string): Finding[] {
   ];
 }
 
-export function longEnglishMetaDescription(file: string, page: string): Finding[] {
-  if (pageLocale(file) !== undefined) return [];
+export function longMetaDescription(file: string, page: string): Finding[] {
   const description = frontmatterField(page, frontmatterDescriptionLine);
   if (description === undefined) return [];
   const count = graphemeLength(description.value);
-  if (count <= maxEnglishDescriptionGraphemes) return [];
+  if (count <= maxDescriptionGraphemes) return [];
   return [
     {
       file,
       line: description.line,
-      message: `English frontmatter description has ${count} graphemes, over the ${maxEnglishDescriptionGraphemes}-grapheme cap; shorten it so search snippets stay complete`,
+      message: `frontmatter description has ${count} graphemes, over the ${maxDescriptionGraphemes}-grapheme cap; shorten it so search snippets stay complete`,
     },
   ];
 }
@@ -528,7 +527,7 @@ export function docsConfigDescription(raw: string): Finding[] {
       {
         file: "docs.json",
         line: 1,
-        message: `missing docs.json description; write ${minDescriptionGraphemes}-${maxEnglishDescriptionGraphemes} graphemes`,
+        message: `missing docs.json description; write ${minDescriptionGraphemes}-${maxDescriptionGraphemes} graphemes`,
       },
     ];
   }
@@ -544,12 +543,12 @@ export function docsConfigDescription(raw: string): Finding[] {
       },
     ];
   }
-  if (count > maxEnglishDescriptionGraphemes) {
+  if (count > maxDescriptionGraphemes) {
     return [
       {
         file: "docs.json",
         line,
-        message: `docs.json description has ${count} graphemes, over the ${maxEnglishDescriptionGraphemes}-grapheme cap`,
+        message: `docs.json description has ${count} graphemes, over the ${maxDescriptionGraphemes}-grapheme cap`,
       },
     ];
   }
@@ -768,7 +767,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...nonEnglishLanguageDrift(file, page),
       ...englishTitleLength(file, page),
       ...shortMetaDescription(file, page),
-      ...longEnglishMetaDescription(file, page),
+      ...longMetaDescription(file, page),
       ...bareUrlsInDescription(file, page),
       ...markdownHeadings(file, page),
     ];
