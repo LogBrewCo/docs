@@ -1,0 +1,325 @@
+---
+title: "Sidekiq job tracing, logs, and errors in LogBrew"
+sidebarTitle: "Sidekiq"
+description: "Trace Ruby Sidekiq jobs in LogBrew with logbrew/sidekiq, link W3C traces across Redis, capture terminal retry issues, and inspect via CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a
+generous free tier and no card needed.
+
+Trace Sidekiq background jobs, queue wait times, retries, and terminal failures
+from Ruby and Rails services with `LogBrew::Sidekiq::Instrumentation` in
+`logbrew-sdk` (`0.1.24`). Sidekiq stays an optional dependency of your app:
+`require "logbrew/sidekiq"` installs app-owned client and server middleware
+that writes one bounded W3C carrier onto each Redis job hash and sends compact
+JSON batches to `https://api.logbrew.co/v1/events`. Once ingested, job spans,
+worker logs, and terminal issues link directly to upstream HTTP traces so
+developers and coding agents can inspect them from the [CLI](/reference/cli) or
+the hosted [LogBrew MCP server](/guides/mcp) at `https://logbrew.co/mcp`.
+
+- **End-to-end W3C trace propagation across Redis:** `ClientMiddleware` injects a bounded `logbrew` carrier (`version`, `traceparent`, `enqueuedAtMs`) into the Sidekiq job hash and emits a `sidekiq.enqueue` (`queue.publish`) span; `ServerMiddleware` continues that trace on the worker with a `sidekiq.perform` (`queue.process`) span and bounded `queueWaitMs` (up to 7 days).
+- **Signal-focused retry and terminal failure handling:** retryable failures record `status: "error"` spans without flooding Issues. Only the final escaped failure after `max_retries` (or `retry: false` / `retry: 0`) opens one deduplicated unhandled `sidekiq.job` issue with up to 32 newest-first basename-only stack frames.
+- **Zero job payload or PII leakage by default:** Sidekiq middleware never captures job arguments (`args`), job IDs (`jid`), worker class names, queue names, Redis URLs, exception messages, raw backtraces, baggage, or tracestate.
+- **Rails ActiveJob deduplication and safe lifecycle hooks:** when Rails ActiveJob runs on Sidekiq, the middleware detects the inner ActiveJob carrier and skips duplicate Sidekiq spans and issues. Process ownership checks prevent forked workers from flushing inherited queues, and `config.on(:quiet)` / `config.on(:shutdown)` drain cleanly on deploy.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Ruby `2.6` or newer and `logbrew-sdk` (`0.1.24`), which depends only on the `logger` gem.
+- Create a project and a `server` ingest key with the [LogBrew CLI](/guides/cli) (`v0.1.102`) and store it in an owner-only file. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Keep ingest keys out of source control and load them from your platform secret manager in production.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-worker \
+  --kind server \
+  --runtime ruby \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-worker.server" \
+  --json
+```
+
+Add `logbrew-sdk` to your `Gemfile` and export the server ingest key:
+
+```bash
+bundle add logbrew-sdk
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-worker.server")"
+```
+
+When `api_key:` is omitted, `LogBrew::Client.create` and
+`LogBrew::Client.create_automatic` read `LOGBREW_SERVER_API_KEY` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Configure Sidekiq client and server middleware</h2>
+
+<Steps>
+  <Step title="Register LogBrew::Sidekiq::Instrumentation in config/initializers/sidekiq.rb">
+    Create the client, transport, and instrumentation inside each process that
+    owns Sidekiq middleware. Register `register_client(config)` inside
+    `Sidekiq.configure_client` for web or API producers, and register both
+    `register_client(config)` (for jobs enqueued by workers) and
+    `register_server(config)` plus `:quiet` and `:shutdown` lifecycle hooks
+    inside `Sidekiq.configure_server`. Match `max_retries` to your Sidekiq
+    default retry count (`25` by default).
+
+    <CodeGroup>
+
+    ```ruby config/initializers/sidekiq.rb
+    # frozen_string_literal: true
+
+    require "logbrew"
+    require "logbrew/sidekiq"
+    require "sidekiq"
+
+    def build_logbrew_sidekiq(service_name:)
+      resource = LogBrew::TelemetryResource.create
+        .with_service(name: service_name, version: ENV.fetch("APP_VERSION", "1.0.0"))
+        .with_deployment(
+          environment: ENV.fetch("RACK_ENV", "production"),
+          release: ENV.fetch("LOGBREW_RELEASE", "checkout-worker@1.0.0")
+        )
+        .build
+      context = LogBrew::TelemetryContext.create
+        .with_resource(resource)
+        .build
+
+      transport = LogBrew::HttpTransport.new(timeout: 10)
+      client = LogBrew::Client.create_automatic(
+        sdk_name: service_name,
+        sdk_version: ENV.fetch("APP_VERSION", "1.0.0"),
+        transport: transport,
+        context: context,
+        flush_interval: 1,
+        flush_threshold: 100,
+        persistent_queue_path: ENV["LOGBREW_PERSISTENT_QUEUE_PATH"]
+      )
+
+      instrumentation = LogBrew::Sidekiq::Instrumentation.create(
+        client: client,
+        max_retries: 25,
+        on_capture_error: ->(error) { warn("logbrew sidekiq capture error: #{error.class.name}") }
+      )
+
+      [client, instrumentation]
+    end
+
+    Sidekiq.configure_client do |config|
+      _, instrumentation = build_logbrew_sidekiq(service_name: "checkout-api")
+      instrumentation.register_client(config)
+    end
+
+    Sidekiq.configure_server do |config|
+      client, instrumentation = build_logbrew_sidekiq(service_name: "checkout-worker")
+      $logbrew_worker_client = client
+      instrumentation.register_client(config)
+      instrumentation.register_server(config)
+      config.on(:quiet) { instrumentation.quiet }
+      config.on(:shutdown) { instrumentation.shutdown }
+    end
+    ```
+
+    ```ruby app/sidekiq/charge_invoice_job.rb
+    # frozen_string_literal: true
+
+    require "logbrew"
+    require "net/http"
+    require "sidekiq"
+    require "uri"
+
+    class ChargeInvoiceJob
+      include Sidekiq::Job
+      sidekiq_options queue: "billing", retry: 3
+
+      def perform(invoice_id)
+        logger = LogBrew::Logger.new(
+          client: $logbrew_worker_client,
+          logdev: $stdout,
+          logger_name: "charge-invoice-job",
+          level: ::Logger::INFO
+        )
+
+        logger.info("invoice charge started invoice_id=#{invoice_id}")
+
+        LogBrew::OperationTracing.database_operation(
+          $logbrew_worker_client,
+          "invoices.lookup",
+          system: "postgresql",
+          operation: "select",
+          target: "invoices",
+          metadata: { service: "checkout-worker" }
+        ) do
+          # Fetch invoice state from PostgreSQL without logging raw SQL or PII
+          { id: invoice_id, status: "pending" }
+        end
+
+        uri = URI("https://payments.example/v1/charges")
+        http = LogBrew::HttpClientTracing.wrap_net_http(
+          Net::HTTP.new(uri.host, uri.port),
+          client: $logbrew_worker_client
+        )
+        http.use_ssl = uri.scheme == "https"
+        http.request(Net::HTTP::Get.new(uri.request_uri))
+
+        logger.info("invoice charge completed invoice_id=#{invoice_id}")
+      end
+    end
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Start Sidekiq and enqueue a traced job">
+    Start Sidekiq with `LOGBREW_SERVER_API_KEY` exported:
+
+    ```bash
+    bundle exec sidekiq -r ./config/initializers/sidekiq.rb -q billing
+    ```
+
+    From an instrumented web request (or a standalone producer script using
+    `LogBrew::Trace.with_context`), enqueue one job:
+
+    ```bash
+    bundle exec ruby -r ./config/initializers/sidekiq.rb -r ./app/sidekiq/charge_invoice_job.rb -e '
+      trace = LogBrew::Trace.create_root
+      LogBrew::Trace.with_context(trace) do
+        ChargeInvoiceJob.perform_async("inv_1001")
+      end
+    '
+    ```
+
+    **Checkpoint:** Sidekiq runs `ChargeInvoiceJob`, and LogBrew receives one
+    `sidekiq.enqueue` span (`operation: "queue.publish"`), one linked
+    `sidekiq.perform` span (`operation: "queue.process"`, `queueWaitMs`,
+    `retryCount: 0`), child `invoices.lookup` and outbound HTTP spans, and the
+    2 `LogBrew::Logger` lines sharing the same `traceId`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Retries, cancellation, prefork servers, and ActiveJob</h2>
+
+`LogBrew::Sidekiq::Instrumentation` separates normal retries from exhausted
+terminal failures so transient Redis or upstream blips do not page your team
+on every attempt:
+
+| Sidekiq outcome | Span recorded | Issue recorded |
+| --- | --- | --- |
+| Job succeeds | `sidekiq.perform` (`status: "ok"`, `retryCount`, `queueWaitMs`) | None |
+| Retryable exception (`retry` attempts remain) | `sidekiq.perform` (`status: "error"`, `retryCount`) | None |
+| Terminal exception (`retry: false`, `retry: 0`, or final attempt reaching `max_retries`) | `sidekiq.perform` (`status: "error"`, `retryCount`) | One unhandled `sidekiq.job` issue (deduplicated per trace/parent/retry, bounded to 1,024 entries) |
+| Worker shutdown interrupt (`Interrupt` subclass) | `sidekiq.perform` (`status: "error"`, `cancelled: true`) | None |
+
+- **Per-job retry overrides:** `sidekiq_options retry: 3` or `retry: false` takes precedence over the instrumentation default `max_retries: 25`. When a job retries, `ClientMiddleware` sees the existing `logbrew` carrier on the job hash and avoids emitting duplicate `sidekiq.enqueue` spans.
+- **Rails ActiveJob on Sidekiq:** when you run Rails with `logbrew-sdk`, the automatic Rails ActiveJob integration attaches its own W3C carrier inside the wrapped job arguments. `LogBrew::Sidekiq::Instrumentation` detects that ActiveJob wrapper and skips duplicate Sidekiq spans and issues automatically. See [Rails logging](/guides/rails).
+- **Prefork web servers (Puma, Unicorn):** never initialize `LogBrew::Client` or `LogBrew::Sidekiq::Instrumentation` in a master process before `fork`. Create them inside each child worker (such as Puma `on_worker_boot`) so every process owns its own client, transport, and `Process.pid` check. Inherited instances refuse capture with `process_ownership_error` rather than duplicating parent batches.
+- **Reversible runtime controls:** call `instrumentation.disable` and `instrumentation.enable` to pause or resume capture without restarting Sidekiq, `instrumentation.unregister_client(config)` / `unregister_server(config)` to remove middleware cleanly, and `client.delivery_health.to_h` to inspect queue size, dropped events, or auth/quota pauses. After fixing a paused key or quota limit, call `client.recover_automatic_delivery`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>What Sidekiq middleware captures and omits</h2>
+
+| Captured by default | Never captured by default |
+| --- | --- |
+| `traceId`, `spanId`, `parentSpanId`, `sampled`, `durationMs`, `status` | Job arguments (`args`), return values, and serialized payloads |
+| `source` (`sidekiq.client` or `sidekiq.server`), `operation` (`queue.publish` or `queue.process`), `retryCount`, bounded `queueWaitMs` (`0..604_800_000` ms), `cancelled` | Job ID (`jid`), worker class name (`class`), queue name (`queue`), and Redis connection strings |
+| Terminal unhandled `sidekiq.job` issues with exception class name (`errorName`), `errorFrameFile`, `errorFrameLine`, and up to 32 newest-first basename-only stack frames | Exception messages, raw backtraces, local variables, absolute paths, W3C `baggage`, and `tracestate` |
+
+- **Bounded client queues:** `LogBrew::Client.create_automatic` caps memory at `1,000` events (`4 MiB`) and sends compact JSON batches up to `100` events (`256 KiB`) every `1` second or `100` events. Set `persistent_queue_path` to retain queued events across worker restarts.
+- **Manual client shutdown:** if you create a manual client with `LogBrew::Client.create` instead of `create_automatic`, pass `transport:` to `LogBrew::Sidekiq::Instrumentation.create(client: client, transport: transport)` so `instrumentation.shutdown` drains the queue on exit.
+- **Safe application logging:** `LogBrew::Logger` lines captured inside `perform` inherit the active `sidekiq.perform` trace automatically. Keep secrets and direct personal data out of log strings before logging. See [Safe capture](/guides/safe-capture).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm authentication, project setup, and ingest readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports API, auth, project, ingest key,
+    setup, telemetry, and logs checks passing.
+  </Step>
+
+  <Step title="Read Sidekiq traces, logs, and issues back">
+    Inspect linked `sidekiq.enqueue` and `sidekiq.perform` spans, check worker
+    logs on the same trace, or watch terminal issues live with
+    [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read traces --service checkout-worker --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read logs --trace "<trace_id>" --since 15m --json
+    logbrew read issues --service checkout-worker --since 15m --json
+    logbrew watch issues --json
+    ```
+
+    **Checkpoint:** `logbrew read trace "<trace_id>"` displays `sidekiq.enqueue`
+    as the parent of `sidekiq.perform` with `queueWaitMs` and child
+    `invoices.lookup` spans, `logbrew read logs --trace` returns worker logs on
+    the same trace, and exhausted jobs appear as unhandled `sidekiq.job` issues.
+  </Step>
+
+  <Step title="Investigate Sidekiq failures with MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at
+    `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9
+    write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and
+    `issues_investigate`) load immediately, while `logs_list`, `traces_list`,
+    and `metrics_list` load on demand:
+
+    ```text
+    In my production LogBrew project, find terminal sidekiq.job issues in checkout-worker from the last hour, inspect their linked sidekiq.enqueue and sidekiq.perform spans for queueWaitMs spikes and retryCount, and read correlated worker logs. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and
+    read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `sidekiq.perform` starts a new root trace instead of linking to the producer | `register_client(config)` was not installed in the producer process, or another middleware stripped the `logbrew` key from the job hash. | Register `instrumentation.register_client(config)` in both `Sidekiq.configure_client` and `Sidekiq.configure_server`, and preserve the `logbrew` key in job payloads. |
+| Retryable Sidekiq failures open issues too early or miss terminal failures | `max_retries` does not match Sidekiq's configured default retry count. | Pass the exact Sidekiq default retry limit in `LogBrew::Sidekiq::Instrumentation.create(client: client, max_retries: ...)`. |
+| `process_ownership_error` in Puma or Unicorn workers | `LogBrew::Client` or `LogBrew::Sidekiq::Instrumentation` was instantiated before `fork`. | Initialize the client, transport, and instrumentation inside each forked worker (`on_worker_boot`) rather than in the master process. |
+| Final job spans or terminal issues disappear on worker restart | `config.on(:quiet)` or `config.on(:shutdown)` was omitted, or a manual client was passed without `transport:`. | Register both `:quiet` and `:shutdown` hooks inside `Sidekiq.configure_server`, and pass `transport:` when using `LogBrew::Client.create`. |
+| Sidekiq spans do not appear for Rails ActiveJob classes | Rails ActiveJob already attached a valid `logbrew` carrier, so Sidekiq middleware suppressed duplicates by design. | Inspect the `rails.active_job` spans and issues emitted by `logbrew-sdk` ActiveJob instrumentation. |
+| Worker logs appear without `traceId` or `spanId` | Logs used a plain Ruby `::Logger` instead of `LogBrew::Logger`, or ran outside `ServerMiddleware`. | Log with `LogBrew::Logger.new(client: client)` inside `perform` while `ServerMiddleware` holds `LogBrew::Trace.current`. |
+| `delivery_health` reports `paused` after rotating a key | A `401`, `403`, or `429` quota response paused automatic delivery between backoff probes. | Update `LOGBREW_SERVER_API_KEY` or quota limits and call `client.recover_automatic_delivery`. |
+
+Related docs: [Ruby](/guides/ruby), [Rails logging](/guides/rails),
+[Redis](/guides/redis), [BullMQ](/guides/bullmq),
+[Distributed tracing](/concepts/distributed-tracing),
+[Safe capture](/guides/safe-capture), [Live tail](/guides/live-tail),
+[SDK integration](/guides/sdk-ingestion), [Verify your setup](/guides/verify-setup),
+[Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Trace ID propagation guide](https://logbrew.co/en/guides/trace-id),
+[Log management in LogBrew](https://logbrew.co/en/logs),
+[Error tracking with LogBrew](https://logbrew.co/en/errors),
+and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>

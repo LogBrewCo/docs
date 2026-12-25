@@ -1,0 +1,304 @@
+---
+title: "Sidekiq ジョブのトレース・ログ・エラーを LogBrew へ送信"
+sidebarTitle: "Sidekiq"
+description: "Ruby と Rails の Sidekiq ジョブを logbrew/sidekiq で LogBrew に送信し、Redis 経由の W3C トレース伝播、キュー待機時間の計測、最終リトライ失敗の重複排除 Issue 記録、CLI や MCP での調査まで設定するガイドです。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティプラットフォームです。クレジットカード不要の充実した無料枠を備えています。
+
+`logbrew-sdk` (`0.1.24`) の `LogBrew::Sidekiq::Instrumentation` を使うと、Ruby および Rails サービスから Sidekiq のバックグラウンドジョブ、キュー待機時間、リトライ、最終失敗をトレースできます。Sidekiq はアプリケーション側の任意依存のままで、`require "logbrew/sidekiq"` がアプリ所有のクライアント・サーバーミドルウェアを登録し、Redis 上の各ジョブハッシュに有界の W3C キャリアを付与してコンパクトな JSON バッチを `https://api.logbrew.co/v1/events` に送信します。取り込まれたジョブスパン、ワーカーログ、最終エラー Issue は上流の HTTP トレースに直接紐付くため、開発者やコーディングエージェントは [CLI](/ja/reference/cli) または `https://logbrew.co/mcp` のホスト型 [LogBrew MCP サーバー](/ja/guides/mcp) から調査できます。
+
+- **Redis をまたぐエンドツーエンドの W3C トレース伝播:** `ClientMiddleware` が有界の `logbrew` キャリア (`version`、`traceparent`、`enqueuedAtMs`) を Sidekiq ジョブハッシュへ注入して `sidekiq.enqueue` (`queue.publish`) スパンを記録し、`ServerMiddleware` がワーカー側で `sidekiq.perform` (`queue.process`) スパンと有界の `queueWaitMs` (最大 7 日) としてトレースを継続します。
+- **シグナル重視のリトライと最終失敗処理:** リトライ可能な失敗は Issues を溢れさせず `status: "error"` スパンのみを記録します。`max_retries` 到達後 (または `retry: false` / `retry: 0`) の未処理の最終失敗だけが、最新順で最大 32 フレーム (ベースファイル名のみ) を持つ重複排除済みの `sidekiq.job` Issue を 1 件作成します。
+- **デフォルトでジョブペイロードや個人情報を送信しない設計:** Sidekiq ミドルウェアはジョブ引数 (`args`)、ジョブ ID (`jid`)、ワーカークラス名、キュー名、Redis URL、例外メッセージ、生バックトレース、baggage、tracestate を一切収集しません。
+- **Rails ActiveJob の重複抑止と安全なライフサイクルフック:** Sidekiq 上で Rails ActiveJob を実行する場合、内部の ActiveJob キャリアを検知して重複する Sidekiq スパンと Issue を自動的に抑止します。プロセス所有権チェックにより `fork` 後のワーカーが親キューを誤送信するのを防ぎ、`config.on(:quiet)` と `config.on(:shutdown)` でデプロイ時に安全にフラッシュします。
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+- Ruby `2.6` 以上と、`logger` gem のみに依存する `logbrew-sdk` (`0.1.24`) を用意してください。
+- [LogBrew CLI](/ja/guides/cli) (`v0.1.102`) でプロジェクトと `server` 取り込みキーを作成し、所有者のみ読み取り可能なファイルに保存します。詳細は [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。
+- 取り込みキーはソース管理に含めず、本番環境ではシークレットマネージャーから読み込んでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-worker \
+  --kind server \
+  --runtime ruby \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-worker.server" \
+  --json
+```
+
+`Gemfile` に `logbrew-sdk` を追加し、サーバー取り込みキーを環境変数に設定します。
+
+```bash
+bundle add logbrew-sdk
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-worker.server")"
+```
+
+`api_key:` を省略すると、`LogBrew::Client.create` と
+`LogBrew::Client.create_automatic` は `LOGBREW_SERVER_API_KEY` を自動的に読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sidekiq クライアント・サーバーミドルウェアを設定する</h2>
+
+<Steps>
+  <Step title="config/initializers/sidekiq.rb に LogBrew::Sidekiq::Instrumentation を登録する">
+    クライアント、トランスポート、インストルメンテーションは Sidekiq
+    ミドルウェアを所有する各プロセス内で作成してください。Web や API の
+    プロデューサー側では `Sidekiq.configure_client` 内で `register_client(config)`
+    を登録し、ワーカープロセス側では `Sidekiq.configure_server` 内で
+    `register_client(config)` (ワーカーが投入するジョブ用) と
+    `register_server(config)`、さらに `:quiet` と `:shutdown` フックを登録します。
+    `max_retries` は Sidekiq のデフォルトリトライ上限 (標準 `25`) と一致させてください。
+
+    <CodeGroup>
+
+    ```ruby config/initializers/sidekiq.rb
+    # frozen_string_literal: true
+
+    require "logbrew"
+    require "logbrew/sidekiq"
+    require "sidekiq"
+
+    def build_logbrew_sidekiq(service_name:)
+      resource = LogBrew::TelemetryResource.create
+        .with_service(name: service_name, version: ENV.fetch("APP_VERSION", "1.0.0"))
+        .with_deployment(
+          environment: ENV.fetch("RACK_ENV", "production"),
+          release: ENV.fetch("LOGBREW_RELEASE", "checkout-worker@1.0.0")
+        )
+        .build
+      context = LogBrew::TelemetryContext.create
+        .with_resource(resource)
+        .build
+
+      transport = LogBrew::HttpTransport.new(timeout: 10)
+      client = LogBrew::Client.create_automatic(
+        sdk_name: service_name,
+        sdk_version: ENV.fetch("APP_VERSION", "1.0.0"),
+        transport: transport,
+        context: context,
+        flush_interval: 1,
+        flush_threshold: 100,
+        persistent_queue_path: ENV["LOGBREW_PERSISTENT_QUEUE_PATH"]
+      )
+
+      instrumentation = LogBrew::Sidekiq::Instrumentation.create(
+        client: client,
+        max_retries: 25,
+        on_capture_error: ->(error) { warn("logbrew sidekiq capture error: #{error.class.name}") }
+      )
+
+      [client, instrumentation]
+    end
+
+    Sidekiq.configure_client do |config|
+      _, instrumentation = build_logbrew_sidekiq(service_name: "checkout-api")
+      instrumentation.register_client(config)
+    end
+
+    Sidekiq.configure_server do |config|
+      client, instrumentation = build_logbrew_sidekiq(service_name: "checkout-worker")
+      $logbrew_worker_client = client
+      instrumentation.register_client(config)
+      instrumentation.register_server(config)
+      config.on(:quiet) { instrumentation.quiet }
+      config.on(:shutdown) { instrumentation.shutdown }
+    end
+    ```
+
+    ```ruby app/sidekiq/charge_invoice_job.rb
+    # frozen_string_literal: true
+
+    require "logbrew"
+    require "net/http"
+    require "sidekiq"
+    require "uri"
+
+    class ChargeInvoiceJob
+      include Sidekiq::Job
+      sidekiq_options queue: "billing", retry: 3
+
+      def perform(invoice_id)
+        logger = LogBrew::Logger.new(
+          client: $logbrew_worker_client,
+          logdev: $stdout,
+          logger_name: "charge-invoice-job",
+          level: ::Logger::INFO
+        )
+
+        logger.info("invoice charge started invoice_id=#{invoice_id}")
+
+        LogBrew::OperationTracing.database_operation(
+          $logbrew_worker_client,
+          "invoices.lookup",
+          system: "postgresql",
+          operation: "select",
+          target: "invoices",
+          metadata: { service: "checkout-worker" }
+        ) do
+          # Fetch invoice state from PostgreSQL without logging raw SQL or PII
+          { id: invoice_id, status: "pending" }
+        end
+
+        uri = URI("https://payments.example/v1/charges")
+        http = LogBrew::HttpClientTracing.wrap_net_http(
+          Net::HTTP.new(uri.host, uri.port),
+          client: $logbrew_worker_client
+        )
+        http.use_ssl = uri.scheme == "https"
+        http.request(Net::HTTP::Get.new(uri.request_uri))
+
+        logger.info("invoice charge completed invoice_id=#{invoice_id}")
+      end
+    end
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Sidekiq を起動してトレース付きジョブを投入する">
+    `LOGBREW_SERVER_API_KEY` を設定した状態で Sidekiq を起動します。
+
+    ```bash
+    bundle exec sidekiq -r ./config/initializers/sidekiq.rb -q billing
+    ```
+
+    トレースされた Web リクエスト (または `LogBrew::Trace.with_context` を使うスクリプト) からジョブを 1 件投入します。
+
+    ```bash
+    bundle exec ruby -r ./config/initializers/sidekiq.rb -r ./app/sidekiq/charge_invoice_job.rb -e '
+      trace = LogBrew::Trace.create_root
+      LogBrew::Trace.with_context(trace) do
+        ChargeInvoiceJob.perform_async("inv_1001")
+      end
+    '
+    ```
+
+    **確認ポイント:** Sidekiq が `ChargeInvoiceJob` を実行し、LogBrew に
+    `sidekiq.enqueue` スパン (`operation: "queue.publish"`)、それに紐付く
+    `sidekiq.perform` スパン (`operation: "queue.process"`、`queueWaitMs`、
+    `retryCount: 0`)、子スパンの `invoices.lookup` と外部 HTTP スパン、さらに
+    同じ `traceId` を持つ 2 行の `LogBrew::Logger` ログが届きます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>リトライ、キャンセル、prefork サーバー、ActiveJob</h2>
+
+`LogBrew::Sidekiq::Instrumentation` は通常のリトライとリトライ上限到達後の最終失敗を区別するため、一時的な Redis や外部サービスの障害で毎回アラートが鳴るのを防ぎます。
+
+| Sidekiq の実行結果 | 記録されるスパン | 記録される Issue |
+| --- | --- | --- |
+| ジョブ成功 | `sidekiq.perform` (`status: "ok"`, `retryCount`, `queueWaitMs`) | なし |
+| リトライ可能な例外 (`retry` 回数が残存) | `sidekiq.perform` (`status: "error"`, `retryCount`) | なし |
+| 最終例外 (`retry: false`、`retry: 0`、または `max_retries` 到達) | `sidekiq.perform` (`status: "error"`, `retryCount`) | 未処理の `sidekiq.job` Issue を 1 件記録 (トレース/親/リトライ単位で重複排除、最大 1,024 件) |
+| ワーカー終了割り込み (`Interrupt` サブクラス) | `sidekiq.perform` (`status: "error"`, `cancelled: true`) | なし |
+
+- **ジョブごとのリトライ設定:** `sidekiq_options retry: 3` や `retry: false` はデフォルトの `max_retries: 25` より優先されます。リトライ時に `ClientMiddleware` はジョブハッシュ内の既存 `logbrew` キャリアを検知し、`sidekiq.enqueue` スパンの重複発行を防ぎます。
+- **Sidekiq 上の Rails ActiveJob:** Rails で `logbrew-sdk` を使う場合、自動 ActiveJob 統合がラップ済み引数内に独自の W3C キャリアを付与します。`LogBrew::Sidekiq::Instrumentation` はこの ActiveJob ラッパーを検知し、重複する Sidekiq スパンと Issue を自動的に抑止します。[Rails ロギング](/ja/guides/rails) を参照してください。
+- **prefork 型 Web サーバー (Puma、Unicorn):** `fork` 前のマスタープロセスで `LogBrew::Client` や `LogBrew::Sidekiq::Instrumentation` を初期化しないでください。各子ワーカー (Puma の `on_worker_boot` など) で生成し、プロセスごとのクライアント・トランスポート・`Process.pid` チェックを維持してください。継承されたインスタンスは `process_ownership_error` で収集を拒否します。
+- **実行時の可逆コントロール:** Sidekiq を再起動せずに収集を一時停止・再開するには `instrumentation.disable` と `instrumentation.enable`、ミドルウェアを取り外すには `instrumentation.unregister_client(config)` / `unregister_server(config)`、キュー長やドロップ数・認証やクォータによる一時停止状態を確認するには `client.delivery_health.to_h` を使用します。原因解消後は `client.recover_automatic_delivery` を呼び出してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sidekiq ミドルウェアが収集する情報と除外する情報</h2>
+
+| デフォルトで収集される情報 | デフォルトで収集されない情報 |
+| --- | --- |
+| `traceId`、`spanId`、`parentSpanId`、`sampled`、`durationMs`、`status` | ジョブ引数 (`args`)、戻り値、シリアライズ済みペイロード |
+| `source` (`sidekiq.client` または `sidekiq.server`)、`operation` (`queue.publish` または `queue.process`)、`retryCount`、有界の `queueWaitMs` (`0..604_800_000` ms)、`cancelled` | ジョブ ID (`jid`)、ワーカークラス名 (`class`)、キュー名 (`queue`)、Redis 接続文字列 |
+| 例外クラス名 (`errorName`)、`errorFrameFile`、`errorFrameLine`、最新順最大 32 フレーム (ベース名のみ) を含む最終 `sidekiq.job` Issue | 例外メッセージ、生バックトレース、ローカル変数、絶対パス、W3C `baggage`、`tracestate` |
+
+- **有界のクライアントキュー:** `LogBrew::Client.create_automatic` はメモリ上限を `1,000` イベント (`4 MiB`) に制限し、`1` 秒または `100` イベントごとに最大 `100` イベント (`256 KiB`) のコンパクトな JSON バッチを送信します。ワーカー再起動をまたいで保持するには `persistent_queue_path` を設定してください。
+- **手動クライアントの終了処理:** `create_automatic` ではなく `LogBrew::Client.create` を使う場合は、`instrumentation.shutdown` が終了時にキューをフラッシュできるよう `LogBrew::Sidekiq::Instrumentation.create(client: client, transport: transport)` に `transport:` を渡してください。
+- **安全なアプリケーションログ:** `perform` 内で出力された `LogBrew::Logger` の行はアクティブな `sidekiq.perform` トレースを自動的に引き継ぎます。シークレットや個人情報はログ文字列へ出力する前に除外してください。[安全なデータ収集](/ja/guides/safe-capture) を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI、ライブテール、MCP で送信結果を確認する</h2>
+
+<Steps>
+  <Step title="logbrew doctor を実行する">
+    認証、プロジェクト設定、取り込み準備状態を確認します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **確認ポイント:** `logbrew doctor` が API、認証、プロジェクト、取り込みキー、セットアップ、テレメトリ、ログのすべてのチェック成功を返します。
+  </Step>
+
+  <Step title="Sidekiq のトレース、ログ、Issue を読み戻す">
+    紐付いた `sidekiq.enqueue` と `sidekiq.perform` のスパンや同一トレースのワーカーログを確認し、必要に応じて [ライブテール](/ja/guides/live-tail) で最終 Issue をリアルタイム監視します。
+
+    ```bash
+    logbrew read traces --service checkout-worker --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read logs --trace "<trace_id>" --since 15m --json
+    logbrew read issues --service checkout-worker --since 15m --json
+    logbrew watch issues --json
+    ```
+
+    **確認ポイント:** `logbrew read trace "<trace_id>"` で `sidekiq.enqueue` が `sidekiq.perform` の親として表示され、`queueWaitMs` と子スパン `invoices.lookup` が確認できます。`logbrew read logs --trace` は同一トレースのワーカーログを返し、リトライ上限に達したジョブは未処理の `sidekiq.job` Issue として表示されます。
+  </Step>
+
+  <Step title="MCP で Sidekiq の障害を調査する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーに接続すると、全 40 個のホスト型 MCP ツール (読み取り 28、書き込み 9、破壊的操作 3) を利用できます。エントリーツール (`projects_list`、`issues_list`、`issues_investigate`) は即座に読み込まれ、`logs_list`、`traces_list`、`metrics_list` はオンデマンドで読み込まれます。
+
+    ```text
+    In my production LogBrew project, find terminal sidekiq.job issues in checkout-worker from the last hour, inspect their linked sidekiq.enqueue and sidekiq.perform spans for queueWaitMs spikes and retryCount, and read correlated worker logs. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープについては [MCP で AI エージェントを接続](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| `sidekiq.perform` がプロデューサーに紐付かず新しいルートトレースになる | プロデューサー側で `register_client(config)` が登録されていないか、別のミドルウェアがジョブハッシュから `logbrew` キーを削除している。 | `Sidekiq.configure_client` と `Sidekiq.configure_server` の両方で `instrumentation.register_client(config)` を登録し、`logbrew` キーを保持してください。 |
+| リトライ可能な失敗で早く Issue が作られる、または最終失敗が記録されない | `max_retries` が Sidekiq のデフォルトリトライ回数と一致していない。 | `LogBrew::Sidekiq::Instrumentation.create(client: client, max_retries: ...)` に Sidekiq のデフォルト上限値を正確に渡してください。 |
+| Puma や Unicorn ワーカーで `process_ownership_error` が発生する | `fork` 前に `LogBrew::Client` または `LogBrew::Sidekiq::Instrumentation` が生成されている。 | マスタープロセスではなく、各子ワーカー (`on_worker_boot`) 内でクライアント・トランスポート・インストルメンテーションを初期化してください。 |
+| ワーカー再起動時に最後のジョブスパンや最終 Issue が欠落する | `config.on(:quiet)` または `config.on(:shutdown)` が未登録、あるいは手動クライアントで `transport:` が未指定。 | `Sidekiq.configure_server` に `:quiet` と `:shutdown` を登録し、`LogBrew::Client.create` を使う場合は `transport:` を渡してください。 |
+| Rails ActiveJob クラスで Sidekiq スパンが表示されない | Rails ActiveJob 側で既に有効な `logbrew` キャリアが付与されており、Sidekiq ミドルウェアが仕様どおり重複を抑止している。 | `logbrew-sdk` の ActiveJob 統合が記録する `rails.active_job` スパンと Issue を確認してください。 |
+| ワーカーログに `traceId` や `spanId` が付かない | `LogBrew::Logger` ではなく通常の Ruby `::Logger` を使っているか、`ServerMiddleware` の外で出力している。 | `ServerMiddleware` が `LogBrew::Trace.current` を保持する `perform` 内で `LogBrew::Logger.new(client: client)` を使って記録してください。 |
+| キー更新後も `delivery_health` が `paused` のまま | `401`、`403`、または `429` クォータ応答によりバックオフ確認の間自動送信が一時停止している。 | `LOGBREW_SERVER_API_KEY` またはクォータ設定を更新したうえで `client.recover_automatic_delivery` を呼び出してください。 |
+
+関連ドキュメント: [Ruby](/ja/guides/ruby)、[Rails ロギング](/ja/guides/rails)、
+[Redis](/ja/guides/redis)、[BullMQ](/ja/guides/bullmq)、
+[分散トレーシング](/ja/concepts/distributed-tracing)、
+[安全なデータ収集](/ja/guides/safe-capture)、[ライブテール](/ja/guides/live-tail)、
+[SDK 統合](/ja/guides/sdk-ingestion)、
+[セットアップの確認](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、
+[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+logbrew.co の関連ガイド:
+[Trace ID 伝播ガイド](https://logbrew.co/en/guides/trace-id)、
+[LogBrew のログ管理](https://logbrew.co/en/logs)、
+[LogBrew のエラー追跡](https://logbrew.co/en/errors)、
+[LogBrew の料金プラン](https://logbrew.co/en/pricing)。
+
+</section>
