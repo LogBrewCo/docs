@@ -259,8 +259,10 @@ function parseEndpointSpec(
   if (layout === "method-path") {
     const methods = inlineTokens(cells[0] ?? "").filter((token): token is HttpMethod => isHttpMethod(token));
     const pathToken = inlineTokens(cells[1] ?? "")[0];
-    if (methods.length === 0 || !pathToken || !pathToken.startsWith("/")) return undefined;
-    return { methods, path: pathToken };
+    if (methods.length > 0 && pathToken?.startsWith("/")) {
+      return { methods, path: pathToken };
+    }
+    return undefined;
   }
   const endpointToken = inlineTokens(cells[1] ?? "")[0];
   if (!endpointToken) return undefined;
