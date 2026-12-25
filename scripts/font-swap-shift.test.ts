@@ -34,7 +34,10 @@ const shiftWhenOutfitArrives = async (lang: string, path: string, width: number)
   const { promise: held, resolve: release } = Promise.withResolvers<undefined>();
   const { promise: arrived, resolve: served } = Promise.withResolvers<undefined>();
   await page.route("http://127.0.0.1/**", async (route) => {
-    if (!route.request().url().endsWith(".woff2")) return route.fulfill({ contentType: "text/html", body: html(lang, path) });
+    if (!route.request().url().endsWith(".woff2")) {
+      await route.fulfill({ contentType: "text/html", body: html(lang, path) });
+      return;
+    }
     await held;
     await route.fulfill({ contentType: "font/woff2", body: font });
     served(undefined);
