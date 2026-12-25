@@ -1,0 +1,426 @@
+---
+title: "Kirim log dan trace Apache Airflow ke LogBrew"
+sidebarTitle: "Apache Airflow"
+description: "Kirim log tugas Apache Airflow, trace DAG, dan metrik scheduler ke LogBrew memakai logbrew-sdk dan OpenTelemetry OTLP/HTTP, lalu kueri lewat CLI atau MCP."
+---
+
+<section>
+
+LogBrew adalah platform observabilitas bagi developer dan agen pemrograman,
+dengan paket gratis yang lega tanpa kartu.
+
+Kirim log tugas Apache Airflow (`3.4.1`) terstruktur, log pemroses DAG, trace
+OpenTelemetry, dan metrik scheduler ke LogBrew memakai `logbrew-sdk` (`0.1.38`)
+serta OTLP/HTTP di Python `3.11` atau lebih baru. LogBrew menerima batch JSON
+ringkas di `https://api.logbrew.co/v1/events` dan telemetri OTLP/HTTP di
+`https://api.logbrew.co` tanpa mengganggu berkas log lokal maupun antarmuka web
+Airflow. Setelah masuk, span eksekusi DAG, log tugas, metrik scheduler, dan
+pengecualian yang tidak tertangani tampil bersama agar developer dan agen
+pemrograman dapat menanyakan datanya melalui [CLI](/id/reference/cli) atau
+[server MCP terkelola LogBrew](/id/guides/mcp) di `https://logbrew.co/mcp`.
+
+- **Pengambilan per proses via `LOGGING_CONFIG`:** memperluas `DEFAULT_LOGGING_CONFIG` Airflow dengan `LogBrewLoggingHandler` malas per PID pada `airflow.task` dan `airflow.processor` agar log tetap muncul di UI Airflow sambil mengalir ke LogBrew.
+- **Siklus hidup executor aman terhadap `fork()`:** membuat satu `LogBrewClient` per PID worker di `LocalExecutor`, `CeleryExecutor`, atau `KubernetesExecutor` alih-alih berbagi klien melewati `fork()`, lalu mengosongkan antrean batch saat tugas selesai.
+- **Trace dan metrik OpenTelemetry bawaan Airflow:** mengaktifkan `apache-airflow[otel]` (`[traces]` dan `[metrics]` `otel_on = True`) lewat [OpenTelemetry Collector](/id/guides/opentelemetry-collector) yang mengekspor batch OTLP/HTTP terkompresi dengan `x-logbrew-key` ke `https://api.logbrew.co`.
+- **Konteks tugas aman dan kebersihan kredensial:** mengaitkan `dag_id`, `task_id`, `run_id`, dan `trace_id` W3C sambil membersihkan kredensial pada URI koneksi serta menjaga muatan sensitif keluar dari atribut log.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sebelum memulai</h2>
+
+- Gunakan Python `3.11` atau lebih baru untuk Apache Airflow `3.4.1` (`logbrew-sdk` `0.1.38` mendukung Python `3.10` dan lebih baru).
+- Buat proyek dan kunci ingest `server` dengan [LogBrew CLI](/id/guides/cli) (`v0.1.102`) lalu simpan dalam berkas yang hanya dapat dibaca pemilik. Lihat [Jenis kunci proyek](/id/guides/verify-setup#project-key-kinds).
+- Jaga kunci ingest di luar kontrol versi dan muat dari backend rahasia Airflow atau pengelola rahasia kontainer di produksi.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create airflow-platform \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/airflow-platform.server" \
+  --json
+```
+
+Pasang `logbrew-sdk` bersama `apache-airflow[otel]` di lingkungan worker dan
+scheduler Airflow Anda, lalu ekspor kunci ingest server dan identitas rilis:
+
+```bash
+python3 -m pip install "apache-airflow[otel]>=3.4.1" "logbrew-sdk>=0.1.38"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/airflow-platform.server")"
+export LOGBREW_SERVICE_NAME="airflow-workers"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="airflow-platform@1.0.0"
+```
+
+Saat Anda mengosongkan `api_key` pada `LogBrewClient.create(...)`,
+`logbrew-sdk` membaca `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`,
+`LOGBREW_ENVIRONMENT`, dan `LOGBREW_RELEASE` secara otomatis.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Kirim log tugas dan scheduler Airflow dengan logbrew-sdk</h2>
+
+<Steps>
+  <Step title="Daftarkan handler aman terhadap fork di LOGGING_CONFIG">
+    Simpan `logbrew_airflow_logging.py` di `$AIRFLOW_HOME/config` (atau
+    direktori mana saja di `PYTHONPATH`). Menyalin `DEFAULT_LOGGING_CONFIG`
+    mempertahankan handler berkas bawaan Airflow sehingga UI web tetap
+    menampilkan log tugas. Membuat `LogBrewClient` secara malas per
+    `os.getpid()` mencegah galat klien pasca-fork saat worker menjalankan
+    subproses tugas. Gunakan `dags/orders_etl.py` untuk mengirim log
+    terstruktur yang terhubung ke konteks trace W3C, dan
+    `otel-collector-airflow.yaml` bila Anda juga meneruskan trace serta metrik
+    OpenTelemetry bawaan Airflow:
+
+    <CodeGroup>
+
+    ```python config/logbrew_airflow_logging.py
+    from __future__ import annotations
+
+    import atexit
+    import copy
+    import logging
+    import os
+    import re
+    import threading
+    from typing import Any
+
+    from airflow.config_templates.airflow_local_settings import DEFAULT_LOGGING_CONFIG
+    from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler
+
+    CREDENTIAL_URI_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^@\s/]+(@)")
+
+
+    class AirflowLogBrewHandler(logging.Handler):
+        """Lazy per-PID LogBrew handler safe across forked Airflow workers."""
+
+        def __init__(self, level: int = logging.INFO, component: str = "airflow-task") -> None:
+            super().__init__(level=level)
+            self._component = component
+            self._lock = threading.Lock()
+            self._pid: int | None = None
+            self._client: LogBrewClient | None = None
+            self._delegate: LogBrewLoggingHandler | None = None
+            atexit.register(self.close)
+
+        def _ensure_delegate(self) -> LogBrewLoggingHandler:
+            pid = os.getpid()
+            with self._lock:
+                if self._delegate is not None and self._pid == pid:
+                    return self._delegate
+                self._client = LogBrewClient.create(transport=HttpTransport())
+                self._delegate = LogBrewLoggingHandler(
+                    self._client,
+                    level=self.level,
+                    include_exception_text=False,
+                    metadata={"orchestrator": "airflow", "component": self._component},
+                )
+                self._pid = pid
+                return self._delegate
+
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                sanitized = copy.copy(record)
+                if isinstance(sanitized.msg, str):
+                    sanitized.msg = CREDENTIAL_URI_RE.sub(r"\1[REDACTED]\2", sanitized.msg)
+                self._ensure_delegate().emit(sanitized)
+            except Exception:
+                self.handleError(record)
+
+        def flush(self) -> None:
+            with self._lock:
+                client = self._client
+                pid = self._pid
+            if client is not None and pid == os.getpid() and not client.closed:
+                client.flush()
+
+        def close(self) -> None:
+            with self._lock:
+                client = self._client
+                pid = self._pid
+                self._client = None
+                self._delegate = None
+                self._pid = None
+            if client is not None and pid == os.getpid() and not client.closed:
+                client.shutdown()
+            super().close()
+
+
+    LOGGING_CONFIG: dict[str, Any] = copy.deepcopy(DEFAULT_LOGGING_CONFIG)
+    LOGGING_CONFIG["handlers"]["logbrew_task"] = {
+        "class": "logbrew_airflow_logging.AirflowLogBrewHandler",
+        "level": "INFO",
+        "component": "airflow-task",
+    }
+    LOGGING_CONFIG["handlers"]["logbrew_processor"] = {
+        "class": "logbrew_airflow_logging.AirflowLogBrewHandler",
+        "level": "WARNING",
+        "component": "airflow-processor",
+    }
+    for logger_name, handler_name in (
+        ("airflow.task", "logbrew_task"),
+        ("airflow.processor", "logbrew_processor"),
+    ):
+        logger_cfg = LOGGING_CONFIG["loggers"].setdefault(
+            logger_name,
+            {"handlers": [], "level": "INFO", "propagate": False},
+        )
+        if handler_name not in logger_cfg["handlers"]:
+            logger_cfg["handlers"].append(handler_name)
+    ```
+
+    ```python dags/orders_etl.py
+    from __future__ import annotations
+
+    import logging
+    from datetime import datetime
+
+    from airflow.sdk import dag, task
+    from logbrew_sdk import create_logbrew_trace_context, trace_metadata, use_logbrew_trace
+
+    task_logger = logging.getLogger("airflow.task")
+
+
+    @dag(
+        dag_id="orders_hourly_etl",
+        start_date=datetime(2026, 1, 1),
+        schedule="@hourly",
+        catchup=False,
+    )
+    def orders_hourly_etl() -> None:
+        @task
+        def load_orders(batch_id: str = "batch_1001") -> dict[str, object]:
+            with use_logbrew_trace(create_logbrew_trace_context()):
+                task_logger.info(
+                    "orders batch loaded",
+                    extra={
+                        "dagId": "orders_hourly_etl",
+                        "taskId": "load_orders",
+                        "batchId": batch_id,
+                        "rowsLoaded": 420,
+                        **trace_metadata(),
+                    },
+                )
+            return {"ok": True, "batchId": batch_id}
+
+        load_orders()
+
+
+    orders_hourly_etl()
+    ```
+
+    ```yaml otel-collector-airflow.yaml
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+
+    processors:
+      resource:
+        attributes:
+          - key: service.name
+            value: airflow-workers
+            action: upsert
+          - key: deployment.environment.name
+            value: production
+            action: upsert
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_SERVER_API_KEY}
+        sending_queue:
+          batch:
+            flush_timeout: 1s
+            max_size: 16384
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [resource]
+          exporters: [otlp_http/logbrew]
+        metrics:
+          receivers: [otlp]
+          processors: [resource]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Aktifkan LOGGING_CONFIG dan jalankan tugas uji DAG">
+    Arahkan Airflow ke `logbrew_airflow_logging.LOGGING_CONFIG` lalu jalankan
+    satu pengujian tugas untuk mengirim peristiwa log terstruktur:
+
+    ```bash
+    export PYTHONPATH="${AIRFLOW_HOME:-$HOME/airflow}/config:${PYTHONPATH:-}"
+    export AIRFLOW__LOGGING__LOGGING_CONFIG_CLASS="logbrew_airflow_logging.LOGGING_CONFIG"
+
+    airflow tasks test orders_hourly_etl load_orders 2026-01-01
+    ```
+
+    **Titik periksa:** Airflow menyelesaikan `load_orders`, mencetak baris log
+    lokal, dan `AirflowLogBrewHandler.close()` mengirim rekaman terstruktur
+    berisi `dagId`, `taskId`, `batchId`, `rowsLoaded`, dan `trace_id` ke
+    LogBrew sebelum proses berakhir.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Logger Airflow, executor, dan standar privasi</h2>
+
+Airflow memisahkan log eksekusi tugas dari log scheduler serta parsing DAG.
+Pasang LogBrew hanya pada logger yang diperlukan agar eksekusi tugas tetap
+mudah dibaca tanpa menghabiskan kuota untuk detak heartbeat kosong:
+
+| Logger Airflow | Menghasilkan | Konfigurasi LogBrew yang disarankan |
+| --- | --- | --- |
+| `airflow.task` | Output stdout/stderr operator, percobaan ulang tugas, galat callback, dan log khusus tugas. | Pasang `AirflowLogBrewHandler` pada tingkat `INFO` sambil mempertahankan handler berkas `task` bawaan dan `propagate: False`. |
+| `airflow.processor` | Galat parsing berkas DAG, timeout impor, dan peringatan serialisasi. | Pasang `AirflowLogBrewHandler` pada tingkat `WARNING` agar rilis DAG rusak langsung terlihat. |
+| `airflow.scheduler` | Diagnostik loop scheduler, deteksi zombie, dan galat pengiriman executor. | Pertahankan di `WARNING` atau teruskan stderr kontainer lewat [Docker](/id/guides/docker) maupun [Kubernetes](/id/guides/kubernetes). |
+| `airflow.triggerer` | Kegagalan trigger tertunda dan timeout tugas asinkron. | Pasang `AirflowLogBrewHandler` pada tingkat `WARNING` di deployment triggerer. |
+
+- **Pertahankan handler bawaan Airflow:** selalu mulai dari `copy.deepcopy(DEFAULT_LOGGING_CONFIG)` lalu tambahkan nama handler Anda alih-alih menimpa daftar `handlers`. Menghapus `task` akan menghilangkan berkas log lokal yang dibaca UI Airflow.
+- **Buat satu klien per PID worker:** `LogBrewClient` menjalankan thread pengiriman latar belakang dan menolak penggunaan ulang setelah `fork()`. Inisialisasi malas per `os.getpid()` menjaga isolasi `LocalExecutor`, `CeleryExecutor`, serta `KubernetesExecutor` dan membuat `close()` mengosongkan batch saat tugas selesai.
+- **Bersihkan URI koneksi dan rahasia tugas:** hook Airflow dan operator SQL dapat menyertakan string koneksi basis data atau URL API dalam pesan pengecualian. Biarkan `CREDENTIAL_URI_RE` aktif di `AirflowLogBrewHandler`, jaga `include_exception_text=False` kecuali saat men-debug galat yang sudah disaring, dan hindari mencatat nilai mentah `Variable.get(...)` atau `Connection.get_uri()`. LogBrew juga menyamarkan kunci `authorization`, `cookie`, `password`, `secret`, `api_key`, dan `*token` di sisi server. Lihat [Pengambilan aman](/id/guides/safe-capture).
+- **Cegah rekaman tugas ganda:** pertahankan `propagate: False` pada `airflow.task` dan `airflow.processor` agar rekaman tidak naik ke root logger dan terkirim dua kali.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Trace dan metrik OpenTelemetry bawaan Airflow</h2>
+
+Apache Airflow (`apache-airflow[otel]`) memancarkan trace OpenTelemetry bawaan
+untuk eksekusi DAG dan siklus hidup tugas, ditambah metrik scheduler serta
+executor ketika `otel_on = True` diaktifkan. Karena bagian `[traces]` dan
+`[metrics]` hanya mengatur `otel_host` dan `otel_port` tanpa header autentikasi
+khusus, arahkan melalui [OpenTelemetry Collector](/id/guides/opentelemetry-collector)
+lokal (`otel-collector-airflow.yaml` di atas) yang menambahkan `x-logbrew-key`
+lalu mengirim batch OTLP/HTTP terkompresi ke `https://api.logbrew.co`
+(`/v1/traces` dan `/v1/metrics`, hingga `4 MiB` tanpa kompresi dan `16,384`
+rekaman per batch):
+
+```bash
+export AIRFLOW__TRACES__OTEL_ON="True"
+export AIRFLOW__TRACES__OTEL_HOST="127.0.0.1"
+export AIRFLOW__TRACES__OTEL_PORT="4318"
+export AIRFLOW__TRACES__OTEL_SSL_ACTIVE="False"
+export AIRFLOW__METRICS__OTEL_ON="True"
+export AIRFLOW__METRICS__OTEL_HOST="127.0.0.1"
+export AIRFLOW__METRICS__OTEL_PORT="4318"
+export AIRFLOW__METRICS__OTEL_PREFIX="airflow"
+export AIRFLOW__METRICS__OTEL_SSL_ACTIVE="False"
+
+otelcol-contrib --config otel-collector-airflow.yaml
+```
+
+Jika kode Python khusus di dalam tugas mengekspor span langsung dengan SDK
+Python OpenTelemetry standar (`opentelemetry-exporter-otlp-proto-http`), atur
+`OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"`,
+`OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"`, dan
+`OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"` agar
+span dikirim langsung ke `https://api.logbrew.co/v1/traces`. Lihat
+[Kirim data OpenTelemetry](/id/guides/opentelemetry).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifikasi pengiriman dengan CLI, live tail, dan MCP</h2>
+
+<Steps>
+  <Step title="Jalankan logbrew doctor">
+    Pastikan autentikasi, pengaturan proyek, dan kesiapan ingest berjalan baik:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Titik periksa:** `logbrew doctor` melaporkan pemeriksaan `api`, `auth`,
+    `project`, `ingest_key`, `setup`, `telemetry`, dan `logs` lulus.
+  </Step>
+
+  <Step title="Baca log tugas Airflow, trace DAG, dan live tail">
+    Kueri log tugas terbaru, trace DAG terkait, dan masalah tak tertangani,
+    atau pantau peristiwa masuk secara langsung dengan
+    [Live tail](/id/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service airflow-workers --since 15m --json
+    logbrew read traces --service airflow-workers --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service airflow-workers --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Titik periksa:** `logbrew read logs` mengembalikan entri terstruktur
+    berisi `dagId`, `taskId`, `batchId`, dan `trace_id`, `logbrew read trace`
+    menampilkan span DAG dan tugas, lalu `logbrew watch logs` mengalirkan
+    rekaman baru dalam format NDJSON.
+  </Step>
+
+  <Step title="Selidiki kegagalan Airflow dengan MCP">
+    Hubungkan agen pemrograman AI apa pun ke server MCP terkelola LogBrew di
+    `https://logbrew.co/mcp` untuk memakai seluruh 40 alat MCP (28 baca, 9
+    tulis, dan 3 destruktif). Alat awal (`projects_list`, `issues_list`, dan
+    `issues_investigate`) langsung dimuat, sedangkan `logs_list`,
+    `traces_list`, dan `metrics_list` dimuat saat dibutuhkan:
+
+    ```text
+    In my production LogBrew project, find airflow-workers warning and error logs from the last 30 minutes, group them by dagId and taskId, and inspect the linked trace for the newest failed task run. Do not change code yet.
+    ```
+
+    Lihat [Hubungkan agen AI dengan MCP](/id/guides/mcp) untuk pengaturan OAuth
+    dan cakupan URL baca-saja.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Pemecahan masalah</h2>
+
+| Gejala | Penyebab | Perbaikan |
+| --- | --- | --- |
+| `Unable to load logging_config_class` saat mulai | `config/logbrew_airflow_logging.py` belum ada di `PYTHONPATH`, atau jalur menunjuk ke modul bukan `LOGGING_CONFIG`. | Tambahkan `$AIRFLOW_HOME/config` ke `PYTHONPATH` lalu atur `AIRFLOW__LOGGING__LOGGING_CONFIG_CLASS="logbrew_airflow_logging.LOGGING_CONFIG"`. |
+| Tugas gagal dengan galat klien pasca-fork | `LogBrewClient.create(...)` dijalankan saat impor modul sebelum Airflow mem-fork proses worker. | Buat `LogBrewClient` secara malas per `os.getpid()` di dalam `AirflowLogBrewHandler._ensure_delegate()`. |
+| Startup atau Collector mencatat HTTP `401` | `LOGBREW_SERVER_API_KEY` belum diatur atau memakai kunci `read` alih-alih kunci ingest `server`. | Ekspor kunci ingest `server` yang aktif (`lbw_ingest_...`) dan verifikasi dengan `logbrew doctor`. |
+| Setiap baris log tugas muncul dua kali di LogBrew | `airflow.task` memakai `propagate: True` sementara root logger juga punya handler. | Pertahankan `propagate: False` pada `airflow.task` serta `airflow.processor` dan pasang `AirflowLogBrewHandler` sekali per logger. |
+| Log tugas hilang dari UI web Airflow | `LOGGING_CONFIG` kustom menimpa `DEFAULT_LOGGING_CONFIG["handlers"]` dan menghapus handler `task` Airflow. | Mulai dari `copy.deepcopy(DEFAULT_LOGGING_CONFIG)` lalu tambahkan `logbrew_task` bersama handler yang ada. |
+| OTel Collector mencatat `404` atau `413` dari LogBrew | `endpoint` menyertakan `/v1/traces` atau `/v1/metrics`, atau satu batch melewati `4 MiB` tanpa kompresi atau `16,384` rekaman. | Atur `endpoint: https://api.logbrew.co` tanpa akhiran jalur, aktifkan `compression: gzip`, dan batasi `sending_queue.batch.max_size` ke `16384`. |
+| Log terakhir hilang saat tugas singkat berakhir | Subproses tugas keluar sebelum batch latar belakang terkirim ke LogBrew. | Pertahankan `atexit.register(self.close)` pada `AirflowLogBrewHandler` agar `client.shutdown()` mengosongkan antrean saat keluar. |
+
+Dokumen terkait: [Logging Python](/id/guides/python-logging),
+[Kirim log Python ke LogBrew](/id/guides/send-python-logs),
+[Temporal](/id/guides/temporal),
+[Kirim data OpenTelemetry](/id/guides/opentelemetry),
+[OpenTelemetry Collector](/id/guides/opentelemetry-collector),
+[Docker](/id/guides/docker), [Kubernetes](/id/guides/kubernetes),
+[Logging terstruktur](/id/concepts/structured-logging),
+[Pengambilan aman](/id/guides/safe-capture), [Live tail](/id/guides/live-tail),
+[Integrasi SDK](/id/guides/sdk-ingestion),
+[Verifikasi pengaturan](/id/guides/verify-setup),
+[Gunakan CLI](/id/guides/cli), dan [Hubungkan agen AI dengan MCP](/id/guides/mcp).
+
+Selengkapnya di logbrew.co: [Panduan logging Python](https://logbrew.co/en/guides/python-logging),
+[Panduan OpenTelemetry Collector](https://logbrew.co/en/guides/otel-collector),
+[Contoh format log terstruktur](https://logbrew.co/en/guides/log-format),
+[Panduan propagasi Trace ID](https://logbrew.co/en/guides/trace-id),
+[Manajemen log di LogBrew](https://logbrew.co/en/logs),
+dan [Harga LogBrew](https://logbrew.co/en/pricing).
+
+</section>
