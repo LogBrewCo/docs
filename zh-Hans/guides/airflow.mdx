@@ -1,0 +1,412 @@
+---
+title: "将 Apache Airflow 日志与链路发送至 LogBrew"
+sidebarTitle: "Apache Airflow"
+description: "使用 logbrew-sdk 和 OpenTelemetry OTLP/HTTP 将 Apache Airflow 任务日志、DAG 链路追踪与调度器指标发送至 LogBrew，支持跨 fork 安全的进程隔离、连接 URI 凭据脱敏以及通过 CLI 和托管 MCP 服务查询。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程代理的可观测性平台，提供慷慨的免费额度且无需绑定银行卡。
+
+在 Python `3.11` 及以上环境中，使用 `logbrew-sdk` (`0.1.38`) 与 OTLP/HTTP
+将 Apache Airflow (`3.4.1`) 的结构化任务日志、DAG 解析日志、OpenTelemetry
+链路追踪和调度器指标发送至 LogBrew。LogBrew 在
+`https://api.logbrew.co/v1/events` 接收紧凑的 JSON 批次并在
+`https://api.logbrew.co` 接收 OTLP/HTTP 遥测，同时完整保留 Airflow
+本地任务日志文件和 Web 界面查看器。数据写入后，DAG 运行 Span、任务日志、调度器指标与未捕获异常会集中呈现，方便开发者与编程代理通过
+[CLI](/zh-Hans/reference/cli) 或 `https://logbrew.co/mcp` 上的托管
+[LogBrew MCP 服务器](/zh-Hans/guides/mcp) 查询分析。
+
+- **按进程 `LOGGING_CONFIG` 采集：** 扩展 Airflow 的 `DEFAULT_LOGGING_CONFIG`，为 `airflow.task` 和 `airflow.processor` 挂载按 PID 延迟初始化的 `LogBrewLoggingHandler`，在不影响 Airflow 界面查看的前提下将日志实时送入 LogBrew。
+- **跨 `fork()` 安全的执行器生命周期：** 在 `LocalExecutor`、`CeleryExecutor` 和 `KubernetesExecutor` 中为每个 Worker PID 独立初始化 `LogBrewClient`，避免跨 `fork()` 共享客户端，并在任务结束时刷新队列批次。
+- **Airflow 原生 OpenTelemetry 链路与指标：** 启用 `apache-airflow[otel]`（`[traces]` 与 `[metrics]` 设 `otel_on = True`），通过本地 [OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector) 附加 `x-logbrew-key` 并将压缩后的 OTLP/HTTP 批次发送至 `https://api.logbrew.co`。
+- **安全的任务上下文与凭据清理：** 绑定 `dag_id`、`task_id`、`run_id` 和 W3C `trace_id`，同时自动清除连接 URI 中的凭据，避免敏感载荷进入日志属性。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- Apache Airflow `3.4.1` 需要 Python `3.11` 或更高版本（`logbrew-sdk` `0.1.38` 支持 Python `3.10` 及以上版本）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建项目及 `server` 写入密钥，并将其保存在仅所有者可读的文件中。请参阅[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 不要将写入密钥提交到代码仓库；生产环境请从 Airflow 密钥后端或容器密钥管理器加载。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create airflow-platform \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/airflow-platform.server" \
+  --json
+```
+
+在 Airflow Worker 与调度器环境中安装 `apache-airflow[otel]` 和
+`logbrew-sdk`，并导出服务端写入密钥及部署标识：
+
+```bash
+python3 -m pip install "apache-airflow[otel]>=3.4.1" "logbrew-sdk>=0.1.38"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/airflow-platform.server")"
+export LOGBREW_SERVICE_NAME="airflow-workers"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="airflow-platform@1.0.0"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，`logbrew-sdk` 会自动读取
+`LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT` 和
+`LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 logbrew-sdk 发送 Airflow 任务与调度器日志</h2>
+
+<Steps>
+  <Step title="在 LOGGING_CONFIG 中注册跨 fork 安全的 LogBrew 处理器">
+    将 `logbrew_airflow_logging.py` 放入 `$AIRFLOW_HOME/config`（或任意位于
+    `PYTHONPATH` 中的目录）。深拷贝 `DEFAULT_LOGGING_CONFIG` 可保留 Airflow
+    原生任务文件处理器，确保 Web 界面继续显示任务日志。按 `os.getpid()`
+    延迟创建 `LogBrewClient` 可避免 Worker 派生任务子进程时出现 fork
+    后客户端错误。使用 `dags/orders_etl.py` 输出关联 W3C 链路上下文的结构化日志；若同时转发原生
+    Airflow OpenTelemetry 链路与指标，请配合 `otel-collector-airflow.yaml`：
+
+    <CodeGroup>
+
+    ```python config/logbrew_airflow_logging.py
+    from __future__ import annotations
+
+    import atexit
+    import copy
+    import logging
+    import os
+    import re
+    import threading
+    from typing import Any
+
+    from airflow.config_templates.airflow_local_settings import DEFAULT_LOGGING_CONFIG
+    from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler
+
+    CREDENTIAL_URI_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)[^@\s/]+(@)")
+
+
+    class AirflowLogBrewHandler(logging.Handler):
+        """Lazy per-PID LogBrew handler safe across forked Airflow workers."""
+
+        def __init__(self, level: int = logging.INFO, component: str = "airflow-task") -> None:
+            super().__init__(level=level)
+            self._component = component
+            self._lock = threading.Lock()
+            self._pid: int | None = None
+            self._client: LogBrewClient | None = None
+            self._delegate: LogBrewLoggingHandler | None = None
+            atexit.register(self.close)
+
+        def _ensure_delegate(self) -> LogBrewLoggingHandler:
+            pid = os.getpid()
+            with self._lock:
+                if self._delegate is not None and self._pid == pid:
+                    return self._delegate
+                self._client = LogBrewClient.create(transport=HttpTransport())
+                self._delegate = LogBrewLoggingHandler(
+                    self._client,
+                    level=self.level,
+                    include_exception_text=False,
+                    metadata={"orchestrator": "airflow", "component": self._component},
+                )
+                self._pid = pid
+                return self._delegate
+
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                sanitized = copy.copy(record)
+                if isinstance(sanitized.msg, str):
+                    sanitized.msg = CREDENTIAL_URI_RE.sub(r"\1[REDACTED]\2", sanitized.msg)
+                self._ensure_delegate().emit(sanitized)
+            except Exception:
+                self.handleError(record)
+
+        def flush(self) -> None:
+            with self._lock:
+                client = self._client
+                pid = self._pid
+            if client is not None and pid == os.getpid() and not client.closed:
+                client.flush()
+
+        def close(self) -> None:
+            with self._lock:
+                client = self._client
+                pid = self._pid
+                self._client = None
+                self._delegate = None
+                self._pid = None
+            if client is not None and pid == os.getpid() and not client.closed:
+                client.shutdown()
+            super().close()
+
+
+    LOGGING_CONFIG: dict[str, Any] = copy.deepcopy(DEFAULT_LOGGING_CONFIG)
+    LOGGING_CONFIG["handlers"]["logbrew_task"] = {
+        "class": "logbrew_airflow_logging.AirflowLogBrewHandler",
+        "level": "INFO",
+        "component": "airflow-task",
+    }
+    LOGGING_CONFIG["handlers"]["logbrew_processor"] = {
+        "class": "logbrew_airflow_logging.AirflowLogBrewHandler",
+        "level": "WARNING",
+        "component": "airflow-processor",
+    }
+    for logger_name, handler_name in (
+        ("airflow.task", "logbrew_task"),
+        ("airflow.processor", "logbrew_processor"),
+    ):
+        logger_cfg = LOGGING_CONFIG["loggers"].setdefault(
+            logger_name,
+            {"handlers": [], "level": "INFO", "propagate": False},
+        )
+        if handler_name not in logger_cfg["handlers"]:
+            logger_cfg["handlers"].append(handler_name)
+    ```
+
+    ```python dags/orders_etl.py
+    from __future__ import annotations
+
+    import logging
+    from datetime import datetime
+
+    from airflow.sdk import dag, task
+    from logbrew_sdk import create_logbrew_trace_context, trace_metadata, use_logbrew_trace
+
+    task_logger = logging.getLogger("airflow.task")
+
+
+    @dag(
+        dag_id="orders_hourly_etl",
+        start_date=datetime(2026, 1, 1),
+        schedule="@hourly",
+        catchup=False,
+    )
+    def orders_hourly_etl() -> None:
+        @task
+        def load_orders(batch_id: str = "batch_1001") -> dict[str, object]:
+            with use_logbrew_trace(create_logbrew_trace_context()):
+                task_logger.info(
+                    "orders batch loaded",
+                    extra={
+                        "dagId": "orders_hourly_etl",
+                        "taskId": "load_orders",
+                        "batchId": batch_id,
+                        "rowsLoaded": 420,
+                        **trace_metadata(),
+                    },
+                )
+            return {"ok": True, "batchId": batch_id}
+
+        load_orders()
+
+
+    orders_hourly_etl()
+    ```
+
+    ```yaml otel-collector-airflow.yaml
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+
+    processors:
+      resource:
+        attributes:
+          - key: service.name
+            value: airflow-workers
+            action: upsert
+          - key: deployment.environment.name
+            value: production
+            action: upsert
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_SERVER_API_KEY}
+        sending_queue:
+          batch:
+            flush_timeout: 1s
+            max_size: 16384
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [resource]
+          exporters: [otlp_http/logbrew]
+        metrics:
+          receivers: [otlp]
+          processors: [resource]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="启用 LOGGING_CONFIG 并运行测试 DAG 任务">
+    将 Airflow 指向 `logbrew_airflow_logging.LOGGING_CONFIG` 并运行单次任务测试以输出结构化日志：
+
+    ```bash
+    export PYTHONPATH="${AIRFLOW_HOME:-$HOME/airflow}/config:${PYTHONPATH:-}"
+    export AIRFLOW__LOGGING__LOGGING_CONFIG_CLASS="logbrew_airflow_logging.LOGGING_CONFIG"
+
+    airflow tasks test orders_hourly_etl load_orders 2026-01-01
+    ```
+
+    **检查点：** Airflow 成功执行 `load_orders`，打印本地任务日志，并在退出前由
+    `AirflowLogBrewHandler.close()` 将包含 `dagId`、`taskId`、`batchId`、
+    `rowsLoaded` 与 `trace_id` 的结构化记录刷新到 LogBrew。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Airflow 日志器、执行器与隐私默认配置</h2>
+
+Airflow 将任务执行日志与调度器和 DAG 解析日志分开。仅向所需日志器挂载
+LogBrew，既能清晰追踪任务运行，又不会因空闲心跳消耗额度：
+
+| Airflow 日志器 | 输出内容 | 推荐 LogBrew 配置 |
+| --- | --- | --- |
+| `airflow.task` | Operator 的 stdout/stderr、任务重试、回调错误和自定义任务日志。 | 保留默认 `task` 文件处理器与 `propagate: False`，以 `INFO` 级别挂载 `AirflowLogBrewHandler`。 |
+| `airflow.processor` | DAG 文件解析错误、导入超时与序列化警告。 | 以 `WARNING` 级别挂载 `AirflowLogBrewHandler`，第一时间暴露损坏的 DAG 部署。 |
+| `airflow.scheduler` | 调度循环诊断、僵尸任务检测与执行器派发错误。 | 保持 `WARNING` 级别，或通过 [Docker](/zh-Hans/guides/docker) 与 [Kubernetes](/zh-Hans/guides/kubernetes) 转发容器 stderr。 |
+| `airflow.triggerer` | 可延迟算子触发失败与异步任务超时。 | 在 Triggerer 部署上以 `WARNING` 级别挂载 `AirflowLogBrewHandler`。 |
+
+- **保留 Airflow 内置处理器：** 始终从 `copy.deepcopy(DEFAULT_LOGGING_CONFIG)` 出发并追加处理器名称，不要直接替换 `handlers` 列表。移除 `task` 会导致 Airflow 界面无法读取本地任务日志。
+- **每个 Worker PID 独立创建客户端：** `LogBrewClient` 运行后台发送线程并拒绝跨 `fork()` 复用。按当前 `os.getpid()` 延迟初始化可隔离 `LocalExecutor`、`CeleryExecutor` 和 `KubernetesExecutor` 进程，并让 `close()` 在任务退出时刷新队列。
+- **清理连接 URI 与任务密钥：** Airflow Hook 和 SQL 算子可能会在异常信息中输出数据库连接串或 API URL。保持 `AirflowLogBrewHandler` 中的 `CREDENTIAL_URI_RE` 生效，除非调试已脱敏错误否则保持 `include_exception_text=False`，且不要直接记录 `Variable.get(...)` 或 `Connection.get_uri()` 的原始值。LogBrew 也会在服务端脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 和 `*token` 键。请参阅[安全采集](/zh-Hans/guides/safe-capture)。
+- **避免重复记录：** 在 `airflow.task` 和 `airflow.processor` 上保持 `propagate: False`，防止日志冒泡到根日志器造成重复发送。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Airflow 原生 OpenTelemetry 链路与指标</h2>
+
+开启 `otel_on = True` 后，Apache Airflow (`apache-airflow[otel]`) 会为 DAG
+运行和任务生命周期生成原生 OpenTelemetry 链路，并输出调度器和执行器指标。由于
+Airflow 的 `[traces]` 与 `[metrics]` 配置项仅设置 `otel_host` 和 `otel_port`
+而未提供自定义鉴权请求头，请通过上方的本地
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)
+（`otel-collector-airflow.yaml`）添加 `x-logbrew-key` 并将压缩后的 OTLP/HTTP
+批次转发至 `https://api.logbrew.co`（`/v1/traces` 与 `/v1/metrics`，单批未压缩上限 `4 MiB`、最多 `16,384` 条记录）：
+
+```bash
+export AIRFLOW__TRACES__OTEL_ON="True"
+export AIRFLOW__TRACES__OTEL_HOST="127.0.0.1"
+export AIRFLOW__TRACES__OTEL_PORT="4318"
+export AIRFLOW__TRACES__OTEL_SSL_ACTIVE="False"
+export AIRFLOW__METRICS__OTEL_ON="True"
+export AIRFLOW__METRICS__OTEL_HOST="127.0.0.1"
+export AIRFLOW__METRICS__OTEL_PORT="4318"
+export AIRFLOW__METRICS__OTEL_PREFIX="airflow"
+export AIRFLOW__METRICS__OTEL_SSL_ACTIVE="False"
+
+otelcol-contrib --config otel-collector-airflow.yaml
+```
+
+如果任务内的自定义 Python 代码直接使用标准 OpenTelemetry Python SDK
+（`opentelemetry-exporter-otlp-proto-http`）导出 Span，设置
+`OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"`、
+`OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"` 和
+`OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"`
+即可直接发送至 `https://api.logbrew.co/v1/traces`。请参阅
+[发送 OpenTelemetry 数据](/zh-Hans/guides/opentelemetry)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时日志流与 MCP 验证数据</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认身份认证、项目配置与写入链路就绪：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、
+    `setup`、`telemetry` 与 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="查看 Airflow 任务日志、DAG 链路与实时日志流">
+    查询近期任务日志、关联 DAG 链路及未处理任务问题，或通过
+    [实时日志流](/zh-Hans/guides/live-tail) 持续查看新事件：
+
+    ```bash
+    logbrew read logs --service airflow-workers --since 15m --json
+    logbrew read traces --service airflow-workers --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service airflow-workers --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回包含 `dagId`、`taskId`、`batchId` 与
+    `trace_id` 的结构化条目，`logbrew read trace` 展示 DAG 与任务 Span，
+    `logbrew watch logs` 以 NDJSON 实时输出新记录。
+  </Step>
+
+  <Step title="通过 MCP 排查 Airflow 故障">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp` 的托管 LogBrew MCP
+    服务器，使用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性操作）。入口工具
+    （`projects_list`、`issues_list` 和 `issues_investigate`）立即加载，
+    `logs_list`、`traces_list` 和 `metrics_list` 按需加载：
+
+    ```text
+    In my production LogBrew project, find airflow-workers warning and error logs from the last 30 minutes, group them by dagId and taskId, and inspect the linked trace for the newest failed task run. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参阅[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 启动报 `Unable to load logging_config_class` | `config/logbrew_airflow_logging.py` 不在 `PYTHONPATH` 中，或配置路径指向模块本身而非 `LOGGING_CONFIG`。 | 将 `$AIRFLOW_HOME/config` 加入 `PYTHONPATH` 并设置 `AIRFLOW__LOGGING__LOGGING_CONFIG_CLASS="logbrew_airflow_logging.LOGGING_CONFIG"`。 |
+| 任务因 fork 后客户端错误失败 | 在 Airflow 派生 Worker 进程之前，模块导入阶段就执行了 `LogBrewClient.create(...)`。 | 在 `AirflowLogBrewHandler._ensure_delegate()` 中按 `os.getpid()` 延迟创建 `LogBrewClient`。 |
+| 启动或 Collector 记录 HTTP `401` | 未设置 `LOGBREW_SERVER_API_KEY`，或误用了 `read` 密钥而非 `server` 写入密钥。 | 导出有效的 `server` 写入密钥（`lbw_ingest_...`）并运行 `logbrew doctor` 验证。 |
+| 每条任务日志在 LogBrew 中重复出现 | `airflow.task` 的 `propagate: True` 开启且根日志器也挂载了处理器。 | 在 `airflow.task` 和 `airflow.processor` 上保持 `propagate: False`，每个日志器仅挂载一次 `AirflowLogBrewHandler`。 |
+| Airflow Web 界面中任务日志消失 | 自定义 `LOGGING_CONFIG` 覆盖了 `DEFAULT_LOGGING_CONFIG["handlers"]` 并移除了 `task` 处理器。 | 从 `copy.deepcopy(DEFAULT_LOGGING_CONFIG)` 出发，在保留原处理器的同时追加 `logbrew_task`。 |
+| OTel Collector 收到 LogBrew 返回的 `404` 或 `413` | `endpoint` 误加了 `/v1/traces` 或 `/v1/metrics`，或单批超过未压缩 `4 MiB` 或 `16,384` 条记录。 | 设置不含路径后缀的 `endpoint: https://api.logbrew.co`，保留 `compression: gzip` 并将 `sending_queue.batch.max_size` 限制为 `16384`。 |
+| 短任务结束时尾部日志丢失 | 后台批次尚未刷新到 LogBrew 时任务子进程已退出。 | 在 `AirflowLogBrewHandler` 中保留 `atexit.register(self.close)`，确保退出时由 `client.shutdown()` 刷新队列。 |
+
+相关文档：[Python 日志记录](/zh-Hans/guides/python-logging)、
+[将 Python 日志发送至 LogBrew](/zh-Hans/guides/send-python-logs)、
+[Temporal](/zh-Hans/guides/temporal)、
+[发送 OpenTelemetry 数据](/zh-Hans/guides/opentelemetry)、
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[Docker](/zh-Hans/guides/docker)、[Kubernetes](/zh-Hans/guides/kubernetes)、
+[结构化日志](/zh-Hans/concepts/structured-logging)、
+[安全采集](/zh-Hans/guides/safe-capture)、[实时日志流](/zh-Hans/guides/live-tail)、
+[SDK 集成](/zh-Hans/guides/sdk-ingestion)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 以及 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[Python 日志记录指南](https://logbrew.co/en/guides/python-logging)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、
+[Trace ID 传递指南](https://logbrew.co/en/guides/trace-id)、
+[LogBrew 日志管理](https://logbrew.co/en/logs)
+以及 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
