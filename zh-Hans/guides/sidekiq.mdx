@@ -1,0 +1,298 @@
+---
+title: "在 LogBrew 中追踪 Sidekiq 任务链路、日志与错误"
+sidebarTitle: "Sidekiq"
+description: "在 Ruby 与 Rails 服务中使用 logbrew/sidekiq 中间件将 Sidekiq 后台任务链路与日志发送到 LogBrew，通过 Redis 自动传递 W3C 追踪上下文、统计队列等待耗时、去重记录最终重试失败问题，并支持通过 CLI 与 MCP 服务器高效排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程智能体的可观测性平台，提供慷慨的免费额度且无需绑定银行卡。
+
+借助 `logbrew-sdk` (`0.1.24`) 中的 `LogBrew::Sidekiq::Instrumentation`，您可以在 Ruby 和 Rails 服务中追踪 Sidekiq 后台任务、队列等待耗时、重试过程以及最终失败。Sidekiq 仍保持为应用侧的可选依赖：`require "logbrew/sidekiq"` 会安装由应用持有的客户端与服务端中间件，为 Redis 中的每条任务哈希写入有界 W3C 载体，并将紧凑的 JSON 批次发送至 `https://api.logbrew.co/v1/events`。数据入库后，任务 Span、Worker 日志和最终错误问题会直接关联到上游 HTTP 链路，方便开发者和编程智能体通过 [CLI](/zh-Hans/reference/cli) 或位于 `https://logbrew.co/mcp` 的托管 [LogBrew MCP 服务器](/zh-Hans/guides/mcp) 查询分析。
+
+- **跨 Redis 的端到端 W3C 链路传递：** `ClientMiddleware` 会向 Sidekiq 任务哈希注入有界的 `logbrew` 载体（`version`、`traceparent`、`enqueuedAtMs`）并生成 `sidekiq.enqueue`（`queue.publish`）Span；`ServerMiddleware` 在 Worker 侧以 `sidekiq.perform`（`queue.process`）Span 和有界的 `queueWaitMs`（上限 7 天）延续同一条链路。
+- **聚焦有效信号的重试与最终失败处理：** 可重试失败仅记录 `status: "error"` Span，不会刷屏问题列表。只有在达到 `max_retries`（或配置 `retry: false` / `retry: 0`）后仍未捕获的最终失败，才会创建一条去重后的未处理 `sidekiq.job` 问题，附带最多 32 层最新优先的纯文件名堆栈帧。
+- **默认零任务载荷与敏感数据泄漏：** Sidekiq 中间件从不采集任务参数（`args`）、任务 ID（`jid`）、Worker 类名、队列名称、Redis 连接串、异常消息文本、原始堆栈文本、baggage 或 tracestate。
+- **Rails ActiveJob 自动去重与安全生命周期钩子：** 当 Rails ActiveJob 运行在 Sidekiq 之上时，中间件会自动识别内层 ActiveJob 载体并跳过重复的 Sidekiq Span 与问题。进程归属校验可防止 `fork` 后的子进程误发送继承队列，而 `config.on(:quiet)` 与 `config.on(:shutdown)` 可在发布停机时平滑排空队列。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Ruby `2.6` 或更高版本以及仅依赖 `logger` gem 的 `logbrew-sdk` (`0.1.24`)。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建项目和 `server` 上报密钥，并存入仅当前用户可读的文件。详见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 切勿将上报密钥提交到代码仓库，在生产环境中请通过密钥管理服务注入。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-worker \
+  --kind server \
+  --runtime ruby \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-worker.server" \
+  --json
+```
+
+将 `logbrew-sdk` 添加到 `Gemfile` 并导出服务端上报密钥：
+
+```bash
+bundle add logbrew-sdk
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-worker.server")"
+```
+
+省略 `api_key:` 时，`LogBrew::Client.create` 与
+`LogBrew::Client.create_automatic` 会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 Sidekiq 客户端与服务端中间件</h2>
+
+<Steps>
+  <Step title="在 config/initializers/sidekiq.rb 中注册 LogBrew::Sidekiq::Instrumentation">
+    在持有 Sidekiq 中间件的每个进程内分别创建客户端、传输器与埋点实例。在 Web 或 API 生产端于 `Sidekiq.configure_client` 中调用 `register_client(config)`；在 Worker 端于 `Sidekiq.configure_server` 中同时注册 `register_client(config)`（用于 Worker 内部再次入队的任务）、`register_server(config)` 以及 `:quiet` 和 `:shutdown` 钩子。将 `max_retries` 与您的 Sidekiq 默认重试上限（默认 `25`）保持一致。
+
+    <CodeGroup>
+
+    ```ruby config/initializers/sidekiq.rb
+    # frozen_string_literal: true
+
+    require "logbrew"
+    require "logbrew/sidekiq"
+    require "sidekiq"
+
+    def build_logbrew_sidekiq(service_name:)
+      resource = LogBrew::TelemetryResource.create
+        .with_service(name: service_name, version: ENV.fetch("APP_VERSION", "1.0.0"))
+        .with_deployment(
+          environment: ENV.fetch("RACK_ENV", "production"),
+          release: ENV.fetch("LOGBREW_RELEASE", "checkout-worker@1.0.0")
+        )
+        .build
+      context = LogBrew::TelemetryContext.create
+        .with_resource(resource)
+        .build
+
+      transport = LogBrew::HttpTransport.new(timeout: 10)
+      client = LogBrew::Client.create_automatic(
+        sdk_name: service_name,
+        sdk_version: ENV.fetch("APP_VERSION", "1.0.0"),
+        transport: transport,
+        context: context,
+        flush_interval: 1,
+        flush_threshold: 100,
+        persistent_queue_path: ENV["LOGBREW_PERSISTENT_QUEUE_PATH"]
+      )
+
+      instrumentation = LogBrew::Sidekiq::Instrumentation.create(
+        client: client,
+        max_retries: 25,
+        on_capture_error: ->(error) { warn("logbrew sidekiq capture error: #{error.class.name}") }
+      )
+
+      [client, instrumentation]
+    end
+
+    Sidekiq.configure_client do |config|
+      _, instrumentation = build_logbrew_sidekiq(service_name: "checkout-api")
+      instrumentation.register_client(config)
+    end
+
+    Sidekiq.configure_server do |config|
+      client, instrumentation = build_logbrew_sidekiq(service_name: "checkout-worker")
+      $logbrew_worker_client = client
+      instrumentation.register_client(config)
+      instrumentation.register_server(config)
+      config.on(:quiet) { instrumentation.quiet }
+      config.on(:shutdown) { instrumentation.shutdown }
+    end
+    ```
+
+    ```ruby app/sidekiq/charge_invoice_job.rb
+    # frozen_string_literal: true
+
+    require "logbrew"
+    require "net/http"
+    require "sidekiq"
+    require "uri"
+
+    class ChargeInvoiceJob
+      include Sidekiq::Job
+      sidekiq_options queue: "billing", retry: 3
+
+      def perform(invoice_id)
+        logger = LogBrew::Logger.new(
+          client: $logbrew_worker_client,
+          logdev: $stdout,
+          logger_name: "charge-invoice-job",
+          level: ::Logger::INFO
+        )
+
+        logger.info("invoice charge started invoice_id=#{invoice_id}")
+
+        LogBrew::OperationTracing.database_operation(
+          $logbrew_worker_client,
+          "invoices.lookup",
+          system: "postgresql",
+          operation: "select",
+          target: "invoices",
+          metadata: { service: "checkout-worker" }
+        ) do
+          # Fetch invoice state from PostgreSQL without logging raw SQL or PII
+          { id: invoice_id, status: "pending" }
+        end
+
+        uri = URI("https://payments.example/v1/charges")
+        http = LogBrew::HttpClientTracing.wrap_net_http(
+          Net::HTTP.new(uri.host, uri.port),
+          client: $logbrew_worker_client
+        )
+        http.use_ssl = uri.scheme == "https"
+        http.request(Net::HTTP::Get.new(uri.request_uri))
+
+        logger.info("invoice charge completed invoice_id=#{invoice_id}")
+      end
+    end
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="启动 Sidekiq 并入队一条带链路追踪的任务">
+    在导出 `LOGBREW_SERVER_API_KEY` 后启动 Sidekiq：
+
+    ```bash
+    bundle exec sidekiq -r ./config/initializers/sidekiq.rb -q billing
+    ```
+
+    从已接入追踪的 Web 请求（或使用 `LogBrew::Trace.with_context` 的独立脚本）入队一条任务：
+
+    ```bash
+    bundle exec ruby -r ./config/initializers/sidekiq.rb -r ./app/sidekiq/charge_invoice_job.rb -e '
+      trace = LogBrew::Trace.create_root
+      LogBrew::Trace.with_context(trace) do
+        ChargeInvoiceJob.perform_async("inv_1001")
+      end
+    '
+    ```
+
+    **检查点：** Sidekiq 执行 `ChargeInvoiceJob`，LogBrew 会收到一条
+    `sidekiq.enqueue` Span（`operation: "queue.publish"`）、一条关联的
+    `sidekiq.perform` Span（`operation: "queue.process"`、`queueWaitMs`、
+    `retryCount: 0`）、子级 `invoices.lookup` 与出站 HTTP Span，以及共享同一
+    `traceId` 的 2 条 `LogBrew::Logger` 日志。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>重试、取消、prefork 服务器与 ActiveJob</h2>
+
+`LogBrew::Sidekiq::Instrumentation` 将常规重试与耗尽重试后的最终失败分开处理，避免短暂的 Redis 或上游抖动在每次尝试时都触发告警：
+
+| Sidekiq 执行结果 | 记录的 Span | 记录的问题 |
+| --- | --- | --- |
+| 任务成功 | `sidekiq.perform` (`status: "ok"`, `retryCount`, `queueWaitMs`) | 无 |
+| 可重试异常（仍有 `retry` 次数） | `sidekiq.perform` (`status: "error"`, `retryCount`) | 无 |
+| 最终异常（`retry: false`、`retry: 0` 或最后一次尝试达到 `max_retries`） | `sidekiq.perform` (`status: "error"`, `retryCount`) | 一条未处理的 `sidekiq.job` 问题（按 trace/parent/retry 去重，上限 1,024 条） |
+| Worker 停机中断（`Interrupt` 子类） | `sidekiq.perform` (`status: "error"`, `cancelled: true`) | 无 |
+
+- **单任务重试覆盖：** `sidekiq_options retry: 3` 或 `retry: false` 优先于默认 `max_retries: 25`。任务重试时，`ClientMiddleware` 检测到任务哈希中已存在 `logbrew` 载体，不会重复发送 `sidekiq.enqueue` Span。
+- **Sidekiq 上的 Rails ActiveJob：** 在 Rails 中使用 `logbrew-sdk` 时，自动 ActiveJob 集成会在封装参数内附加独立的 W3C 载体。`LogBrew::Sidekiq::Instrumentation` 会自动识别该 ActiveJob 封装层并跳过重复的 Sidekiq Span 和问题。详见 [Rails 日志](/zh-Hans/guides/rails)。
+- **prefork Web 服务器（Puma、Unicorn）：** 切勿在 `fork` 之前于主进程初始化 `LogBrew::Client` 或 `LogBrew::Sidekiq::Instrumentation`。请在每个子进程钩子（例如 Puma 的 `on_worker_boot`）中创建，确保每个进程拥有独立的客户端、传输器和 `Process.pid` 检查。继承的实例会以 `process_ownership_error` 拒绝采集。
+- **可逆运行时控制：** 调用 `instrumentation.disable` 和 `instrumentation.enable` 可在不重启 Sidekiq 的情况下暂停或恢复采集；调用 `instrumentation.unregister_client(config)` / `unregister_server(config)` 可卸载中间件；调用 `client.delivery_health.to_h` 可查看队列长度、丢弃计数以及鉴权/配额暂停状态。修复暂停原因后调用 `client.recover_automatic_delivery` 立即恢复。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sidekiq 中间件默认采集与排除的数据</h2>
+
+| 默认采集内容 | 默认永不采集内容 |
+| --- | --- |
+| `traceId`、`spanId`、`parentSpanId`、`sampled`、`durationMs`、`status` | 任务参数（`args`）、返回值及序列化载荷 |
+| `source`（`sidekiq.client` 或 `sidekiq.server`）、`operation`（`queue.publish` 或 `queue.process`）、`retryCount`、有界 `queueWaitMs`（`0..604_800_000` ms）、`cancelled` | 任务 ID（`jid`）、Worker 类名（`class`）、队列名（`queue`）及 Redis 连接串 |
+| 包含异常类名（`errorName`）、`errorFrameFile`、`errorFrameLine` 与最多 32 层纯文件名堆栈帧的最终 `sidekiq.job` 问题 | 异常消息文本、原始堆栈文本、局部变量、绝对路径、W3C `baggage` 与 `tracestate` |
+
+- **有界客户端队列：** `LogBrew::Client.create_automatic` 将内存队列限制为 `1,000` 条事件（`4 MiB`），每 `1` 秒或每 `100` 条事件发送一次最多 `100` 条（`256 KiB`）的紧凑 JSON 批次。配置 `persistent_queue_path` 可在 Worker 重启时保留待发事件。
+- **手动客户端关闭：** 如果您使用 `LogBrew::Client.create` 而非 `create_automatic`，请在 `LogBrew::Sidekiq::Instrumentation.create(client: client, transport: transport)` 中传入 `transport:`，确保 `instrumentation.shutdown` 在退出时排空队列。
+- **安全的应用日志记录：** 在 `perform` 中使用 `LogBrew::Logger` 输出的日志会自动继承当前活跃的 `sidekiq.perform` 链路。写入日志前请先去除密钥与直接个人身份信息。详见 [安全采集](/zh-Hans/guides/safe-capture)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、实时日志流与 MCP 验证上报</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认身份认证、项目配置与上报通道就绪：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 API、认证、项目、上报密钥、配置、遥测与日志检查全部通过。
+  </Step>
+
+  <Step title="回读 Sidekiq 链路、日志与问题">
+    查看串联的 `sidekiq.enqueue` 与 `sidekiq.perform` Span、检索同一链路上的 Worker 日志，或通过 [实时日志流](/zh-Hans/guides/live-tail) 实时观察最终问题：
+
+    ```bash
+    logbrew read traces --service checkout-worker --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read logs --trace "<trace_id>" --since 15m --json
+    logbrew read issues --service checkout-worker --since 15m --json
+    logbrew watch issues --json
+    ```
+
+    **检查点：** `logbrew read trace "<trace_id>"` 将 `sidekiq.enqueue` 显示为 `sidekiq.perform` 的父级并包含 `queueWaitMs` 与 `invoices.lookup` 子 Span；`logbrew read logs --trace` 返回同一链路的 Worker 日志；耗尽重试的任务会作为未处理的 `sidekiq.job` 问题列出。
+  </Step>
+
+  <Step title="使用 MCP 排查 Sidekiq 故障">
+    将任意 AI 编程智能体连接到位于 `https://logbrew.co/mcp` 的托管 LogBrew MCP 服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性操作）。入口工具（`projects_list`、`issues_list`、`issues_investigate`）立即加载，`logs_list`、`traces_list` 与 `metrics_list` 按需加载：
+
+    ```text
+    In my production LogBrew project, find terminal sidekiq.job issues in checkout-worker from the last hour, inspect their linked sidekiq.enqueue and sidekiq.perform spans for queueWaitMs spikes and retryCount, and read correlated worker logs. Do not change code yet.
+    ```
+
+    有关 OAuth 授权和只读 URL 范围，请参阅 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| `sidekiq.perform` 创建了新的根链路，未关联到生产端 | 生产端未注册 `register_client(config)`，或其他中间件移除了任务哈希中的 `logbrew` 键。 | 在 `Sidekiq.configure_client` 和 `Sidekiq.configure_server` 中均注册 `instrumentation.register_client(config)` 并保留 `logbrew` 键。 |
+| 可重试失败过早创建问题，或最终失败遗漏 | `max_retries` 与 Sidekiq 配置的默认重试次数不一致。 | 向 `LogBrew::Sidekiq::Instrumentation.create(client: client, max_retries: ...)` 传入准确的 Sidekiq 默认重试上限。 |
+| Puma 或 Unicorn Worker 出现 `process_ownership_error` | 在 `fork` 之前实例化了 `LogBrew::Client` 或 `LogBrew::Sidekiq::Instrumentation`。 | 在每个子 Worker（`on_worker_boot`）中初始化客户端、传输器与埋点，而非主进程中。 |
+| Worker 重启时最后一批任务 Span 或最终问题丢失 | 遗漏了 `config.on(:quiet)` 或 `config.on(:shutdown)`，或手动客户端未传入 `transport:`。 | 在 `Sidekiq.configure_server` 中注册 `:quiet` 与 `:shutdown` 钩子，使用 `LogBrew::Client.create` 时务必传入 `transport:`。 |
+| Rails ActiveJob 任务未生成 Sidekiq Span | Rails ActiveJob 已附加有效的 `logbrew` 载体，Sidekiq 中间件按设计跳过重复采集。 | 查看 `logbrew-sdk` ActiveJob 集成生成的 `rails.active_job` Span 与问题。 |
+| Worker 日志缺少 `traceId` 或 `spanId` | 使用了标准 Ruby `::Logger` 而非 `LogBrew::Logger`，或在 `ServerMiddleware` 之外输出日志。 | 在 `ServerMiddleware` 维护 `LogBrew::Trace.current` 的 `perform` 内部使用 `LogBrew::Logger.new(client: client)` 记录日志。 |
+| 轮换密钥后 `delivery_health` 仍显示 `paused` | `401`、`403` 或 `429` 配额响应在退避探测期间暂停了自动发送。 | 更新 `LOGBREW_SERVER_API_KEY` 或配额后调用 `client.recover_automatic_delivery`。 |
+
+相关文档：[Ruby](/zh-Hans/guides/ruby)、[Rails 日志](/zh-Hans/guides/rails)、
+[Redis](/zh-Hans/guides/redis)、[BullMQ](/zh-Hans/guides/bullmq)、
+[分布式追踪](/zh-Hans/concepts/distributed-tracing)、
+[安全采集](/zh-Hans/guides/safe-capture)、[实时日志流](/zh-Hans/guides/live-tail)、
+[SDK 集成](/zh-Hans/guides/sdk-ingestion)、
+[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli)、
+[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：
+[Trace ID 传递指南](https://logbrew.co/en/guides/trace-id)、
+[LogBrew 日志管理](https://logbrew.co/en/logs)、
+[LogBrew 错误追踪](https://logbrew.co/en/errors)、
+[LogBrew 价格](https://logbrew.co/en/pricing)。
+
+</section>
