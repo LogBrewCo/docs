@@ -1,0 +1,512 @@
+---
+title: "Inviare AWS VPC Flow Logs a LogBrew"
+sidebarTitle: "AWS VPC Flow Logs"
+description: "Inoltra AWS VPC Flow Logs a LogBrew con un parser Lambda o OpenTelemetry Collector, filtra traffico NODATA e REJECT e interroga con CLI o MCP."
+---
+
+<section>
+
+LogBrew è una piattaforma di osservabilità per sviluppatori e agenti di
+programmazione, con un piano gratuito generoso senza carta richiesta.
+
+Invia Amazon VPC Flow Logs a LogBrew come log JSON strutturati tramite un
+parser AWS Lambda in tempo reale collegato a un filtro di sottoscrizione
+(`@logbrew/sdk` `0.1.60` e `@logbrew/node` `0.1.40` su Node.js `18+`, oppure
+`logbrew-sdk` `0.1.38` su Python `3.10+`) o via OTLP/HTTP nativo con
+[OpenTelemetry Collector](/it/guides/opentelemetry-collector) (`0.167.0`).
+LogBrew accetta batch SDK compatti su `https://api.logbrew.co/v1/events` e log
+OTLP/HTTP compressi con gzip su `https://api.logbrew.co/v1/logs`. Una volta
+acquisiti, i record di rete `ACCEPT` e `REJECT` della VPC convivono con i log
+applicativi, le tracce e i problemi, così sviluppatori e agenti di
+programmazione possono interrogarli dalla [CLI](/it/reference/cli) o dal
+[server MCP di LogBrew](/it/guides/mcp) ospitato su `https://logbrew.co/mcp`.
+
+Scegli il percorso di ingestione adatto ai tuoi requisiti di latenza e parsing:
+
+| Percorso | Segnali | Modello di consegna | Ideale per |
+| --- | --- | --- | --- |
+| CloudWatch Logs Subscription Filter + parser Lambda | VPC Flow Logs v2 analizzati (`ACCEPT`, `REJECT`, `SKIPDATA`) | Invio in tempo reale (batch gzip `awslogs.data`) | IP sorgente/destinazione tipizzati, porte, protocolli, gravità `REJECT` e scarto di `NODATA` prima dell'ingestione |
+| OpenTelemetry Collector (`aws_cloudwatch`) | Record CloudWatch VPC Flow Logs grezzi o filtrati | Polling pianificato via `FilterLogEvents` | Raccolta centrale multi-VPC su OTLP/HTTP senza distribuire una funzione Lambda |
+
+- **Parsing strutturato dei flussi:** suddivide i 14 campi predefiniti di VPC Flow Logs v2 nei campi tipizzati `source.address`, `destination.address`, `source.port`, `destination.port`, `network.protocol.number`, `network.bytes`, `network.packets`, `aws.vpc.interface_id` e `aws.vpc.action`.
+- **Controllo del rumore e della quota:** scarta le righe `NODATA` prima dell'invio e contrassegna i record `REJECT` e `SKIPDATA` con livello `warn` per evidenziare subito i blocchi dei security group e le lacune di cattura.
+- **Ciclo di vita Lambda senza loop:** riutilizza un singolo client LogBrew fuori dall'handler Lambda con i timer in background disattivati e chiama `flush()` in `finally` prima che AWS congeli il container.
+- **Esportazione OTLP/HTTP nativa con Collector:** interroga `/aws/vpc/flowlogs` con `aws_cloudwatch` e checkpoint `file_storage`, inviando batch compressi gzip con `x-logbrew-key` a `https://api.logbrew.co`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Prima di iniziare</h2>
+
+- Crea un progetto e una chiave di ingestione `server` (`lbw_ingest_...`) con la [CLI di LogBrew](/it/guides/cli) (`v0.1.102`). Anche una chiave `sdk` o `cli` funziona per l'ingestione OTLP, mentre una chiave `read` consente solo la lettura. Vedi [Tipi di chiave del progetto](/it/guides/verify-setup#project-key-kinds).
+- Salva la chiave di ingestione in AWS Secrets Manager, AWS Systems Manager (SSM) Parameter Store o una variabile di ambiente cifrata con KMS come `LOGBREW_SERVER_API_KEY` (Lambda) o `LOGBREW_INGEST_KEY` (Collector). Non inserire mai chiavi di ingestione nel controllo di versione.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create aws-vpc-flow-logs \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/aws-vpc-flow-logs.server" \
+  --json
+```
+
+Crea un gruppo di log CloudWatch e abilita VPC Flow Logs sulla tua VPC con
+intervallo di aggregazione di 60 secondi così i blocchi di security group e
+NACL emergano rapidamente:
+
+```bash
+aws logs create-log-group --log-group-name "/aws/vpc/flowlogs"
+
+aws ec2 create-flow-logs \
+  --resource-type VPC \
+  --resource-ids "vpc-0a1b2c3d4e5f67890" \
+  --traffic-type ALL \
+  --log-destination-type cloud-watch-logs \
+  --log-group-name "/aws/vpc/flowlogs" \
+  --deliver-logs-permission-arn "arn:aws:iam::111122223333:role/vpc-flow-logs-role" \
+  --max-aggregation-interval 60
+```
+
+Ogni record v2 predefinito contiene 14 campi separati da spazi:
+`version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Opzione 1: CloudWatch Subscription Filter con parser Lambda</h2>
+
+Per consegna in tempo reale e campi di rete tipizzati, collega un filtro di
+sottoscrizione CloudWatch Logs su `/aws/vpc/flowlogs` a un parser Lambda. AWS
+invia ogni batch compresso in `event.awslogs.data`. Crea un client fuori
+dall'handler, analizza ogni riga v2 in attributi strutturati, salta i record
+`NODATA` e chiama `flush()` in `finally` prima che Lambda congeli il runtime.
+
+<Steps>
+  <Step title="Distribuisci il parser Lambda per VPC Flow Logs">
+    Installa `@logbrew/sdk` e `@logbrew/node` (oppure `logbrew-sdk` in Python)
+    e imposta `LOGBREW_SERVER_API_KEY`,
+    `LOGBREW_SERVICE_NAME="aws-vpc-flow-logs"` e
+    `LOGBREW_ENVIRONMENT="production"` sulla funzione Lambda:
+
+    <CodeGroup>
+
+    ```ts Node.js (src/vpc-flow-forwarder.ts)
+    import { gunzipSync } from "node:zlib";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    type CloudWatchEvent = { awslogs: { data: string } };
+    type DecodedBatch = {
+      messageType: string;
+      logGroup: string;
+      logStream: string;
+      logEvents: Array<{ id: string; timestamp: number; message: string }>;
+    };
+
+    const client = createLogBrewNodeClient({
+      serverApiKey: process.env.LOGBREW_SERVER_API_KEY,
+      automaticDelivery: false,
+      sdkName: "aws-vpc-flow-logs-forwarder",
+      sdkVersion: "1.0.0"
+    });
+
+    function parseFlowLine(line: string) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 14) return null;
+      const [
+        version,
+        accountId,
+        interfaceId,
+        srcAddr,
+        dstAddr,
+        srcPort,
+        dstPort,
+        protocol,
+        packets,
+        bytes,
+        start,
+        end,
+        action,
+        logStatus
+      ] = parts;
+      if (logStatus === "NODATA") return null;
+      const startSec = Number(start);
+      const endSec = Number(end);
+      return {
+        level: (action === "REJECT" || logStatus === "SKIPDATA" ? "warn" : "info") as "warn" | "info",
+        message: `vpc flow ${action} ${srcAddr}:${srcPort} -> ${dstAddr}:${dstPort} proto=${protocol}`,
+        metadata: {
+          "service.name": process.env.LOGBREW_SERVICE_NAME ?? "aws-vpc-flow-logs",
+          "aws.vpc.flow_version": Number(version),
+          "aws.account.id": accountId,
+          "aws.vpc.interface_id": interfaceId,
+          "source.address": srcAddr,
+          "destination.address": dstAddr,
+          "source.port": Number(srcPort),
+          "destination.port": Number(dstPort),
+          "network.protocol.number": Number(protocol),
+          "network.packets": Number(packets),
+          "network.bytes": Number(bytes),
+          "aws.vpc.window_seconds": Math.max(0, endSec - startSec),
+          "aws.vpc.action": action,
+          "aws.vpc.log_status": logStatus
+        }
+      };
+    }
+
+    export async function handler(event: CloudWatchEvent) {
+      const raw = gunzipSync(Buffer.from(event.awslogs.data, "base64")).toString("utf8");
+      const payload = JSON.parse(raw) as DecodedBatch;
+      if (payload.messageType !== "DATA_MESSAGE") return { forwarded: 0 };
+
+      let forwarded = 0;
+      try {
+        for (const item of payload.logEvents) {
+          const parsed = parseFlowLine(item.message);
+          if (!parsed) continue;
+          client.log({
+            message: parsed.message,
+            level: parsed.level,
+            logger: "aws.vpc.flow_logs",
+            metadata: {
+              ...parsed.metadata,
+              "aws.cloudwatch.log_group": payload.logGroup,
+              "aws.cloudwatch.log_stream": payload.logStream,
+              "aws.cloudwatch.event_id": item.id
+            }
+          });
+          forwarded += 1;
+        }
+        return { forwarded };
+      } finally {
+        await client.flush();
+      }
+    }
+    ```
+
+    ```python Python (vpc_flow_forwarder.py)
+    import base64
+    import gzip
+    import json
+    import os
+    from datetime import datetime, timezone
+
+    from logbrew_sdk import HttpTransport, LogBrewClient
+
+    client = LogBrewClient.create(
+        api_key=os.environ["LOGBREW_SERVER_API_KEY"],
+        transport=HttpTransport(),
+        automatic_delivery=False,
+    )
+
+
+    def parse_flow_line(line: str):
+        parts = line.strip().split()
+        if len(parts) < 14:
+            return None
+        (
+            version,
+            account_id,
+            interface_id,
+            src_addr,
+            dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            packets,
+            byte_count,
+            start,
+            end,
+            action,
+            log_status,
+        ) = parts[:14]
+        if log_status == "NODATA":
+            return None
+        level = "warn" if action == "REJECT" or log_status == "SKIPDATA" else "info"
+        return {
+            "level": level,
+            "message": f"vpc flow {action} {src_addr}:{src_port} -> {dst_addr}:{dst_port} proto={protocol}",
+            "metadata": {
+                "service.name": os.environ.get("LOGBREW_SERVICE_NAME", "aws-vpc-flow-logs"),
+                "aws.vpc.flow_version": int(version),
+                "aws.account.id": account_id,
+                "aws.vpc.interface_id": interface_id,
+                "source.address": src_addr,
+                "destination.address": dst_addr,
+                "source.port": int(src_port),
+                "destination.port": int(dst_port),
+                "network.protocol.number": int(protocol),
+                "network.packets": int(packets),
+                "network.bytes": int(byte_count),
+                "aws.vpc.window_seconds": max(0, int(end) - int(start)),
+                "aws.vpc.action": action,
+                "aws.vpc.log_status": log_status,
+            },
+        }
+
+
+    def handler(event, _context):
+        raw = gzip.decompress(base64.b64decode(event["awslogs"]["data"])).decode("utf-8")
+        payload = json.loads(raw)
+        if payload.get("messageType") != "DATA_MESSAGE":
+            return {"forwarded": 0}
+
+        log_group = payload["logGroup"]
+        log_stream = payload["logStream"]
+        forwarded = 0
+
+        try:
+            for item in payload.get("logEvents", []):
+                parsed = parse_flow_line(item["message"])
+                if parsed is None:
+                    continue
+                ts = datetime.fromtimestamp(item["timestamp"] / 1000, tz=timezone.utc)
+                iso_ts = ts.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                client.log(
+                    f"vpcflow_{item['id']}",
+                    iso_ts,
+                    {
+                        "message": parsed["message"],
+                        "level": parsed["level"],
+                        "logger": "aws.vpc.flow_logs",
+                        "metadata": {
+                            **parsed["metadata"],
+                            "aws.cloudwatch.log_group": log_group,
+                            "aws.cloudwatch.log_stream": log_stream,
+                        },
+                    },
+                )
+                forwarded += 1
+            return {"forwarded": forwarded}
+        finally:
+            client.flush()
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Sottoscrivi il gruppo VPC Flow Logs">
+    Concedi a CloudWatch Logs il permesso di invocare la funzione forwarder e
+    crea il filtro di sottoscrizione su `/aws/vpc/flowlogs`. Usa un
+    `--filter-pattern ""` vuoto per ispezionare tutti i flussi attivi oppure
+    filtra solo i record `REJECT` per ridurre il volume durante il triage dei
+    security group:
+
+    ```bash
+    aws lambda add-permission \
+      --function-name logbrew-vpc-flow-forwarder \
+      --statement-id vpc-flowlogs-invoke \
+      --principal logs.us-east-1.amazonaws.com \
+      --action lambda:InvokeFunction \
+      --source-arn "arn:aws:logs:us-east-1:111122223333:log-group:/aws/vpc/flowlogs:*"
+
+    aws logs put-subscription-filter \
+      --log-group-name "/aws/vpc/flowlogs" \
+      --filter-name "logbrew-vpc-flow-logs" \
+      --filter-pattern "[version, account, eni, src, dst, srcport, dstport, proto, packets, bytes, start, end, action=REJECT, status]" \
+      --destination-arn "arn:aws:lambda:us-east-1:111122223333:function:logbrew-vpc-flow-forwarder"
+    ```
+
+    **Punto di controllo:** i flussi di rete respinti in `/aws/vpc/flowlogs`
+    invocano `logbrew-vpc-flow-forwarder`, vengono convertiti in JSON
+    strutturato con `source.address`, `destination.address`, `destination.port`
+    e `aws.vpc.interface_id`, e vengono inviati a LogBrew prima del ritorno di
+    Lambda.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Opzione 2: Ricevitore aws_cloudwatch di OpenTelemetry Collector</h2>
+
+Se esegui già un
+[OpenTelemetry Collector](/it/guides/opentelemetry-collector)
+(`otel/opentelemetry-collector-contrib:0.167.0`), interroga `/aws/vpc/flowlogs`
+direttamente con il ricevitore `aws_cloudwatch` e inoltra batch OTLP/HTTP
+compressi gzip a `https://api.logbrew.co` (`/v1/logs`, fino a `4 MiB` non
+compressi e `16,384` record per batch). Su versioni del Collector precedenti a
+`0.144.0`, sostituisci `otlp_http` con `otlphttp`.
+
+```yaml otel-vpc-flow-logs.yaml
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/storage
+
+receivers:
+  aws_cloudwatch:
+    region: us-east-1
+    storage: file_storage
+    logs:
+      poll_interval: 1m
+      max_events_per_request: 1000
+      groups:
+        named:
+          /aws/vpc/flowlogs: {}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 20
+  filter/drop_nodata:
+    logs:
+      log_record:
+        - 'IsMatch(body, " NODATA$")'
+  resource:
+    attributes:
+      - key: service.name
+        value: aws-vpc-flow-logs
+        action: upsert
+      - key: deployment.environment.name
+        value: production
+        action: upsert
+
+exporters:
+  otlp_http/logbrew:
+    endpoint: https://api.logbrew.co
+    compression: gzip
+    headers:
+      x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+      batch:
+        flush_timeout: 1s
+        max_size: 16384
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [aws_cloudwatch]
+      processors: [memory_limiter, filter/drop_nodata, resource]
+      exporters: [otlp_http/logbrew]
+```
+
+Convalida il file YAML prima di avviare il container del Collector con un ruolo
+IAM che consenta `logs:DescribeLogGroups`, `logs:DescribeLogStreams`,
+`logs:FilterLogEvents` e `sts:GetCallerIdentity`:
+
+```bash
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/aws-vpc-flow-logs.server")"
+docker run --rm \
+  -e LOGBREW_INGEST_KEY \
+  -v "$PWD/otel-vpc-flow-logs.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+  otel/opentelemetry-collector-contrib:0.167.0 \
+  validate --config=/etc/otelcol-contrib/config.yaml
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>Campi di flusso, controllo del volume e privacy</h2>
+
+VPC Flow Logs registra metadati di pacchetti L3/L4 anziché payload applicativi,
+quindi la leva operativa principale è controllare il volume su NAT gateway,
+load balancer e nodi EKS ad alto traffico:
+
+| Stato o campo del flusso | Significato | Gestione consigliata in LogBrew |
+| --- | --- | --- |
+| `action=REJECT` | Traffico bloccato da un security group VPC o da una NACL di rete. | Inoltrare sempre con livello `warn` per un triage rapido in ingresso e uscita. |
+| `action=ACCEPT` | Traffico consentito tramite l'ENI. | Inoltrare per le subnet critiche oppure limitare `--filter-pattern` a `REJECT` per ridurre il volume dei log. |
+| `log-status=NODATA` | Nessun pacchetto di rete ha attraversato l'ENI nella finestra di cattura. | Scartare nel parser Lambda o nel processore Collector `filter/drop_nodata` per evitare sprechi di quota su interfacce inattive. |
+| `log-status=SKIPDATA` | AWS ha saltato record per un limite interno di capacità nella finestra. | Inoltrare con livello `warn` così le indagini di rete mostrano la copertura parziale. |
+
+- **Regola le finestre di aggregazione:** usa `--max-aggregation-interval 60` per la risposta agli incidenti nelle subnet applicative e `600` (10 minuti) per NAT gateway o subnet di transito ad alto traffico.
+- **Filtra subito in CloudWatch:** impostare `--filter-pattern "[version, account, eni, src, dst, srcport, dstport, proto, packets, bytes, start, end, action=REJECT, status]"` scarta il traffico accettato prima che Lambda venga eseguito, riducendo costi di invocazione e volume ingerito.
+- **Proteggi chiavi e perimetro account:** conserva `LOGBREW_SERVER_API_KEY` o `LOGBREW_INGEST_KEY` in AWS Secrets Manager o SSM Parameter Store, limita il ruolo IAM del Collector a `/aws/vpc/flowlogs` e consulta [Acquisizione sicura](/it/guides/safe-capture) per le regole di oscuramento lato server.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica la consegna con CLI, live tail e MCP</h2>
+
+<Steps>
+  <Step title="Esegui logbrew doctor">
+    Conferma autenticazione, configurazione del progetto e stato dell'ingestione:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Punto di controllo:** `logbrew doctor` segnala esito positivo per i
+    controlli `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` e
+    `logs`.
+  </Step>
+
+  <Step title="Interroga i flussi e segui il live tail">
+    Esamina i record VPC Flow Logs recenti, filtra le voci `warn` (`REJECT` e
+    `SKIPDATA`) o segui i nuovi blocchi in diretta con
+    [Live tail](/it/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service aws-vpc-flow-logs --since 15m --json
+    logbrew read logs --service aws-vpc-flow-logs --severity warn --since 15m --json
+    logbrew watch logs --severity warn --json
+    ```
+
+    **Punto di controllo:** `logbrew read logs` restituisce voci strutturate
+    con `source.address`, `destination.address`, `destination.port`,
+    `aws.vpc.interface_id` e `aws.vpc.action`, e `logbrew watch logs` trasmette
+    i nuovi record `REJECT` in NDJSON.
+  </Step>
+
+  <Step title="Indaga sui blocchi di traffico VPC con MCP">
+    Collega qualsiasi agente di programmazione al server MCP di LogBrew ospitato
+    su `https://logbrew.co/mcp` per interrogare tutti i 40 strumenti MCP
+    ospitati (28 lettura, 9 scrittura e 3 distruttivi). Gli strumenti iniziali
+    (`projects_list`, `issues_list` e `issues_investigate`) si caricano subito,
+    mentre `logs_list`, `traces_list` e `metrics_list` si caricano su richiesta:
+
+    ```text
+    In my production LogBrew project, find aws-vpc-flow-logs warning logs from the last 30 minutes, group rejected traffic by destination.port and aws.vpc.interface_id, and correlate any matching timeout issues from the same window. Do not change code yet.
+    ```
+
+    Vedi [Collegare un agente IA con MCP](/it/guides/mcp) per la configurazione
+    OAuth e l'ambito URL di sola lettura.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Risoluzione dei problemi</h2>
+
+| Sintomo | Causa | Soluzione |
+| --- | --- | --- |
+| I flow log non compaiono mai in `/aws/vpc/flowlogs` | Al ruolo IAM di VPC Flow Logs mancano `logs:CreateLogStream` e `logs:PutLogEvents`, oppure il gruppo è in un'altra regione. | Controlla la policy IAM su `--deliver-logs-permission-arn` e verifica che il gruppo di log sia nella stessa regione AWS della VPC. |
+| Lambda o Collector registra HTTP `401` | `LOGBREW_SERVER_API_KEY` o `LOGBREW_INGEST_KEY` manca o usa una chiave `read`. | Imposta una chiave di ingestione attiva `server`, `sdk` o `cli` (`lbw_ingest_...`) e verifica con `logbrew doctor`. |
+| Il volume ingerito esplode con righe vuote | Le righe `NODATA` delle ENI inattive vengono inoltrate senza filtro. | Mantieni il controllo `logStatus === "NODATA"` nel parser Lambda o `filter/drop_nodata` nella pipeline del Collector. |
+| Il parser scarta record v3-v5 personalizzati | Un `--log-format` personalizzato ha cambiato l'ordine delle colonne o rimosso una delle 14 colonne v2 predefinite. | Mantieni il formato v2 predefinito o aggiorna `parseFlowLine` / `parse_flow_line` in base all'ordine esatto di `--log-format`. |
+| Il Collector registra `413` o `415` da LogBrew | Un batch ha superato `4 MiB` non compressi o `16,384` record, oppure la compressione è `zstd`. | Imposta `endpoint: https://api.logbrew.co` senza suffisso di percorso, mantieni `compression: gzip` e limita `sending_queue.batch.max_size` a `16384`. |
+| Il forwarder Lambda entra in loop o throttling | Il filtro di sottoscrizione è stato collegato al gruppo `/aws/lambda/...` del forwarder stesso. | Sottoscrivi solo `/aws/vpc/flowlogs` e mai il gruppo CloudWatch della funzione forwarder. |
+| Collector o Lambda in subnet privata non raggiunge LogBrew | Il traffico TCP in uscita sulla porta `443` verso `https://api.logbrew.co` è bloccato da un security group o manca una rotta NAT. | Consenti HTTPS in uscita sulla porta `443` tramite un NAT gateway o una rotta di egress. |
+
+Documentazione correlata: [AWS CloudWatch](/it/guides/aws-cloudwatch),
+[AWS Lambda](/it/guides/aws-lambda), [AWS ECS / Fargate](/it/guides/aws-ecs),
+[OpenTelemetry Collector](/it/guides/opentelemetry-collector),
+[Inviare dati OpenTelemetry](/it/guides/opentelemetry),
+[Logging strutturato](/it/concepts/structured-logging),
+[Acquisizione sicura](/it/guides/safe-capture), [Live tail](/it/guides/live-tail),
+[Verifica la configurazione](/it/guides/verify-setup), [Usare la CLI](/it/guides/cli)
+e [Collegare un agente IA con MCP](/it/guides/mcp).
+
+Altro su logbrew.co: [Gestione log LogBrew](https://logbrew.co/en/logs),
+[Guida OpenTelemetry Collector](https://logbrew.co/en/guides/otel-collector),
+[Esempi di formato log strutturato](https://logbrew.co/en/guides/log-format),
+[Confronta LogBrew con i prezzi Datadog](https://logbrew.co/en/alternatives/datadog-pricing)
+e [Prezzi LogBrew](https://logbrew.co/en/pricing).
+
+</section>

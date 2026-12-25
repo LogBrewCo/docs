@@ -1,0 +1,502 @@
+---
+title: "将 AWS VPC Flow Logs 发送到 LogBrew"
+sidebarTitle: "AWS VPC Flow Logs"
+description: "通过 AWS Lambda 订阅过滤器解析函数或 OpenTelemetry Collector 0.167.0 的 aws_cloudwatch 接收器将 AWS VPC Flow Logs 发送到 LogBrew，过滤 NODATA 与 REJECT 流量并通过 CLI 和 MCP 查询。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度且无需
+绑定银行卡。
+
+通过实时 AWS Lambda 订阅过滤器解析器（Node.js `18+` 上的 `@logbrew/sdk`
+`0.1.60` 和 `@logbrew/node` `0.1.40`，或 Python `3.10+` 上的
+`logbrew-sdk` `0.1.38`）或使用
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)（`0.167.0`）
+的原生 OTLP/HTTP 协议，将 Amazon VPC Flow Logs 作为结构化 JSON 日志发送到
+LogBrew。LogBrew 在 `https://api.logbrew.co/v1/events` 接收紧凑的 SDK 批次，
+并在 `https://api.logbrew.co/v1/logs` 接收 gzip 压缩的 OTLP/HTTP 日志。数据
+接入后，VPC 网络的 `ACCEPT` 和 `REJECT` 记录会与应用日志、链路追踪和问题汇总
+在一起，开发者和编程代理可以直接通过 [CLI](/zh-Hans/reference/cli) 或托管在
+`https://logbrew.co/mcp` 的 [LogBrew MCP 服务器](/zh-Hans/guides/mcp) 查询。
+
+根据延迟和字段解析需求选择适合的接入路径：
+
+| 路径 | 信号 | 传输模式 | 最适合 |
+| --- | --- | --- | --- |
+| CloudWatch Logs Subscription Filter + Lambda 解析器 | 解析后的 v2 VPC Flow Logs（`ACCEPT`、`REJECT`、`SKIPDATA`） | 实时推送（`awslogs.data` gzip 批次） | 带类型的源/目的 IP、端口、协议、`REJECT` 级别映射以及接入前丢弃 `NODATA` |
+| OpenTelemetry Collector（`aws_cloudwatch`） | 原始或过滤后的 CloudWatch VPC Flow Logs 记录 | 通过 `FilterLogEvents` 定时轮询 | 无需部署 Lambda 转发函数的多 VPC OTLP/HTTP 集中采集 |
+
+- **结构化流日志解析：** 将 VPC Flow Logs v2 默认的 14 个字段拆分为带类型的 `source.address`、`destination.address`、`source.port`、`destination.port`、`network.protocol.number`、`network.bytes`、`network.packets`、`aws.vpc.interface_id` 和 `aws.vpc.action`。
+- **噪声与配额控制：** 在上传前丢弃空闲的 `NODATA` 心跳行，同时将 `REJECT` 和 `SKIPDATA` 记录标记为 `warn` 级别，第一时间暴露安全组拦截与采集缺口。
+- **无循环 Lambda 生命周期：** 在 Lambda 处理函数外复用同一个禁用后台定时器的 LogBrew 客户端，并在 AWS 冻结容器前于 `finally` 中调用 `flush()`。
+- **原生 OTLP/HTTP Collector 导出：** 通过 `aws_cloudwatch` 与 `file_storage` 断点轮询 `/aws/vpc/flowlogs`，携带 `x-logbrew-key` 将 gzip 压缩批次导出至 `https://api.logbrew.co`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 或 `cli` 密钥同样支持 OTLP 接入，而 `read` 密钥仅用于查询数据。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将接入密钥保存在 AWS Secrets Manager、AWS Systems Manager（SSM）Parameter Store 或 KMS 加密环境变量中，命名为 `LOGBREW_SERVER_API_KEY`（Lambda）或 `LOGBREW_INGEST_KEY`（Collector）。切勿将接入密钥提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create aws-vpc-flow-logs \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/aws-vpc-flow-logs.server" \
+  --json
+```
+
+创建 CloudWatch 日志组并在 VPC 上启用 60 秒聚合间隔的 VPC Flow Logs，以便
+快速发现安全组与 NACL 拦截：
+
+```bash
+aws logs create-log-group --log-group-name "/aws/vpc/flowlogs"
+
+aws ec2 create-flow-logs \
+  --resource-type VPC \
+  --resource-ids "vpc-0a1b2c3d4e5f67890" \
+  --traffic-type ALL \
+  --log-destination-type cloud-watch-logs \
+  --log-group-name "/aws/vpc/flowlogs" \
+  --deliver-logs-permission-arn "arn:aws:iam::111122223333:role/vpc-flow-logs-role" \
+  --max-aggregation-interval 60
+```
+
+每条默认 v2 流记录包含 14 个以空格分隔的字段：
+`version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>方案 1：CloudWatch Subscription Filter 配合 Lambda 解析器</h2>
+
+如需实时传输与带类型的网络字段，请将 `/aws/vpc/flowlogs` 上的 CloudWatch
+Logs Subscription Filter 连接到 Lambda 解析器。AWS 会通过 `event.awslogs.data`
+传递每个压缩批次。在处理函数外创建一个客户端，将每条 v2 流日志解析为结构化
+属性，跳过 `NODATA` 记录，并在 Lambda 冻结运行环境前于 `finally` 中调用 `flush()`。
+
+<Steps>
+  <Step title="部署 VPC Flow Logs Lambda 解析器">
+    安装 `@logbrew/sdk` 和 `@logbrew/node`（Python 环境安装 `logbrew-sdk`），
+    并在 Lambda 函数上配置 `LOGBREW_SERVER_API_KEY`、
+    `LOGBREW_SERVICE_NAME="aws-vpc-flow-logs"` 和
+    `LOGBREW_ENVIRONMENT="production"`：
+
+    <CodeGroup>
+
+    ```ts Node.js (src/vpc-flow-forwarder.ts)
+    import { gunzipSync } from "node:zlib";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    type CloudWatchEvent = { awslogs: { data: string } };
+    type DecodedBatch = {
+      messageType: string;
+      logGroup: string;
+      logStream: string;
+      logEvents: Array<{ id: string; timestamp: number; message: string }>;
+    };
+
+    const client = createLogBrewNodeClient({
+      serverApiKey: process.env.LOGBREW_SERVER_API_KEY,
+      automaticDelivery: false,
+      sdkName: "aws-vpc-flow-logs-forwarder",
+      sdkVersion: "1.0.0"
+    });
+
+    function parseFlowLine(line: string) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 14) return null;
+      const [
+        version,
+        accountId,
+        interfaceId,
+        srcAddr,
+        dstAddr,
+        srcPort,
+        dstPort,
+        protocol,
+        packets,
+        bytes,
+        start,
+        end,
+        action,
+        logStatus
+      ] = parts;
+      if (logStatus === "NODATA") return null;
+      const startSec = Number(start);
+      const endSec = Number(end);
+      return {
+        level: (action === "REJECT" || logStatus === "SKIPDATA" ? "warn" : "info") as "warn" | "info",
+        message: `vpc flow ${action} ${srcAddr}:${srcPort} -> ${dstAddr}:${dstPort} proto=${protocol}`,
+        metadata: {
+          "service.name": process.env.LOGBREW_SERVICE_NAME ?? "aws-vpc-flow-logs",
+          "aws.vpc.flow_version": Number(version),
+          "aws.account.id": accountId,
+          "aws.vpc.interface_id": interfaceId,
+          "source.address": srcAddr,
+          "destination.address": dstAddr,
+          "source.port": Number(srcPort),
+          "destination.port": Number(dstPort),
+          "network.protocol.number": Number(protocol),
+          "network.packets": Number(packets),
+          "network.bytes": Number(bytes),
+          "aws.vpc.window_seconds": Math.max(0, endSec - startSec),
+          "aws.vpc.action": action,
+          "aws.vpc.log_status": logStatus
+        }
+      };
+    }
+
+    export async function handler(event: CloudWatchEvent) {
+      const raw = gunzipSync(Buffer.from(event.awslogs.data, "base64")).toString("utf8");
+      const payload = JSON.parse(raw) as DecodedBatch;
+      if (payload.messageType !== "DATA_MESSAGE") return { forwarded: 0 };
+
+      let forwarded = 0;
+      try {
+        for (const item of payload.logEvents) {
+          const parsed = parseFlowLine(item.message);
+          if (!parsed) continue;
+          client.log({
+            message: parsed.message,
+            level: parsed.level,
+            logger: "aws.vpc.flow_logs",
+            metadata: {
+              ...parsed.metadata,
+              "aws.cloudwatch.log_group": payload.logGroup,
+              "aws.cloudwatch.log_stream": payload.logStream,
+              "aws.cloudwatch.event_id": item.id
+            }
+          });
+          forwarded += 1;
+        }
+        return { forwarded };
+      } finally {
+        await client.flush();
+      }
+    }
+    ```
+
+    ```python Python (vpc_flow_forwarder.py)
+    import base64
+    import gzip
+    import json
+    import os
+    from datetime import datetime, timezone
+
+    from logbrew_sdk import HttpTransport, LogBrewClient
+
+    client = LogBrewClient.create(
+        api_key=os.environ["LOGBREW_SERVER_API_KEY"],
+        transport=HttpTransport(),
+        automatic_delivery=False,
+    )
+
+
+    def parse_flow_line(line: str):
+        parts = line.strip().split()
+        if len(parts) < 14:
+            return None
+        (
+            version,
+            account_id,
+            interface_id,
+            src_addr,
+            dst_addr,
+            src_port,
+            dst_port,
+            protocol,
+            packets,
+            byte_count,
+            start,
+            end,
+            action,
+            log_status,
+        ) = parts[:14]
+        if log_status == "NODATA":
+            return None
+        level = "warn" if action == "REJECT" or log_status == "SKIPDATA" else "info"
+        return {
+            "level": level,
+            "message": f"vpc flow {action} {src_addr}:{src_port} -> {dst_addr}:{dst_port} proto={protocol}",
+            "metadata": {
+                "service.name": os.environ.get("LOGBREW_SERVICE_NAME", "aws-vpc-flow-logs"),
+                "aws.vpc.flow_version": int(version),
+                "aws.account.id": account_id,
+                "aws.vpc.interface_id": interface_id,
+                "source.address": src_addr,
+                "destination.address": dst_addr,
+                "source.port": int(src_port),
+                "destination.port": int(dst_port),
+                "network.protocol.number": int(protocol),
+                "network.packets": int(packets),
+                "network.bytes": int(byte_count),
+                "aws.vpc.window_seconds": max(0, int(end) - int(start)),
+                "aws.vpc.action": action,
+                "aws.vpc.log_status": log_status,
+            },
+        }
+
+
+    def handler(event, _context):
+        raw = gzip.decompress(base64.b64decode(event["awslogs"]["data"])).decode("utf-8")
+        payload = json.loads(raw)
+        if payload.get("messageType") != "DATA_MESSAGE":
+            return {"forwarded": 0}
+
+        log_group = payload["logGroup"]
+        log_stream = payload["logStream"]
+        forwarded = 0
+
+        try:
+            for item in payload.get("logEvents", []):
+                parsed = parse_flow_line(item["message"])
+                if parsed is None:
+                    continue
+                ts = datetime.fromtimestamp(item["timestamp"] / 1000, tz=timezone.utc)
+                iso_ts = ts.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                client.log(
+                    f"vpcflow_{item['id']}",
+                    iso_ts,
+                    {
+                        "message": parsed["message"],
+                        "level": parsed["level"],
+                        "logger": "aws.vpc.flow_logs",
+                        "metadata": {
+                            **parsed["metadata"],
+                            "aws.cloudwatch.log_group": log_group,
+                            "aws.cloudwatch.log_stream": log_stream,
+                        },
+                    },
+                )
+                forwarded += 1
+            return {"forwarded": forwarded}
+        finally:
+            client.flush()
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="订阅 VPC Flow Logs 日志组">
+    授予 CloudWatch Logs 调用转发函数的权限，然后在 `/aws/vpc/flowlogs` 上
+    创建订阅过滤器。传入空值 `--filter-pattern ""` 可查看全部活跃流量；若想在
+    排查安全组拦截时保持最小流量，则仅过滤 `REJECT` 记录：
+
+    ```bash
+    aws lambda add-permission \
+      --function-name logbrew-vpc-flow-forwarder \
+      --statement-id vpc-flowlogs-invoke \
+      --principal logs.us-east-1.amazonaws.com \
+      --action lambda:InvokeFunction \
+      --source-arn "arn:aws:logs:us-east-1:111122223333:log-group:/aws/vpc/flowlogs:*"
+
+    aws logs put-subscription-filter \
+      --log-group-name "/aws/vpc/flowlogs" \
+      --filter-name "logbrew-vpc-flow-logs" \
+      --filter-pattern "[version, account, eni, src, dst, srcport, dstport, proto, packets, bytes, start, end, action=REJECT, status]" \
+      --destination-arn "arn:aws:lambda:us-east-1:111122223333:function:logbrew-vpc-flow-forwarder"
+    ```
+
+    **检查点：** `/aws/vpc/flowlogs` 中被拒绝的网络流量会触发
+    `logbrew-vpc-flow-forwarder`，解析为包含 `source.address`、
+    `destination.address`、`destination.port` 和 `aws.vpc.interface_id` 的
+    结构化 JSON，并在 Lambda 返回前刷新到 LogBrew。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>方案 2：OpenTelemetry Collector aws_cloudwatch 接收器</h2>
+
+如果已运行 [OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)
+（`otel/opentelemetry-collector-contrib:0.167.0`），可以直接使用
+`aws_cloudwatch` 接收器轮询 `/aws/vpc/flowlogs`，并将 gzip 压缩的 OTLP/HTTP
+批次转发至 `https://api.logbrew.co`（`/v1/logs`，单批次未压缩上限 `4 MiB`、
+最多 `16,384` 条记录）。在早于 `0.144.0` 的 Collector 版本中，请将 `otlp_http`
+替换为 `otlphttp`。
+
+```yaml otel-vpc-flow-logs.yaml
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/storage
+
+receivers:
+  aws_cloudwatch:
+    region: us-east-1
+    storage: file_storage
+    logs:
+      poll_interval: 1m
+      max_events_per_request: 1000
+      groups:
+        named:
+          /aws/vpc/flowlogs: {}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 20
+  filter/drop_nodata:
+    logs:
+      log_record:
+        - 'IsMatch(body, " NODATA$")'
+  resource:
+    attributes:
+      - key: service.name
+        value: aws-vpc-flow-logs
+        action: upsert
+      - key: deployment.environment.name
+        value: production
+        action: upsert
+
+exporters:
+  otlp_http/logbrew:
+    endpoint: https://api.logbrew.co
+    compression: gzip
+    headers:
+      x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+      batch:
+        flush_timeout: 1s
+        max_size: 16384
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [aws_cloudwatch]
+      processors: [memory_limiter, filter/drop_nodata, resource]
+      exporters: [otlp_http/logbrew]
+```
+
+使用具有 `logs:DescribeLogGroups`、`logs:DescribeLogStreams`、
+`logs:FilterLogEvents` 和 `sts:GetCallerIdentity` 权限的 IAM 角色启动
+Collector 容器前，先校验 YAML 配置：
+
+```bash
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/aws-vpc-flow-logs.server")"
+docker run --rm \
+  -e LOGBREW_INGEST_KEY \
+  -v "$PWD/otel-vpc-flow-logs.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+  otel/opentelemetry-collector-contrib:0.167.0 \
+  validate --config=/etc/otelcol-contrib/config.yaml
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>流字段、日志量控制与隐私默认值</h2>
+
+VPC Flow Logs 记录的是 L3/L4 数据包元数据而非请求载荷，因此运维上的核心抓手
+是控制高流量 NAT 网关、负载均衡器和 EKS 节点的事件量：
+
+| 流状态或字段 | 含义 | 推荐的 LogBrew 处理方式 |
+| --- | --- | --- |
+| `action=REJECT` | 被 VPC 安全组或网络 ACL 拦截的流量。 | 始终以 `warn` 级别转发，便于快速定位出入站阻断。 |
+| `action=ACCEPT` | 经由 ENI 放行的流量。 | 为关键子网转发，或将 `--filter-pattern` 限定为 `REJECT` 以降低日志量。 |
+| `log-status=NODATA` | 捕获窗口内没有网络数据包经过该 ENI。 | 在 Lambda 解析器或 Collector 的 `filter/drop_nodata` 处理器中丢弃，避免空闲网卡消耗配额。 |
+| `log-status=SKIPDATA` | AWS 因窗口期内部容量限制跳过了部分记录。 | 以 `warn` 级别转发，让网络排查明确知道覆盖范围不完整。 |
+
+- **调整聚合窗口：** 应用子网的应急响应使用 `--max-aggregation-interval 60`，高吞吐 NAT 网关或中转子网使用 `600`（10 分钟）。
+- **优先在 CloudWatch 过滤：** 配置 `--filter-pattern "[version, account, eni, src, dst, srcport, dstport, proto, packets, bytes, start, end, action=REJECT, status]"` 会在调用 Lambda 前过滤掉放行流量，同时降低 Lambda 调用费用与日志接入量。
+- **保护密钥与账号范围：** 将 `LOGBREW_SERVER_API_KEY` 或 `LOGBREW_INGEST_KEY` 存入 AWS Secrets Manager 或 SSM Parameter Store，将 Collector 的 IAM 角色限定在 `/aws/vpc/flowlogs`，并查看[安全采集](/zh-Hans/guides/safe-capture)了解服务端脱敏规则。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时日志流和 MCP 验证传输</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认身份验证、项目配置与接入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、
+    `ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="查询流记录并查看实时日志流">
+    检查最近的 VPC Flow Logs 记录、筛选 `warn`（`REJECT` 与 `SKIPDATA`）
+    条目，或使用[实时日志流](/zh-Hans/guides/live-tail)实时跟踪新的拦截事件：
+
+    ```bash
+    logbrew read logs --service aws-vpc-flow-logs --since 15m --json
+    logbrew read logs --service aws-vpc-flow-logs --severity warn --since 15m --json
+    logbrew watch logs --severity warn --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回带有 `source.address`、
+    `destination.address`、`destination.port`、`aws.vpc.interface_id` 和
+    `aws.vpc.action` 的结构化流条目，`logbrew watch logs` 以 NDJSON 实时输出
+    新的 `REJECT` 记录。
+  </Step>
+
+  <Step title="使用 MCP 排查 VPC 流量拦截">
+    将任意编程代理连接到托管在 `https://logbrew.co/mcp` 的 LogBrew MCP
+    服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入和 3 个
+    破坏性工具）。入口工具（`projects_list`、`issues_list` 和
+    `issues_investigate`）会立即加载，而 `logs_list`、`traces_list` 和
+    `metrics_list` 按需加载：
+
+    ```text
+    In my production LogBrew project, find aws-vpc-flow-logs warning logs from the last 30 minutes, group rejected traffic by destination.port and aws.vpc.interface_id, and correlate any matching timeout issues from the same window. Do not change code yet.
+    ```
+
+    参见[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)了解 OAuth 配置和只读 URL
+    范围限制。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 流日志从未出现在 `/aws/vpc/flowlogs` | VPC Flow Logs 的 IAM 角色缺少 `logs:CreateLogStream` 和 `logs:PutLogEvents`，或日志组位于其他区域。 | 检查 `--deliver-logs-permission-arn` 对应的 IAM 策略，并确认日志组与 VPC 位于同一 AWS 区域。 |
+| Lambda 或 Collector 记录 HTTP `401` | 缺少 `LOGBREW_SERVER_API_KEY` 或 `LOGBREW_INGEST_KEY`，或误用了 `read` 密钥。 | 配置有效的 `server`、`sdk` 或 `cli` 接入密钥（`lbw_ingest_...`）并用 `logbrew doctor` 验证。 |
+| 接入量被大量空行拉高 | 空闲 ENI 的 `NODATA` 行未经筛选直接转发。 | 保留 Lambda 解析器中的 `logStatus === "NODATA"` 判断或 Collector 管道中的 `filter/drop_nodata`。 |
+| 解析器丢弃自定义 v3-v5 流记录 | 自定义 `--log-format` 改变了列顺序或移除了 14 个默认 v2 字段中的某一项。 | 保持默认 v2 格式，或按你的 `--log-format` 列顺序更新 `parseFlowLine` / `parse_flow_line`。 |
+| Collector 收到 LogBrew 返回的 `413` 或 `415` | 批次超过未压缩 `4 MiB` 或 `16,384` 条记录，或压缩方式设为 `zstd`。 | 将 `endpoint: https://api.logbrew.co` 设为不带路径后缀的地址，保持 `compression: gzip`，并将 `sending_queue.batch.max_size` 限制在 `16384`。 |
+| Lambda 转发函数循环调用或触发限流 | 订阅过滤器误绑到了转发函数自身的 `/aws/lambda/...` 日志组。 | 只订阅 `/aws/vpc/flowlogs`，切勿订阅转发函数自身的 CloudWatch 日志组。 |
+| 私有子网中的 Collector 或 Lambda 访问 LogBrew 超时 | 前往 `https://api.logbrew.co` 的出站 TCP `443` 流量被安全组拦截或缺少 NAT 路由。 | 通过 NAT 网关或出站路由放行 `443` 端口的出站 HTTPS 流量。 |
+
+相关文档：[AWS CloudWatch](/zh-Hans/guides/aws-cloudwatch)、
+[AWS Lambda](/zh-Hans/guides/aws-lambda)、[AWS ECS / Fargate](/zh-Hans/guides/aws-ecs)、
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[发送 OpenTelemetry 数据](/zh-Hans/guides/opentelemetry)、
+[结构化日志](/zh-Hans/concepts/structured-logging)、
+[安全采集](/zh-Hans/guides/safe-capture)、[实时日志流](/zh-Hans/guides/live-tail)、
+[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli)
+和[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[LogBrew 日志管理](https://logbrew.co/en/logs)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、
+[LogBrew 与 Datadog 价格对比](https://logbrew.co/en/alternatives/datadog-pricing)
+以及[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
