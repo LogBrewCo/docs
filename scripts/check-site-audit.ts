@@ -1,4 +1,4 @@
-// Finds 14 site audit issues in the page sources before they reach the live site:
+// Finds 15 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
@@ -24,7 +24,9 @@
 // - a collapsed navigation group or secondary-tab page missing from introduction.mdx, which puts
 //   localized copies more than 3 clicks from the website home page when JavaScript is off;
 // - an .mdx page missing from docs.json navigation (or a listed page duplicated or missing on
-//   disk), which causes Mintlify to omit it from llms.txt, _llms/<locale>/*.txt, and sitemap.xml.
+//   disk), which causes Mintlify to omit it from llms.txt, _llms/<locale>/*.txt, and sitemap.xml;
+// - unescaped MDX angle-bracket placeholders, HTML comments, or curly-brace expressions outside
+//   code blocks, inline code, and valid JSX/HTML tags, which break Mintlify MDX compilation.
 //
 //   bun test scripts/check-site-audit.test.ts
 import { readdirSync, readFileSync } from "node:fs";
@@ -773,6 +775,274 @@ export function unindexedNavigationPages(
   return findings;
 }
 
+const allowedMdxTags: ReadonlySet<string> = new Set([
+  // Mintlify components
+  "Accordion", "AccordionGroup", "Badge", "Callout", "Card", "CardGroup", "Check", "CodeGroup",
+  "Color", "Column", "Columns", "Danger", "Expandable", "Frame", "Icon", "Info", "Note", "Panel",
+  "ParamField", "RequestExample", "ResponseExample", "ResponseField", "Step", "Steps", "Tab",
+  "Tabs", "Tile", "Tip", "Tooltip", "Tree", "Update", "View", "Warning",
+  // Standard HTML tags
+  "a", "abbr", "article", "aside", "b", "blockquote", "br", "button", "caption", "code", "col",
+  "colgroup", "dd", "del", "details", "dfn", "div", "dl", "dt", "em", "figcaption", "figure",
+  "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i", "iframe", "img", "input",
+  "ins", "kbd", "label", "li", "main", "mark", "nav", "ol", "p", "path", "picture", "pre", "q",
+  "s", "samp", "section", "small", "source", "span", "strong", "sub", "summary", "sup", "svg",
+  "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u", "ul", "var", "video",
+]);
+
+const mdxVoidTags: ReadonlySet<string> = new Set(["br", "col", "hr", "img", "input", "source"]);
+const fenceOpenPattern = /^[ \t]*(`{3,}|~{3,})/u;
+const jsxTagHeadPattern = /<\/?([A-Za-z_$][A-Za-z0-9_.:-]*)(?=[\s/>]|$)/uy;
+
+function findClosingTicks(text: string, from: number, tickLen: number): number {
+  let cursor = from;
+  while (cursor < text.length) {
+    const ch = text[cursor];
+    if (ch === "\n" && text[cursor + 1] === "\n") return -1;
+    if (ch === "`") {
+      let run = 0;
+      while (text[cursor + run] === "`") run += 1;
+      if (run === tickLen) return cursor + run;
+      cursor += run;
+      continue;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
+function scanValidJsxTagEnd(text: string, start: number): { readonly end: number; readonly lines: number; readonly selfClosing: boolean } {
+  let cursor = start;
+  let lines = 0;
+  let quote = "";
+  let braceDepth = 0;
+  while (cursor < text.length) {
+    const ch = text[cursor];
+    if (ch === "\n") lines += 1;
+    if (quote !== "") {
+      if (ch === "\\" && cursor + 1 < text.length) {
+        if (text[cursor + 1] === "\n") lines += 1;
+        cursor += 2;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      cursor += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (ch === ">" && braceDepth === 0) {
+      let prev = cursor - 1;
+      while (prev > start && (text[prev] === " " || text[prev] === "\t")) prev -= 1;
+      return { end: cursor + 1, lines, selfClosing: text[prev] === "/" };
+    }
+    cursor += 1;
+  }
+  return { end: -1, lines, selfClosing: false };
+}
+
+function countNewlines(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let idx = from; idx < to; idx += 1) {
+    if (text[idx] === "\n") count += 1;
+  }
+  return count;
+}
+
+// Mintlify compiles every .mdx file with MDX (acorn + JSX), so bare <placeholder> tags,
+// HTML comments, void HTML tags without `/>`, and unescaped {expressions} outside code blocks,
+// inline code, and valid JSX/HTML tags break deployment or fail at render time.
+export function unescapedMdxSyntax(file: string, page: string): Finding[] {
+  const findings: Finding[] = [];
+  let cursor = 0;
+  let line = 1;
+  if (page.startsWith("---\n") || page.startsWith("---\r\n")) {
+    const fm = frontmatterBlock.exec(page);
+    if (fm !== null) {
+      cursor = fm[0].length;
+      line = countNewlines(page, 0, cursor) + 1;
+    }
+  }
+
+  let atLineStart = true;
+  while (cursor < page.length) {
+    if (atLineStart) {
+      const lineEnd = page.indexOf("\n", cursor);
+      const lineText = lineEnd === -1 ? page.slice(cursor) : page.slice(cursor, lineEnd);
+      const openFence = fenceOpenPattern.exec(lineText);
+      const marker = openFence?.[1];
+      if (marker !== undefined) {
+        const fenceChar = marker[0] ?? "`";
+        const fenceLen = marker.length;
+        cursor = lineEnd === -1 ? page.length : lineEnd + 1;
+        line += 1;
+        while (cursor < page.length) {
+          const nextEnd = page.indexOf("\n", cursor);
+          const candidate = (nextEnd === -1 ? page.slice(cursor) : page.slice(cursor, nextEnd)).trim();
+          cursor = nextEnd === -1 ? page.length : nextEnd + 1;
+          line += 1;
+          if (candidate.length >= fenceLen && candidate === fenceChar.repeat(candidate.length)) {
+            break;
+          }
+        }
+        atLineStart = true;
+        continue;
+      }
+    }
+
+    const ch = page[cursor];
+    if (ch === "\\" && cursor + 1 < page.length) {
+      if (page[cursor + 1] === "\n") {
+        line += 1;
+        atLineStart = true;
+      } else {
+        atLineStart = false;
+      }
+      cursor += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      let tickLen = 0;
+      while (page[cursor + tickLen] === "`") tickLen += 1;
+      const close = findClosingTicks(page, cursor + tickLen, tickLen);
+      if (close !== -1) {
+        line += countNewlines(page, cursor, close);
+        cursor = close;
+      } else {
+        cursor += tickLen;
+      }
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "<") {
+      if (page.startsWith("<!--", cursor)) {
+        findings.push({
+          file,
+          line,
+          message: "HTML comment <!-- ... --> breaks MDX parsing; remove it or move it into a fenced code block",
+        });
+        const commentEnd = page.indexOf("-->", cursor + 4);
+        if (commentEnd !== -1) {
+          line += countNewlines(page, cursor, commentEnd + 3);
+          cursor = commentEnd + 3;
+        } else {
+          cursor += 4;
+        }
+        atLineStart = false;
+        continue;
+      }
+      if (page.startsWith("<>", cursor) || page.startsWith("</>", cursor)) {
+        const token = page.startsWith("</>", cursor) ? "</>" : "<>";
+        findings.push({
+          file,
+          line,
+          message: `unescaped ${token} breaks MDX parsing; wrap it in backticks`,
+        });
+        cursor += token.length;
+        atLineStart = false;
+        continue;
+      }
+      jsxTagHeadPattern.lastIndex = cursor;
+      const tagMatch = jsxTagHeadPattern.exec(page);
+      const tagName = tagMatch?.[1];
+      if (tagMatch !== null && tagName !== undefined) {
+        if (!allowedMdxTags.has(tagName)) {
+          const closeBracket = page.indexOf(">", cursor + tagMatch[0].length);
+          const lineBreak = page.indexOf("\n", cursor);
+          const endIdx =
+            closeBracket !== -1 && (lineBreak === -1 || closeBracket < lineBreak)
+              ? closeBracket + 1
+              : cursor + tagMatch[0].length;
+          const token = page.slice(cursor, endIdx);
+          findings.push({
+            file,
+            line,
+            message: `unescaped ${token} breaks MDX parsing; wrap it in backticks`,
+          });
+          cursor = endIdx;
+          atLineStart = false;
+          continue;
+        }
+        const tagEnd = scanValidJsxTagEnd(page, cursor + tagMatch[0].length);
+        if (tagEnd.end === -1) {
+          findings.push({
+            file,
+            line,
+            message: `unclosed <${tagName}> tag breaks MDX parsing`,
+          });
+          cursor += tagMatch[0].length;
+        } else {
+          const isClosing = page[cursor + 1] === "/";
+          if (!isClosing && mdxVoidTags.has(tagName) && !tagEnd.selfClosing) {
+            findings.push({
+              file,
+              line,
+              message: `void HTML tag <${tagName}> must be self-closing (<${tagName} />) in MDX`,
+            });
+          }
+          line += tagEnd.lines;
+          cursor = tagEnd.end;
+        }
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    if (ch === "{") {
+      const lineEnd = page.indexOf("\n", cursor);
+      const searchEnd = lineEnd === -1 ? page.length : lineEnd;
+      let depth = 0;
+      let closeBrace = -1;
+      for (let idx = cursor; idx < searchEnd; idx += 1) {
+        if (page[idx] === "{") depth += 1;
+        else if (page[idx] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            closeBrace = idx;
+            break;
+          }
+        }
+      }
+      const endIdx = closeBrace !== -1 ? closeBrace + 1 : cursor + 1;
+      const token = page.slice(cursor, endIdx);
+      findings.push({
+        file,
+        line,
+        message: `unescaped ${token} is parsed as an MDX expression; wrap it in backticks`,
+      });
+      cursor = endIdx;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "}") {
+      findings.push({
+        file,
+        line,
+        message: "unescaped } breaks MDX parsing; wrap it in backticks",
+      });
+      cursor += 1;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "\n") {
+      line += 1;
+      atLineStart = true;
+    } else if (ch !== " " && ch !== "\t") {
+      atLineStart = false;
+    }
+    cursor += 1;
+  }
+  return findings;
+}
+
 export function findingsInRepository(root: string): { pages: number; findings: Finding[] } {
   const raw = readFileSync(join(root, "docs.json"), "utf8");
   const parsed: unknown = JSON.parse(raw);
@@ -797,6 +1067,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...longMetaDescription(file, page),
       ...bareUrlsInDescription(file, page),
       ...markdownHeadings(file, page),
+      ...unescapedMdxSyntax(file, page),
     ];
   });
   const intro = readFileSync(join(root, "introduction.mdx"), "utf8");
