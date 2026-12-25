@@ -35,6 +35,7 @@ import {
   thinEnglishPage,
   tooManyTextNodes,
   underlinkedEnglishPages,
+  unescapedMdxSyntax,
   unindexedNavigationPages,
   type Redirect,
 } from "./check-site-audit";
@@ -395,7 +396,42 @@ test("flags .mdx pages omitted from docs.json navigation, duplicate entries, and
   expect(unindexedNavigationPages(synced, files)).toEqual([]);
 });
 
-test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120-160 grapheme descriptions, use HTML headings, stay within 3 clicks, match redirect sources, and index every page in docs.json", () => {
+test("flags unescaped MDX placeholders, expressions, HTML comments, and non-self-closing void tags while allowing code spans, fences, and valid Mintlify/HTML tags", () => {
+  const broken = [
+    "---",
+    'title: "Query filters"',
+    'description: "Filter telemetry by {ignored_in_frontmatter} and <ignored>."',
+    "---",
+    "<section>",
+    '<h2 noAnchor>Filters</h2>',
+    '<CardGroup cols={2}>',
+    '  <Card title="API" href="/reference/telemetry-api">Read API docs</Card>',
+    "</CardGroup>",
+    "Assign to a user ID or team:<team_id>.",
+    "Cursor mode wraps rows in {<signal>, next_cursor} or {logs, next_cursor}.",
+    "Read GET /api/telemetry/issues/{issue_id} with latency < 50ms and <50ms p99.",
+    "<!-- raw html comment -->",
+    "Line break <br> without self-closing slash.",
+    "Escaped `team:<team_id>` and `{<signal>, next_cursor}` stay valid.",
+    "Backslash escaped \\<team_id> and \\{logs, next_cursor\\} stay valid.",
+    "```bash",
+    "curl https://api.logbrew.co/api/telemetry/issues/{issue_id} # team:<team_id>",
+    "```",
+    "</section>",
+  ].join("\n");
+
+  const findings = unescapedMdxSyntax("reference/sample.mdx", broken);
+  expect(findings.map(({ line, message }) => `${line}: ${message}`)).toEqual([
+    "10: unescaped <team_id> breaks MDX parsing; wrap it in backticks",
+    "11: unescaped {<signal>, next_cursor} is parsed as an MDX expression; wrap it in backticks",
+    "11: unescaped {logs, next_cursor} is parsed as an MDX expression; wrap it in backticks",
+    "12: unescaped {issue_id} is parsed as an MDX expression; wrap it in backticks",
+    "13: HTML comment <!-- ... --> breaks MDX parsing; remove it or move it into a fenced code block",
+    "14: void HTML tag <br> must be self-closing (<br />) in MDX",
+  ]);
+});
+
+test("every page and docs.json link final URLs, stay under budgets, keep semantic landmarks, locale language, and 120-160 grapheme descriptions, use HTML headings, stay within 3 clicks, match redirect sources, keep MDX syntax escaped, and index every page in docs.json", () => {
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
