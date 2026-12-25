@@ -60,8 +60,8 @@ function render(text: string, open = false): Piece[][] {
 
 const lineText = (pieces: Piece[]) => pieces.map((piece) => piece.text).join("");
 
-test("keeps every character of the example, so a copy, a search, and a screen reader read it unchanged", () => {
-  assert(
+test("keeps every character of the example, so a copy, a search, and a screen reader read it unchanged", async () => {
+  await assert(
     property(jsonValue(), boolean(), (value, open) => {
       const text = JSON.stringify(value, null, 2);
       return render(text, open).map((pieces) => lineText(pieces)).join("\n") === text;

@@ -53,8 +53,8 @@ const codeValue = oneof(
   string({ unit: "binary" }),
 );
 
-test("keeps every character unchanged, breaks only at valid boundaries outside placeholders, and keeps opening quotes attached", () => {
-  assert(
+test("keeps every character unchanged, breaks only at valid boundaries outside placeholders, and keeps opening quotes attached", async () => {
+  await assert(
     property(codeValue, (value) => {
       const pieces = render(value);
       if (textOf(pieces) !== value) return false;
