@@ -1,0 +1,416 @@
+---
+title: "Kirim log dan trace Python Uvicorn ke LogBrew"
+sidebarTitle: "Uvicorn"
+description: "Kirim log akses dan error Uvicorn ASGI terstruktur ke LogBrew dengan logbrew-sdk, hubungkan trace FastAPI, atur multi-worker, lalu periksa via CLI atau MCP."
+---
+
+<section>
+
+LogBrew adalah platform observabilitas untuk pengembang dan agen pemrograman,
+dengan paket gratis yang lega tanpa kartu.
+
+Kirim log dan trace Python ASGI terstruktur dari Uvicorn (`0.58.0`) ke LogBrew
+menggunakan `logbrew-sdk` (`0.1.38`) dan `logbrew-fastapi` (`0.1.22`) di Python
+`3.11` atau lebih baru (rilis Uvicorn sebelumnya juga berjalan di Python `3.10`
+ke atas). LogBrew mengirim batch JSON ringkas ke
+`https://api.logbrew.co/v1/events` di latar belakang tanpa memblokir event loop,
+sambil menjaga keluaran konsol Uvicorn tetap utuh. Setelah masuk, catatan
+`uvicorn.error` dan `uvicorn.access` tampil berdampingan dengan span HTTP,
+histogram durasi, dan masalah tak tertangani, siap diperiksa lewat
+[CLI](/id/reference/cli) atau [server MCP terkelola LogBrew](/id/guides/mcp) di
+`https://logbrew.co/mcp`.
+
+- **Pengambilan langsung logger Uvicorn (`uvicorn.error` dan `uvicorn.access`):** menempelkan `LogBrewLoggingHandler` ke logger pustaka standar Uvicorn tanpa mengubah format stderr lokal.
+- **Korelasi trace W3C otomatis:** memasangkan Uvicorn dengan [FastAPI](/id/guides/fastapi) (`logbrew-fastapi` `0.1.22`), [Django](/id/guides/django) (`logbrew-django` `0.1.19`), atau `use_logbrew_trace(...)` agar span HTTP, error, dan log Uvicorn berbagi `trace_id` dan `span_id` W3C yang sama.
+- **Siklus hidup multi-worker yang aman (`--workers`):** menginisialisasi satu `LogBrewClient` per worker lewat `--factory` dan ASGI `lifespan` alih-alih berbagi klien setelah `fork()`, lalu menguras antrean saat `SIGTERM`.
+- **Log akses bersih dan kontrol header proxy:** mencegah volume duplikat dengan `--no-access-log` saat `logbrew-fastapi` merekam span, menghapus query string sensitif sebelum ekspor, dan membatasi `--forwarded-allow-ips` hanya untuk reverse proxy tepercaya.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sebelum memulai</h2>
+
+- Gunakan Python `3.11` atau lebih baru untuk Uvicorn `0.58.0` (`logbrew-sdk` `0.1.38` mendukung Python `3.10` ke atas).
+- Buat proyek dan kunci ingest `server` dengan [LogBrew CLI](/id/guides/cli) (`v0.1.102`), lalu simpan di file yang hanya bisa dibaca pemilik. Lihat [Jenis kunci proyek](/id/guides/verify-setup#project-key-kinds).
+- Jauhkan kunci ingest dari repositori kode dan muat dari secret manager platform di produksi.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-api.server" \
+  --json
+```
+
+Pasang `uvicorn[standard]`, `logbrew-sdk`, dan `logbrew-fastapi` di lingkungan
+virtual aktif, lalu ekspor kunci ingest server dan identitas rilis:
+
+```bash
+python3 -m pip install "uvicorn[standard]>=0.58.0" "logbrew-sdk>=0.1.38" "logbrew-fastapi>=0.1.22"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-api.server")"
+export LOGBREW_SERVICE_NAME="checkout-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="checkout-api@1.0.0"
+```
+
+`uvicorn[standard]` menyertakan `uvloop`, `httptools`, `websockets`, dan
+`watchfiles` untuk throughput ASGI produksi. Saat `api_key` tidak diisi di
+`init_logbrew(...)` atau `LogBrewClient.create(...)`, SDK membaca
+`LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, dan
+`LOGBREW_RELEASE` secara otomatis.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Kirim log dan trace Uvicorn dengan logbrew-sdk</h2>
+
+<Steps>
+  <Step title="Hubungkan logger Uvicorn di app factory ASGI">
+    Buat fungsi factory (`create_app`) agar setiap worker Uvicorn membuat
+    `LogBrewClient` sendiri setelah proses berjalan. Tempelkan
+    `logbrew.logging_handler` ke `uvicorn.error` dan logger aplikasi, lalu
+    pertahankan `propagate = False` pada logger Uvicorn agar catatan tidak
+    terkirim dua kali. Gunakan `app.py` untuk FastAPI, `asgi_app.py` untuk
+    aplikasi ASGI murni tanpa FastAPI, dan `log_config.json` saat menyesuaikan
+    format konsol lewat `--log-config`:
+
+    <CodeGroup>
+
+    ```python app.py
+    from __future__ import annotations
+
+    import logging
+    from contextlib import asynccontextmanager
+    from typing import AsyncIterator
+
+    from fastapi import FastAPI
+    from logbrew_fastapi import get_active_logbrew_trace, init_logbrew
+
+    app_logger = logging.getLogger("checkout.api")
+
+
+    class RedactAccessQueryFilter(logging.Filter):
+        """Drop query strings from uvicorn.access args before logging."""
+
+        def filter(self, record: logging.LogRecord) -> bool:
+            if isinstance(record.args, tuple) and len(record.args) >= 3:
+                args = list(record.args)
+                args[2] = str(args[2]).split("?", 1)[0]
+                record.args = tuple(args)
+            return True
+
+
+    def _attach_once(target: logging.Logger, handler: logging.Handler) -> None:
+        if handler not in target.handlers:
+            target.addHandler(handler)
+
+
+    def create_app() -> FastAPI:
+        handler_holder: dict[str, logging.Handler] = {}
+
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            handler = handler_holder["handler"]
+            uvicorn_error = logging.getLogger("uvicorn.error")
+            uvicorn_error.propagate = False
+            _attach_once(uvicorn_error, handler)
+
+            uvicorn_access = logging.getLogger("uvicorn.access")
+            uvicorn_access.propagate = False
+            uvicorn_access.addFilter(RedactAccessQueryFilter())
+
+            app_logger.setLevel(logging.INFO)
+            _attach_once(app_logger, handler)
+            try:
+                yield
+            finally:
+                uvicorn_error.removeHandler(handler)
+                app_logger.removeHandler(handler)
+
+        app = FastAPI(lifespan=lifespan)
+        logbrew = init_logbrew(
+            app,
+            service_name="checkout-api",
+            capture_request_metrics=True,
+        )
+        handler_holder["handler"] = logbrew.logging_handler
+
+        @app.get("/orders/{order_id}")
+        async def get_order(order_id: str) -> dict[str, object]:
+            trace = get_active_logbrew_trace()
+            app_logger.warning(
+                "order latency threshold reached",
+                extra={
+                    "orderId": order_id,
+                    "region": "eu-central",
+                    "traceId": trace.trace_id if trace else None,
+                },
+            )
+            return {"ok": True, "orderId": order_id}
+
+        return app
+    ```
+
+    ```python asgi_app.py
+    from __future__ import annotations
+
+    import json
+    import logging
+    from typing import Any, Awaitable, Callable
+
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        create_logbrew_trace_context,
+        install_process_error_capture,
+        trace_metadata,
+        use_logbrew_trace,
+    )
+
+    ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]
+    ASGISend = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+    def create_asgi_app() -> Callable[[dict[str, Any], ASGIReceive, ASGISend], Awaitable[None]]:
+        client = LogBrewClient.create(transport=HttpTransport())
+        install_process_error_capture(client)
+        handler = LogBrewLoggingHandler(
+            client,
+            level=logging.INFO,
+            metadata={"server": "uvicorn"},
+        )
+        uvicorn_error = logging.getLogger("uvicorn.error")
+        uvicorn_error.propagate = False
+        uvicorn_error.addHandler(handler)
+
+        app_logger = logging.getLogger("checkout.asgi")
+        app_logger.setLevel(logging.INFO)
+        app_logger.addHandler(handler)
+
+        async def app(scope: dict[str, Any], receive: ASGIReceive, send: ASGISend) -> None:
+            if scope["type"] == "lifespan":
+                while True:
+                    message = await receive()
+                    if message["type"] == "lifespan.startup":
+                        await send({"type": "lifespan.startup.complete"})
+                    elif message["type"] == "lifespan.shutdown":
+                        uvicorn_error.removeHandler(handler)
+                        app_logger.removeHandler(handler)
+                        if not client.closed:
+                            client.shutdown()
+                        await send({"type": "lifespan.shutdown.complete"})
+                        return
+
+            if scope["type"] == "http":
+                with use_logbrew_trace(create_logbrew_trace_context()):
+                    app_logger.info(
+                        "asgi request handled",
+                        extra={"path": scope["path"], **trace_metadata()},
+                    )
+                body = json.dumps({"ok": True}).encode("utf-8")
+                await send({
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                })
+                await send({"type": "http.response.body", "body": body})
+
+        return app
+    ```
+
+    ```json log_config.json
+    {
+      "version": 1,
+      "disable_existing_loggers": false,
+      "formatters": {
+        "default": {
+          "()": "uvicorn.logging.DefaultFormatter",
+          "fmt": "%(asctime)s %(levelprefix)s %(name)s %(message)s",
+          "use_colors": false
+        },
+        "access": {
+          "()": "uvicorn.logging.AccessFormatter",
+          "fmt": "%(asctime)s %(levelprefix)s %(client_addr)s - \"%(request_line)s\" %(status_code)s",
+          "use_colors": false
+        }
+      },
+      "handlers": {
+        "default": {
+          "class": "logging.StreamHandler",
+          "formatter": "default",
+          "stream": "ext://sys.stderr"
+        },
+        "access": {
+          "class": "logging.StreamHandler",
+          "formatter": "access",
+          "stream": "ext://sys.stdout"
+        }
+      },
+      "loggers": {
+        "uvicorn": { "handlers": ["default"], "level": "INFO", "propagate": false },
+        "uvicorn.error": { "handlers": ["default"], "level": "INFO", "propagate": false },
+        "uvicorn.access": { "handlers": ["access"], "level": "WARNING", "propagate": false }
+      }
+    }
+    ```
+
+    </CodeGroup>
+
+    Jika memakai [Loguru](/id/guides/loguru) alih-alih `LogBrewLoggingHandler`,
+    pertahankan `disable_existing_loggers: false` pada `--log-config` dan
+    arahkan `uvicorn.error` serta `uvicorn.access` lewat `InterceptHandler`
+    milik Loguru.
+  </Step>
+
+  <Step title="Jalankan Uvicorn dan kirim permintaan uji">
+    Jalankan Uvicorn dalam mode factory dengan graceful shutdown aktif, lalu
+    kirim permintaan untuk memicu span, metrik, dan log peringatan terstruktur:
+
+    ```bash
+    uvicorn app:create_app \
+      --factory \
+      --host 127.0.0.1 \
+      --port 8000 \
+      --workers 2 \
+      --no-access-log \
+      --proxy-headers \
+      --forwarded-allow-ips "127.0.0.1" \
+      --timeout-graceful-shutdown 15
+
+    curl --fail http://127.0.0.1:8000/orders/ord_1001
+    ```
+
+    **Titik periksa:** rute mengembalikan `200`, Uvicorn mencetak baris start ke
+    stderr, dan LogBrew menerima 1 span `GET /orders/{order_id}`, 1 titik
+    histogram `http.server.duration`, serta 1 log peringatan berisi `orderId`,
+    `region`, dan `traceId`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Logger Uvicorn, worker, dan standar privasi</h2>
+
+Uvicorn menyediakan 4 logger pustaka standar. Konfigurasikan tiap logger satu
+kali agar kegagalan startup dan error server masuk ke LogBrew tanpa menduplikasi
+telemetri HTTP:
+
+| Logger Uvicorn | Keluaran | Pengaturan LogBrew yang disarankan |
+| --- | --- | --- |
+| `uvicorn` | Logger induk untuk komponen internal Uvicorn. | Biarkan pada `INFO` dengan `propagate = False`; tempelkan `LogBrewLoggingHandler` pada `uvicorn.error`, bukan pada keduanya. |
+| `uvicorn.error` | Startup server, reload, shutdown, error lifespan, dan pengecualian ASGI tak tertangani. | Tempelkan `LogBrewLoggingHandler` (`INFO` atau `WARNING`) dengan `propagate = False`. |
+| `uvicorn.access` | Satu baris akses per permintaan HTTP selesai (`client_addr`, baris permintaan, kode status). | Gunakan `--no-access-log` bila `logbrew-fastapi` sudah merekam span, atau saring query string sebelum menempelkan `LogBrewLoggingHandler`. |
+| `uvicorn.asgi` | Log protokol ASGI terperinci per frame (hanya aktif dengan `--log-level trace`). | Tetap nonaktif di produksi untuk menghindari kebisingan volume tinggi. |
+
+- **Uvicorn dibanding FastAPI:** FastAPI adalah framework web ASGI untuk rute, validasi, dan dependency injection; Uvicorn adalah server ASGI yang mendengarkan soket dan menjalankan event loop. Gabungkan Uvicorn dengan [FastAPI](/id/guides/fastapi) (`logbrew-fastapi`) atau [Django](/id/guides/django) (`logbrew-django`) untuk menangkap span HTTP bersama log siklus hidup Uvicorn.
+- **Buat satu klien per worker (`--factory`):** `LogBrewClient` menjalankan thread pengiriman latar belakang dan menolak penggunaan ulang setelah `fork()`. Selalu pakai `--factory` dengan `--workers N` agar setiap worker memiliki `LogBrewClient` dan `HttpTransport()` sendiri. Di Kubernetes atau platform kontainer, menjalankan 1 worker Uvicorn per kontainer menghemat memori dan menyederhanakan penutupan aman.
+- **Hindari duplikasi telemetri permintaan:** saat `logbrew-fastapi` aktif, ia sudah merekam template rute, kode status, durasi, dan masalah `5xx`. Memakai `--no-access-log` (atau menaikkan `uvicorn.access` ke `WARNING`) menjaga kuota log fokus pada peringatan, error, dan peristiwa bisnis.
+- **Bersihkan query string dan kunci sensitif:** `uvicorn.access` mencatat path mentah secara baku sehingga token pada query bisa terekspos. Terapkan `RedactAccessQueryFilter` sebelum meneruskan catatan akses, biarkan `include_exception_text=False` sebagai bawaan, dan andalkan penyuntingan sisi server LogBrew untuk `authorization`, `cookie`, `password`, `secret`, `api_key`, dan `*token`. Lihat [Pengambilan aman](/id/guides/safe-capture).
+- **Batasi header proxy:** aktifkan `--proxy-headers` hanya di belakang reverse proxy tepercaya seperti [Nginx](/id/guides/nginx), [Caddy](/id/guides/caddy), atau [Envoy](/id/guides/envoy) dan tentukan IP atau CIDR eksplisit pada `--forwarded-allow-ips` alih-alih `*`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Opsi OpenTelemetry OTLP/HTTP dan penutupan aman</h2>
+
+- **Ingest OTLP/HTTP langsung:** jika layanan Python Anda sudah memakai SDK OpenTelemetry atau [OpenTelemetry Collector](/id/guides/opentelemetry-collector), atur `OTEL_EXPORTER_OTLP_ENDPOINT` ke `https://api.logbrew.co`, `OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"`, dan `OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"`. LogBrew menerima log OTLP/HTTP di `https://api.logbrew.co/v1/logs` dan trace di `https://api.logbrew.co/v1/traces` hingga `4 MiB` tak terkompresi dan `16,384` catatan per batch, dengan kompresi `gzip` opsional.
+- **Batch latar belakang dan flush saat berhenti:** `HttpTransport()` mengirim batch di latar belakang (tiap 1 detik atau 50 peristiwa) sehingga permintaan tidak menunggu panggilan jaringan. Setel `--timeout-graceful-shutdown 15` agar Uvicorn menunggu permintaan aktif dan hook penutupan ASGI `lifespan` (`init_logbrew()` atau `client.shutdown()`) selesai menguras antrean sebelum kontainer berhenti.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifikasi pengiriman dengan CLI, live tail, dan MCP</h2>
+
+<Steps>
+  <Step title="Jalankan logbrew doctor">
+    Pastikan autentikasi, pengaturan proyek, dan kesiapan ingest berjalan baik:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Titik periksa:** `logbrew doctor` melaporkan seluruh pemeriksaan `api`,
+    `auth`, `project`, `ingest_key`, `setup`, `telemetry`, dan `logs` lulus.
+  </Step>
+
+  <Step title="Baca kembali log Uvicorn, trace terkait, dan live tail">
+    Periksa log terstruktur terbaru, trace berkorelasi, dan masalah ASGI tak
+    tertangani, atau pantau peristiwa secara langsung dengan
+    [Live tail](/id/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service checkout-api --since 15m --json
+    logbrew read traces --service checkout-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service checkout-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Titik periksa:** `logbrew read logs` mengembalikan catatan berisi
+    `orderId`, `region`, dan `traceId`, `logbrew read trace` menyatukan span
+    `GET /orders/{order_id}` dengan log tersebut, dan `logbrew watch logs`
+    mengalirkan catatan baru dalam format NDJSON.
+  </Step>
+
+  <Step title="Selidiki error Uvicorn dengan MCP">
+    Hubungkan agen pemrograman AI apa pun ke server MCP terkelola LogBrew di
+    `https://logbrew.co/mcp` untuk memakai semua 40 alat MCP terkelola (28 baca,
+    9 tulis, dan 3 destruktif). Alat awal (`projects_list`, `issues_list`, dan
+    `issues_investigate`) langsung dimuat, sedangkan `logs_list`, `traces_list`,
+    dan `metrics_list` dimuat saat dibutuhkan:
+
+    ```text
+    In my production LogBrew project, find checkout-api warning and error logs from Uvicorn in the last 30 minutes, group them by logger and exception type, and inspect the linked FastAPI trace for the newest failure. Do not change code yet.
+    ```
+
+    Lihat [Hubungkan agen AI dengan MCP](/id/guides/mcp) untuk pengaturan OAuth
+    dan pembatasan URL hanya-baca.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Pemecahan masalah</h2>
+
+| Gejala | Penyebab | Perbaikan |
+| --- | --- | --- |
+| `ModuleNotFoundError: No module named 'uvicorn'` | Uvicorn belum terpasang di lingkungan virtual atau image kontainer aktif, atau `python3` mengarah ke interpreter lain. | Aktifkan lingkungan virtual aplikasi, jalankan `python3 -m pip install "uvicorn[standard]>=0.58.0"`, lalu mulai dengan `python3 -m uvicorn`. |
+| Worker gagal saat start karena error klien pasca-fork | `LogBrewClient` atau `init_logbrew()` dijalankan saat impor modul sebelum Uvicorn membuat `--workers`. | Pindahkan pembuatan app ke fungsi factory dan jalankan Uvicorn dengan `--factory` agar setiap worker punya klien sendiri. |
+| Startup gagal karena kunci hilang atau HTTP `401` | `LOGBREW_SERVER_API_KEY` belum diatur atau berisi kunci `read` alih-alih kunci ingest `server`. | Ekspor kunci ingest `server` yang aktif dari secret manager lalu periksa dengan `logbrew doctor`. |
+| Setiap baris log Uvicorn muncul dua kali di LogBrew | `LogBrewLoggingHandler` terpasang pada `uvicorn.error` (`propagate = True`) sekaligus root logger. | Setel `propagate = False` pada `uvicorn.error` dan `uvicorn.access`, lalu pasang `LogBrewLoggingHandler` sekali per logger. |
+| Log akses menghabiskan kuota bersama span FastAPI | Baik `uvicorn.access` maupun `logbrew-fastapi` mencatat setiap permintaan `200 OK`. | Tambahkan `--no-access-log` pada Uvicorn atau naikkan `uvicorn.access` ke `WARNING` saat `logbrew-fastapi` merekam span dan durasi. |
+| IP klien selalu `127.0.0.1` di belakang reverse proxy | `--proxy-headers` nonaktif atau `--forwarded-allow-ips` tidak cocok dengan alamat proxy. | Tambahkan `--proxy-headers` dan cantumkan IP atau CIDR reverse proxy di `--forwarded-allow-ips`. |
+| Log terakhir hilang saat deploy kontainer | Uvicorn berhenti sebelum penutupan `lifespan` selesai mengirim batch dalam antrean. | Setel `--timeout-graceful-shutdown 15` dan jalankan `init_logbrew()` atau `client.shutdown()` di blok `finally` pada ASGI `lifespan`. |
+
+Dokumentasi terkait: [FastAPI](/id/guides/fastapi), [Django](/id/guides/django),
+[Logging Python](/id/guides/python-logging),
+[Kirim log Python ke LogBrew](/id/guides/send-python-logs),
+[Loguru](/id/guides/loguru), [Docker](/id/guides/docker),
+[Nginx](/id/guides/nginx),
+[Kirim data OpenTelemetry](/id/guides/opentelemetry),
+[OpenTelemetry Collector](/id/guides/opentelemetry-collector),
+[Logging terstruktur](/id/concepts/structured-logging),
+[Pengambilan aman](/id/guides/safe-capture), [Live tail](/id/guides/live-tail),
+[Integrasi SDK](/id/guides/sdk-ingestion),
+[Verifikasi pengaturan](/id/guides/verify-setup),
+[Gunakan CLI](/id/guides/cli), dan [Hubungkan agen AI dengan MCP](/id/guides/mcp).
+
+Selengkapnya di logbrew.co: [Panduan logging Python](https://logbrew.co/en/guides/python-logging),
+[Panduan logging FastAPI](https://logbrew.co/en/guides/fastapi-logging),
+[Contoh format log terstruktur](https://logbrew.co/en/guides/log-format),
+[Panduan propagasi Trace ID](https://logbrew.co/en/guides/trace-id),
+[Manajemen log di LogBrew](https://logbrew.co/en/logs),
+dan [Harga LogBrew](https://logbrew.co/en/pricing).
+
+</section>
