@@ -1,0 +1,307 @@
+---
+title: "LaunchDarkly 功能标志监控：日志、链路与指标"
+sidebarTitle: "LaunchDarkly"
+description: "通过 @launchdarkly/node-server-sdk 钩子、Relay Proxy v9 原生 OTLP/HTTP 指标与标志变更审计 Webhook，在 LogBrew 中关联生产错误、默认回退与灰度发布，并使用 CLI 和 MCP 快速定位功能标志回归问题。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度且无需绑定银行卡。
+
+借助 `@launchdarkly/node-server-sdk` 钩子、`@logbrew/node` (`0.1.40`)、
+`@logbrew/sdk` (`0.1.60`) 以及 LaunchDarkly Relay Proxy v9 的原生 OTLP/HTTP
+导出，将 LaunchDarkly 功能标志灰度发布与生产日志、聚合问题和链路关联起来。应用钩子
+会将 OpenTelemetry `feature_flag.*` 属性附加到日志与已捕获异常中，Relay Proxy v9
+则直接把各环境连接状态指标发送到 `https://api.logbrew.co`。
+
+| LaunchDarkly 来源 | LogBrew 信号 | 捕获内容 |
+| --- | --- | --- |
+| `Hook.afterEvaluation()` (`@launchdarkly/node-server-sdk`) | 结构化日志 | 记录 `feature_flag.key`、`feature_flag.result.variant`、`feature_flag.result.reason` 和 `feature_flag.provider.name` |
+| `detail.reason.kind` 回退（`ERROR` 或 `CLIENT_NOT_READY`） | 警告日志与告警 | 捕获 SDK 离线状态、无效密钥以及触发默认值的流连接中断 |
+| LaunchDarkly Relay Proxy v9 (`[OpenTelemetry]`) | OTLP/HTTP 指标与日志 | 将代理健康状态与 `environmentStatusMetrics` 直接导出至 `https://api.logbrew.co` |
+| LaunchDarkly 标志变更 Webhook | 审计日志 | 将标志切换、规则调整和紧急开关与生产错误记录在同一时间线 |
+| `createIssueAttributesFromError()` (`@logbrew/sdk`) | 聚合问题 (`handled: true`) | 为已捕获异常附加当前生效的标志变体，按用户队列清晰拆分故障 |
+
+- **避免高 QPS 日志激增：** 仅为受监控的灰度发布、状态变更或回退错误输出独立评估日志；高频路由上将生效标志映射写入父级请求日志和错误的 `metadata`。
+- **在 Relay Proxy v9 使用原生 OTLP：** Relay Proxy v9 已移除旧版 v8 的 Prometheus、Datadog 和 Stackdriver 导出器，改为内置 OpenTelemetry OTLP 导出。
+- **保持跨标志平台的可移植性：** 采用标准的 `feature_flag.*` 属性名称后，即使同时使用 OpenFeature、Flagsmith 或 Unleash，你在 LogBrew 中的查询和告警规则也无需重写。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Node.js 18.19 或更高版本以及 `@launchdarkly/node-server-sdk` v9.3+（支持 `Hook`），如需代理 SDK 流则配合 LaunchDarkly Relay Proxy v9+。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建带有 `server` 接入密钥的 LogBrew 项目。将密钥保存在仅所有者可读的文件或密钥管理服务中，切勿将接入密钥或 `LAUNCHDARKLY_SDK_KEY` 提交到代码仓库。另见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-api --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-api.ingest" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-api.ingest")"
+export LOGBREW_INGEST_KEY="$LOGBREW_SERVER_API_KEY"
+export LOGBREW_SERVICE_NAME="checkout-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="checkout-api@1.0.0"
+export LAUNCHDARKLY_SDK_KEY="<launchdarkly_sdk_key>"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>采集标志评估、审计 Webhook 与 Relay Proxy 指标</h2>
+
+<Steps>
+  <Step title="安装依赖包">
+    将 LaunchDarkly Node.js 服务端 SDK 与 `@logbrew/sdk`、`@logbrew/node` 一同安装：
+
+    ```bash
+    npm install @launchdarkly/node-server-sdk @logbrew/sdk @logbrew/node
+    ```
+  </Step>
+
+  <Step title="接入 LaunchDarkly Hook 与标志变更 Webhook">
+    在 `init()` 中注册自定义 `Hook`，让 `afterEvaluation()` 在灰度标志评估或出现
+    `ERROR`、`CLIENT_NOT_READY` 回退时向 LogBrew 发送 OpenTelemetry `feature_flag.*`
+    字段。切换标签页可将 LaunchDarkly 标志变更 Webhook 作为审计日志记录到同一服务时间线。
+
+    <CodeGroup>
+
+    ```ts src/launchdarkly.ts (SDK Hook)
+    import {
+      init,
+      type EvaluationSeriesContext,
+      type EvaluationSeriesData,
+      type Hook,
+      type LDEvaluationDetail
+    } from "@launchdarkly/node-server-sdk";
+    import { createIssueAttributesFromError } from "@logbrew/sdk";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    export const logbrewClient = createLogBrewNodeClient();
+
+    const watchedFlags = new Set(["checkout-v2", "instant-payouts"]);
+
+    const logbrewFlagHook: Hook = {
+      getMetadata() {
+        return { name: "logbrew-flag-observability" };
+      },
+
+      beforeEvaluation(_hookContext: EvaluationSeriesContext, data: EvaluationSeriesData) {
+        return { ...data, startedAtMs: Date.now() };
+      },
+
+      afterEvaluation(
+        hookContext: EvaluationSeriesContext,
+        data: EvaluationSeriesData,
+        detail: LDEvaluationDetail
+      ) {
+        const reasonKind = detail.reason?.kind ?? "UNKNOWN";
+        const isFallback = reasonKind === "ERROR" || reasonKind === "CLIENT_NOT_READY";
+        if (!isFallback && !watchedFlags.has(hookContext.flagKey)) {
+          return data;
+        }
+
+        const startedAtMs = typeof data.startedAtMs === "number" ? data.startedAtMs : Date.now();
+        logbrewClient.log({
+          message: isFallback ? "LaunchDarkly flag fallback" : "LaunchDarkly flag evaluated",
+          level: isFallback ? "warning" : "info",
+          logger: "launchdarkly.hook",
+          metadata: {
+            "feature_flag.provider.name": "launchdarkly",
+            "feature_flag.key": hookContext.flagKey,
+            "feature_flag.result.variant": String(detail.value),
+            "feature_flag.result.reason": reasonKind,
+            "feature_flag.variation_index": detail.variationIndex ?? -1,
+            "feature_flag.fallback": isFallback,
+            "feature_flag.error_kind": detail.reason?.errorKind ?? "none",
+            durationMs: Date.now() - startedAtMs
+          }
+        });
+
+        return data;
+      }
+    };
+
+    export const ldClient = init(process.env.LAUNCHDARKLY_SDK_KEY ?? "", {
+      hooks: [logbrewFlagHook]
+    });
+
+    export async function captureCheckoutError(
+      error: unknown,
+      activeFlags: Record<string, string>
+    ): Promise<void> {
+      logbrewClient.issue(
+        createIssueAttributesFromError(error, {
+          handled: true,
+          mechanism: "launchdarkly.checkout",
+          metadata: {
+            "feature_flag.provider.name": "launchdarkly",
+            ...activeFlags
+          }
+        })
+      );
+      await logbrewClient.flush();
+    }
+    ```
+
+    ```ts src/ld-webhook.ts (Audit webhook)
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    const logbrewClient = createLogBrewNodeClient();
+
+    interface LaunchDarklyAuditEvent {
+      kind: string;
+      name: string;
+      titleVerb: string;
+      date: number;
+      target?: { resources?: string[] };
+    }
+
+    export async function handleLaunchDarklyWebhook(
+      payload: LaunchDarklyAuditEvent
+    ): Promise<void> {
+      logbrewClient.log({
+        message: "LaunchDarkly flag changed",
+        level: "info",
+        logger: "launchdarkly.webhook",
+        metadata: {
+          "feature_flag.provider.name": "launchdarkly",
+          "feature_flag.audit.kind": payload.kind,
+          "feature_flag.audit.action": payload.titleVerb,
+          "feature_flag.audit.target": payload.name,
+          "feature_flag.audit.resource": payload.target?.resources?.[0] ?? "unknown",
+          "feature_flag.audit.timestamp_ms": payload.date
+        }
+      });
+
+      await logbrewClient.flush();
+    }
+    ```
+
+    </CodeGroup>
+
+    将 `watchedFlags` 限制在当前灰度发布范围内，避免高频读取导致日志量成倍增长，同时
+    仍自动记录每一次 `ERROR` 或 `CLIENT_NOT_READY` 回退。不要在评估元数据中放入用户邮箱
+    或密钥；参见 [安全采集](/zh-Hans/guides/safe-capture)。
+  </Step>
+
+  <Step title="通过 OTLP/HTTP 导出 Relay Proxy v9 指标">
+    在 `ld-relay.conf` 中启用原生 OpenTelemetry，并将标准 `OTEL_EXPORTER_OTLP_*`
+    环境变量指向 `https://api.logbrew.co`。完整端点和请求限制见
+    [OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)。
+
+    <CodeGroup>
+
+    ```toml ld-relay.conf (Relay Proxy v9)
+    [main]
+    port = 8030
+
+    [environment "Production"]
+    sdkKey = "sdk-example-replace-via-env"
+
+    [OpenTelemetry]
+    enabled = true
+    protocol = "http/protobuf"
+    environmentStatusMetrics = true
+    ```
+
+    ```bash relay-otlp.env (Direct OTLP/HTTP)
+    export USE_OTLP="true"
+    export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+    export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+    export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+    export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_INGEST_KEY}"
+    export OTEL_SERVICE_NAME="ld-relay"
+    export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production"
+    ```
+
+    </CodeGroup>
+
+    如果你的 Relay Proxy 集群通过 gRPC (`protocol = "grpc"`) 导出 OTLP，可先发送到本地
+    [OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)，再通过
+    `otlp_http/logbrew` 转发到 LogBrew。
+
+    **检查点：** 调用 `await ldClient.waitForInitialization()` 并评估 `checkout-v2`。
+    带有 `feature_flag.key` 和 `feature_flag.result.variant` 的结构化日志会出现在
+    `checkout-api` 下，回退事件记录为 `warning`，Relay Proxy 状态指标则上报至 `ld-relay`。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 和 MCP 验证 LaunchDarkly 遥测数据</h2>
+
+<Steps>
+  <Step title="通过 CLI 读取标志日志、问题与 Relay Proxy 指标">
+    使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 核对接入状态、标志评估、
+    分组错误和 Relay Proxy 指标：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service checkout-api --since 15m --json
+    logbrew read issues --service checkout-api --since 15m --json
+    logbrew read metrics --service ld-relay --since 15m --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部七项检查，`logbrew read logs` 返回包含
+    `feature_flag.result.variant` 的 `LaunchDarkly flag evaluated` 记录，
+    `logbrew read metrics` 列出 `ld-relay` OTLP 指标序列。
+  </Step>
+
+  <Step title="借助 MCP 与告警定位标志回归">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp`，即可调用全部 40 个托管 MCP 工具
+    （28 个只读、9 个写入、3 个破坏性操作），包括 `logs_list`、`issues_investigate`、
+    `traces_list` 和 `metrics_list`：
+
+    ```text
+    In my production LogBrew project, compare error issues and logs for checkout-api over the last 60 minutes by feature_flag.key and feature_flag.result.variant. Check whether any LaunchDarkly flag changed audit log or feature_flag.fallback spike preceded the error increase, and inspect ld-relay metrics for stream disconnects. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 限制参见 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。当回退
+    警告激增或 `ld-relay` 静默中断时，可在 [告警](/zh-Hans/guides/alerting) 与
+    [Webhooks](/zh-Hans/reference/webhooks) 中为 `warning` 日志配置 `event_count`
+    规则或 `quiet_period` 规则，向 Slack、Discord、Teams、邮件或签名 Webhook 发送通知。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| `afterEvaluation` 钩子从未执行 | 应用使用的 `@launchdarkly/node-server-sdk` 低于 v9.3，或在 `init()` 中遗漏了 `hooks`。 | 将 `@launchdarkly/node-server-sdk` 升级至 v9.3+，并在 `init()` 中传入 `hooks: [logbrewFlagHook]`。 |
+| `feature_flag.result.reason` 一直为 `CLIENT_NOT_READY` 或 `ERROR` | 代码在 `waitForInitialization()` 完成前就读取了标志，或 SDK 密钥与 Relay Proxy 流连接失败。 | 启动时等待 `ldClient.waitForInitialization()`，并检查 `feature_flag.error_kind` 和 `ld-relay` 状态指标。 |
+| Relay Proxy v9 拒绝旧版 `[Prometheus]` 配置 | Relay Proxy v9 已移除旧版 Prometheus、Datadog 和 Stackdriver 导出器。 | 将 `[Prometheus]` 替换为 `[OpenTelemetry]`（`enabled = true`、`protocol = "http/protobuf"`），并通过 OTLP/HTTP 导出至 LogBrew。 |
+| Relay Proxy 的 OTLP 导出返回 HTTP `401` 或 `415` | `x-logbrew-key` 缺失或无效，或 OTLP 压缩方式不是 `gzip`。 | 使用有效的 `server` 密钥设置 `OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_INGEST_KEY}"` 和 `OTEL_EXPORTER_OTLP_COMPRESSION="gzip"`。 |
+| 高 QPS 服务在灰度发布期间日志量异常上升 | 每次标志读取都发送了独立日志，而不是仅记录受监控的灰度和回退事件。 | 将独立日志限定在 `watchedFlags` 与 `isFallback`，并把生效变体附加到父级请求日志和问题中。 |
+| 标志切换时间与生产错误激增对不上 | LaunchDarkly 审计 Webhook 未转发到 LogBrew，或不同处理程序间的 `LOGBREW_SERVICE_NAME` 不一致。 | 通过 `handleLaunchDarklyWebhook()` 将 LaunchDarkly 标志变更 Webhook 路由至同一项目和环境。 |
+
+相关文档：[Node.js 日志](/zh-Hans/guides/node-logging)、
+[Express 日志](/zh-Hans/guides/express-logging)、
+[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[告警](/zh-Hans/guides/alerting)、
+[Webhooks](/zh-Hans/reference/webhooks)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[管理问题](/zh-Hans/guides/issue-workflow)、
+[排查问题](/zh-Hans/guides/investigate-an-issue)、
+[使用 CLI](/zh-Hans/guides/cli) 和
+[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[告警指南](https://logbrew.co/en/guides/alerting)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[如何修复生产环境错误](https://logbrew.co/en/how-to-fix-errors)、
+[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
