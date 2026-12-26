@@ -1,0 +1,504 @@
+---
+title: "PyMongo 慢查询、连接池指标与错误日志监控"
+sidebarTitle: "PyMongo"
+description: "使用 LogBrew 与 logbrew-sdk 监控 PyMongo CommandListener 慢命令和 ConnectionPoolListener 连接池压力，脱敏 MongoDB 过滤条件与 E11000 PII，记录 OperationFailure 问题，并通过 CLI 或托管 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度，无需绑定银行卡。
+
+Python 服务通常使用 `pymongo`（`4.20.3`）的 `MongoClient` 或 `AsyncMongoClient` 访问 [MongoDB](/zh-Hans/guides/mongodb)。在生产环境中，缓慢的集合扫描、连接池等待超时以及故障切换时的连接池清空往往直到请求超时才会暴露，而直接打印命令又会把原始查询条件、写入文档或 `DuplicateKey` 字段值泄露到日志里。本指南结合 `logbrew-sdk`（`0.1.38`）接入 `pymongo.monitoring.CommandListener`、`pymongo.monitoring.ConnectionPoolListener`、`database_operation_with_logbrew_span()` 和 `create_issue_attributes_from_exception()`，在不泄露任何文档 PII 的前提下将慢命令、连接池饱和指标和结构化错误发送至 LogBrew。
+
+| PyMongo 信号 | 推荐方式 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 慢速与失败的 MongoDB 命令 | 调用 `client.log()` 的自定义 `CommandListener` | `logs` | 白名单内的 `command_name`、`db_name`、`collection`、`duration_ms`、数值 `code`、`codeName` 与当前 `traceId`，不含原始过滤条件 |
+| 连接池压力 | 调用 `client.log()` 与 `client.metric()` 的自定义 `ConnectionPoolListener` | `logs`、`metrics` | 缓慢获取连接、`pymongo.pool.in_use` 仪表指标、`timeout` 或 `connectionError` 获取失败以及 `pool_cleared` 故障切换 |
+| 请求级数据库 Span 与错误 | `database_operation_with_logbrew_span()` 或 `async_database_operation_with_logbrew_span()` 配合 `client.issue()` | `traces`、`issues` | 关联至 [FastAPI](/zh-Hans/guides/fastapi) 请求的子 `mongodb` Span 以及已脱敏的 `OperationFailure` 问题 |
+| 测试中的零 PII 验证 | 在 pytest 中结合 `RecordingTransport.always_accept()` 与 `client.preview_json()` | 本地测试 | 证明测试过滤条件中的邮箱、令牌以及 `E11000` `errmsg` 文本绝不会进入待发送批次 |
+
+- **对命令启用白名单并只记录元数据，绝不记录 `event.command` 原始载荷。** 仅保留 `database_name`、目标集合名、`command_name` 与 `duration_micros`，让查询过滤条件、写入文档和认证信息远离遥测数据。
+- **使用 `code` 和 `codeName` 归类 `CommandFailedEvent` 与 `OperationFailure`，不要记录原始 `errmsg`。** MongoDB 的 `E11000` 唯一键冲突消息可能回显冲突的邮箱或键值，应只记录数值 `code`、`codeName` 与 `errorLabels`。
+- **完整实现 `ConnectionPoolListener` 的全部方法，并正确关闭两个客户端。** 缺少回调方法会在 PyMongo 中产生 `NotImplementedError` 警告；跳过 `client.shutdown()` 则会在进程退出时丢失最后一批数据。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Python `3.11` 或更高版本（`pymongo` `4.20.3` 要求 Python `3.11+`；`logbrew-sdk` `0.1.38` 支持 Python `3.10+`）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 密钥同样可用于 SDK 上报，而 `read` 密钥仅支持查询。参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 与 `MONGODB_URI` 存放在密钥管理器或仅所有者可读的 `0600` 文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create commerce-api \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/commerce-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/commerce-api.server")"
+export MONGODB_URI="mongodb://app:replace_me@127.0.0.1:27017/commerce?authSource=admin"
+```
+
+安装 PyMongo 和 LogBrew Python SDK：
+
+```bash
+python3 -m pip install "pymongo>=4.20,<5" "logbrew-sdk>=0.1.38,<0.2"
+```
+
+省略 `api_key` 时，`LogBrewClient.create()` 会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 CommandListener 与 ConnectionPoolListener</h2>
+
+通过 `event_listeners` 将 `LogBrewCommandListener` 和 `LogBrewPoolListener` 传给 `MongoClient` 或 `AsyncMongoClient`。由于 `LogBrewClient` 会自动把当前活动的 `use_logbrew_trace()` 上下文合并到每条事件中，在 `database_operation_with_logbrew_span()` 或 [FastAPI](/zh-Hans/guides/fastapi) 中间件内发出的日志都会自动继承 `traceId` 和 `spanId`。
+
+<Steps>
+  <Step title="添加无 PII 的命令、连接池与 FastAPI 埋点">
+    将 `pymongo_observability.py` 与 `mongo_client.py`（同步服务）或 `fastapi_mongo.py`（结合 `logbrew-fastapi` 的异步 `AsyncMongoClient` 服务）保存在一起。`LogBrewCommandListener` 仅在有界映射表（`4096` 条上限）中跟踪白名单 CRUD 命令，超过阈值时输出 `pymongo.command.slow` 警告，并仅使用 `code`、`codeName` 与 `errorLabels` 记录 `pymongo.command.failed`。`LogBrewPoolListener` 完整实现 `ConnectionPoolListener` 的全部 11 个回调，记录连接获取饱和与故障切换清空事件。
+
+    <CodeGroup>
+
+    ```python pymongo_observability.py
+    from datetime import datetime, timezone
+    import threading
+    from typing import Any
+    from uuid import uuid4
+
+    from pymongo import monitoring
+    from pymongo.errors import OperationFailure, PyMongoError
+    from logbrew_sdk import LogBrewClient, create_issue_attributes_from_exception
+
+    ALLOWED_COMMANDS = frozenset({
+        "aggregate", "bulkWrite", "count", "delete", "distinct",
+        "find", "findAndModify", "getMore", "insert", "update",
+    })
+    MAX_INFLIGHT = 4096
+
+    def utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def extract_collection(command_name: str, command: Any) -> str:
+        if not hasattr(command, "get"):
+            return "unknown"
+        target = command.get("collection") if command_name == "getMore" else command.get(command_name)
+        return target if isinstance(target, str) and target else "unknown"
+
+    class LogBrewCommandListener(monitoring.CommandListener):
+        def __init__(self, client: LogBrewClient, *, slow_ms: float = 100.0) -> None:
+            self._client, self._slow_ms = client, slow_ms
+            self._lock, self._inflight = threading.Lock(), {}
+
+        def started(self, event: monitoring.CommandStartedEvent) -> None:
+            if event.command_name not in ALLOWED_COMMANDS:
+                return
+            collection = extract_collection(event.command_name, event.command)
+            with self._lock:
+                if len(self._inflight) >= MAX_INFLIGHT:
+                    self._inflight.pop(next(iter(self._inflight)))
+                self._inflight[event.request_id] = (event.database_name, collection)
+
+        def succeeded(self, event: monitoring.CommandSucceededEvent) -> None:
+            with self._lock:
+                meta = self._inflight.pop(event.request_id, None)
+            if meta is None:
+                return
+            duration_ms = round(event.duration_micros / 1000.0, 2)
+            if duration_ms < self._slow_ms:
+                return
+            db_name, collection = meta
+            host, port = event.connection_id
+            self._client.log(f"evt_pymongo_slow_{uuid4().hex}", utc_now(), {
+                "level": "warning", "message": "pymongo.command.slow", "logger": "pymongo.observability",
+                "metadata": {
+                    "db_system": "mongodb", "db_name": db_name, "collection": collection,
+                    "command_name": event.command_name, "duration_ms": duration_ms,
+                    "server_host": host, "server_port": port,
+                },
+            })
+
+        def failed(self, event: monitoring.CommandFailedEvent) -> None:
+            with self._lock:
+                meta = self._inflight.pop(event.request_id, None)
+            if event.command_name not in ALLOWED_COMMANDS:
+                return
+            db_name, collection = meta or (event.database_name, "unknown")
+            failure = event.failure if isinstance(event.failure, dict) else {}
+            host, port = event.connection_id
+            md: dict[str, str | int | float | bool] = {
+                "db_system": "mongodb", "db_name": db_name, "collection": collection,
+                "command_name": event.command_name, "duration_ms": round(event.duration_micros / 1000.0, 2),
+                "server_host": host, "server_port": port,
+            }
+            if isinstance(failure.get("code"), int):
+                md["error_code"] = failure["code"]
+            if isinstance(failure.get("codeName"), str) and failure["codeName"]:
+                md["code_name"] = failure["codeName"]
+            if isinstance(failure.get("errorLabels"), list) and failure["errorLabels"]:
+                md["error_labels"] = ",".join(str(x) for x in failure["errorLabels"][:5])
+            self._client.log(f"evt_pymongo_fail_{uuid4().hex}", utc_now(), {
+                "level": "error", "message": "pymongo.command.failed",
+                "logger": "pymongo.observability", "metadata": md,
+            })
+
+    class LogBrewPoolListener(monitoring.ConnectionPoolListener):
+        def __init__(self, client: LogBrewClient, *, slow_checkout_ms: float = 50.0) -> None:
+            self._client, self._slow_checkout_ms = client, slow_checkout_ms
+            self._lock, self._in_use = threading.Lock(), {}
+
+        def pool_created(self, event: monitoring.PoolCreatedEvent) -> None:
+            with self._lock:
+                self._in_use.setdefault(event.address, 0)
+
+        def pool_ready(self, event: monitoring.PoolReadyEvent) -> None:
+            return
+
+        def pool_cleared(self, event: monitoring.PoolClearedEvent) -> None:
+            with self._lock:
+                self._in_use[event.address] = 0
+            host, port = event.address
+            self._client.log(f"evt_pymongo_cleared_{uuid4().hex}", utc_now(), {
+                "level": "warning", "message": "pymongo.pool.cleared", "logger": "pymongo.pool",
+                "metadata": {"db_system": "mongodb", "server_host": host, "server_port": port,
+                             "interrupt_connections": bool(event.interrupt_connections)},
+            })
+            self._client.metric(f"evt_pymongo_cleared_m_{uuid4().hex}", utc_now(), {
+                "name": "pymongo.pool.cleared", "kind": "counter", "temporality": "delta",
+                "value": 1.0, "unit": "1", "metadata": {"server_host": host, "server_port": port},
+            })
+
+        def pool_closed(self, event: monitoring.PoolClosedEvent) -> None:
+            with self._lock:
+                self._in_use.pop(event.address, None)
+
+        def connection_created(self, event: monitoring.ConnectionCreatedEvent) -> None:
+            return
+
+        def connection_ready(self, event: monitoring.ConnectionReadyEvent) -> None:
+            return
+
+        def connection_closed(self, event: monitoring.ConnectionClosedEvent) -> None:
+            if event.reason != monitoring.ConnectionClosedReason.ERROR:
+                return
+            host, port = event.address
+            self._client.log(f"evt_pymongo_closed_{uuid4().hex}", utc_now(), {
+                "level": "warning", "message": "pymongo.pool.connection_closed_error", "logger": "pymongo.pool",
+                "metadata": {"server_host": host, "server_port": port, "reason": event.reason},
+            })
+
+        def connection_check_out_started(self, event: monitoring.ConnectionCheckOutStartedEvent) -> None:
+            return
+
+        def connection_checked_out(self, event: monitoring.ConnectionCheckedOutEvent) -> None:
+            with self._lock:
+                in_use = self._in_use.get(event.address, 0) + 1
+                self._in_use[event.address] = in_use
+            checkout_ms = round((event.duration or 0.0) * 1000.0, 2)
+            if checkout_ms < self._slow_checkout_ms:
+                return
+            host, port = event.address
+            self._client.log(f"evt_pymongo_slow_out_{uuid4().hex}", utc_now(), {
+                "level": "warning", "message": "pymongo.pool.checkout_slow", "logger": "pymongo.pool",
+                "metadata": {"server_host": host, "server_port": port, "checkout_ms": checkout_ms, "in_use": in_use},
+            })
+            self._client.metric(f"evt_pymongo_in_use_{uuid4().hex}", utc_now(), {
+                "name": "pymongo.pool.in_use", "kind": "gauge", "temporality": "instant",
+                "value": float(in_use), "unit": "1", "metadata": {"server_host": host, "server_port": port},
+            })
+
+        def connection_checked_in(self, event: monitoring.ConnectionCheckedInEvent) -> None:
+            with self._lock:
+                self._in_use[event.address] = max(0, self._in_use.get(event.address, 0) - 1)
+
+        def connection_check_out_failed(self, event: monitoring.ConnectionCheckOutFailedEvent) -> None:
+            host, port = event.address
+            wait_ms = round((event.duration or 0.0) * 1000.0, 2)
+            self._client.log(f"evt_pymongo_out_fail_{uuid4().hex}", utc_now(), {
+                "level": "error", "message": "pymongo.pool.checkout_failed", "logger": "pymongo.pool",
+                "metadata": {"server_host": host, "server_port": port, "reason": event.reason, "wait_ms": wait_ms},
+            })
+            self._client.metric(f"evt_pymongo_out_fail_m_{uuid4().hex}", utc_now(), {
+                "name": "pymongo.pool.checkout_failed", "kind": "counter", "temporality": "delta",
+                "value": 1.0, "unit": "1",
+                "metadata": {"server_host": host, "server_port": port, "reason": event.reason},
+            })
+
+    def capture_pymongo_error(
+        client: LogBrewClient, err: PyMongoError, *, db_name: str, collection: str, operation: str,
+    ) -> None:
+        md: dict[str, str | int | float | bool] = {
+            "db_system": "mongodb", "db_name": db_name, "collection": collection,
+            "operation": operation, "error_type": type(err).__name__,
+        }
+        code_name = type(err).__name__
+        if isinstance(err, OperationFailure):
+            if isinstance(err.code, int):
+                md["error_code"] = err.code
+            details = err.details if isinstance(err.details, dict) else {}
+            if isinstance(details.get("codeName"), str):
+                code_name = details["codeName"]
+                md["code_name"] = code_name
+        client.issue(
+            f"evt_pymongo_issue_{uuid4().hex}", utc_now(),
+            create_issue_attributes_from_exception(
+                err, title=f"PyMongo {code_name} on {db_name}.{collection}",
+                message=f"PyMongo {operation} failed with {code_name}",
+                mechanism="pymongo.command", metadata=md,
+            ),
+        )
+    ```
+
+    ```python mongo_client.py
+    import os
+    from uuid import uuid4
+
+    from pymongo import MongoClient
+    from pymongo.errors import PyMongoError
+    from logbrew_sdk import HttpTransport, LogBrewClient, database_operation_with_logbrew_span
+    from pymongo_observability import LogBrewCommandListener, LogBrewPoolListener, capture_pymongo_error
+
+    lb_client = LogBrewClient.create(transport=HttpTransport())
+    mongo_client: MongoClient = MongoClient(
+        os.environ["MONGODB_URI"],
+        event_listeners=[
+            LogBrewCommandListener(lb_client, slow_ms=100.0),
+            LogBrewPoolListener(lb_client, slow_checkout_ms=50.0),
+        ],
+        maxPoolSize=50,
+        waitQueueTimeoutMS=5000,
+        serverSelectionTimeoutMS=5000,
+    )
+
+    def list_recent_orders(account_id: str) -> list[dict]:
+        orders = mongo_client["commerce"]["orders"]
+        try:
+            return database_operation_with_logbrew_span(
+                "find orders",
+                client=lb_client,
+                event_id=f"evt_pymongo_span_{uuid4().hex}",
+                system="mongodb",
+                db_name="commerce",
+                statement_template="find orders",
+                row_count_from_result=len,
+                metadata={"collection": "orders"},
+                operation=lambda: list(orders.find({"account_id": account_id}).limit(50)),
+            )
+        except PyMongoError as exc:
+            capture_pymongo_error(lb_client, exc, db_name="commerce", collection="orders", operation="find")
+            raise
+
+    if __name__ == "__main__":
+        try:
+            list_recent_orders("acct_demo_01")
+        finally:
+            mongo_client.close()
+            lb_client.shutdown()
+    ```
+
+    ```python fastapi_mongo.py
+    from contextlib import asynccontextmanager
+    import os
+    from uuid import uuid4
+
+    from fastapi import FastAPI
+    from pymongo import AsyncMongoClient
+    from pymongo.errors import PyMongoError
+    from logbrew_fastapi import init_logbrew
+    from logbrew_sdk import async_database_operation_with_logbrew_span
+    from pymongo_observability import LogBrewCommandListener, LogBrewPoolListener, capture_pymongo_error
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.mongo = AsyncMongoClient(
+            os.environ["MONGODB_URI"],
+            event_listeners=[
+                LogBrewCommandListener(logbrew.client, slow_ms=100.0),
+                LogBrewPoolListener(logbrew.client, slow_checkout_ms=50.0),
+            ],
+            maxPoolSize=50,
+            waitQueueTimeoutMS=5000,
+            serverSelectionTimeoutMS=5000,
+        )
+        try:
+            yield
+        finally:
+            await app.state.mongo.close()
+
+    app = FastAPI(lifespan=lifespan)
+    logbrew = init_logbrew(app, service_name="commerce-api", capture_request_metrics=True)
+
+    @app.get("/accounts/{account_id}/orders")
+    async def get_orders(account_id: str) -> dict[str, int]:
+        orders = app.state.mongo["commerce"]["orders"]
+        try:
+            rows = await async_database_operation_with_logbrew_span(
+                "find orders",
+                client=logbrew.client,
+                event_id=f"evt_pymongo_async_{uuid4().hex}",
+                system="mongodb",
+                db_name="commerce",
+                statement_template="find orders",
+                row_count_from_result=len,
+                metadata={"collection": "orders"},
+                operation=lambda: orders.find({"account_id": account_id}).to_list(length=50),
+            )
+            return {"count": len(rows)}
+        except PyMongoError as exc:
+            capture_pymongo_error(logbrew.client, exc, db_name="commerce", collection="orders", operation="find")
+            raise
+    ```
+
+    </CodeGroup>
+
+    PyMongo 会在调用线程上同步分发监听器回调，因此回调内只做内存操作，避免发起网络请求。在 FastAPI 应用中，请在自定义 Starlette 中间件之后注册 `init_logbrew()`，确保每条 `AsyncMongoClient` 命令日志和 Span 都能继承当前请求的 `traceId`。
+  </Step>
+
+  <Step title="使用 RecordingTransport 与 preview_json 离线验证脱敏效果">
+    上线前运行离线单元测试，验证模拟查询过滤条件、令牌和唯一键冲突报错文本绝不会进入待发送批次。
+
+    ```python test_pymongo_observability.py
+    from datetime import timedelta
+
+    from pymongo import monitoring
+    from pymongo.errors import OperationFailure
+    from logbrew_sdk import LogBrewClient, RecordingTransport, create_logbrew_trace_context, use_logbrew_trace
+    from pymongo_observability import LogBrewCommandListener, LogBrewPoolListener, capture_pymongo_error
+
+    def test_pymongo_listeners_redact_filters_and_errmsg() -> None:
+        transport = RecordingTransport.always_accept()
+        client = LogBrewClient.create(api_key="lbw_ingest_test_placeholder", transport=transport, automatic_delivery=False)
+        cmd, pool = LogBrewCommandListener(client, slow_ms=100.0), LogBrewPoolListener(client, slow_checkout_ms=50.0)
+        trace = create_logbrew_trace_context()
+        with use_logbrew_trace(trace):
+            cmd.started(monitoring.CommandStartedEvent(
+                command={"find": "orders", "filter": {"email": "alice@example.com", "token": "tok_secret_123"}},
+                database_name="commerce", request_id=101, connection_id=("mongo-primary.internal", 27017), operation_id=1,
+            ))
+            cmd.succeeded(monitoring.CommandSucceededEvent(
+                duration=timedelta(milliseconds=145), reply={"ok": 1.0}, command_name="find",
+                request_id=101, connection_id=("mongo-primary.internal", 27017), operation_id=1, database_name="commerce",
+            ))
+            pool.connection_check_out_failed(monitoring.ConnectionCheckOutFailedEvent(
+                ("mongo-primary.internal", 27017), monitoring.ConnectionCheckOutFailedReason.TIMEOUT, 5.0,
+            ))
+            capture_pymongo_error(
+                client,
+                OperationFailure('E11000 duplicate key error dup key: { email: "alice@example.com" }',
+                                 code=11000, details={"code": 11000, "codeName": "DuplicateKey"}),
+                db_name="commerce", collection="users", operation="insert_one",
+            )
+        preview = client.preview_json()
+        assert "pymongo.command.slow" in preview and "pymongo.pool.checkout_failed" in preview
+        assert trace.trace_id in preview
+        assert "alice@example.com" not in preview and "tok_secret_123" not in preview
+        assert client.shutdown().status_code == 202 and len(transport.sent_bodies) == 1
+    ```
+
+    使用 `pytest` 运行测试：
+
+    ```bash
+    pytest test_pymongo_observability.py
+    ```
+
+    **检查点：** `pytest` 在 `0` 次网络调用下离线通过，确认 `alice@example.com` 和 `tok_secret_123` 不会出现在 `client.preview_json()` 中。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>保持 MongoDB 遥测安全且有界</h2>
+
+| 风险 | 为何损害隐私或存储 | 安全规则 |
+| --- | --- | --- |
+| 记录 `event.command` 或 `event.reply` | 将用户邮箱、令牌及完整 BSON 文档复制到日志中 | 仅从显式白名单提取 `command_name`、`database_name` 和集合名称字符串。 |
+| 记录 `event.failure["errmsg"]` 或原始 `str(err)` | `E11000` 唯一键冲突消息可能回显冲突字段值 | 只记录数值 `code`、`codeName` 和 `errorLabels`，并向 `create_issue_attributes_from_exception()` 传入静态 `message`。 |
+| 记录认证或管理命令 | 暴露 SASL 握手或用户管理操作 | 将 `ALLOWED_COMMANDS` 限制为应用 CRUD 命令，排除 `authenticate`、`saslStart`、`saslContinue`、`createUser` 和 `updateUser`。 |
+| 每条命令上报指标或给 `request_id` 打标签 | 在高吞吐集合上产生无界指标基数 | 仅为慢命令或失败命令输出日志，指标标签仅保留 `server_host`、`server_port` 和 `reason`。 |
+| 无界 `_inflight` 字典 | 网络中断可能在内存中留下孤立的 `request_id` 条目 | 将 `_inflight` 限制为 `4096` 条，满时淘汰最早条目。 |
+
+LogBrew 服务端也会对常见密钥模式和敏感元数据键进行脱敏。参见 [安全采集](/zh-Hans/guides/safe-capture) 和 [结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、实时日志和 MCP 验证数据到达</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、身份认证、项目权限和上报就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="查看 PyMongo 慢命令日志、连接池指标、追踪与问题">
+    查询 `pymongo.command` 日志、检查连接池指标、阅读关联请求追踪，或使用 [实时日志](/zh-Hans/guides/live-tail) 实时跟踪错误：
+
+    ```bash
+    logbrew read logs --service commerce-api --search "pymongo.command" --since 15m --json
+    logbrew read metrics --name pymongo.pool.checkout_failed --since 15m --json
+    logbrew read traces --service commerce-api --since 15m --json
+    logbrew read issues --service commerce-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回包含 `collection` 和 `code_name` 的 `pymongo.command.slow` 与 `pymongo.command.failed` 日志，`logbrew read metrics` 返回 `pymongo.pool.checkout_failed` 或 `pymongo.pool.in_use`，`logbrew read traces` 显示关联到 HTTP 请求的 `mongodb` Span。
+  </Step>
+
+  <Step title="通过托管 MCP 排查慢命令与连接池超时">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入和 3 个破坏性操作）。入口工具（`projects_list`、`issues_list` 和 `issues_investigate`）即时加载，`logs_list`、`traces_list` 和 `metrics_list` 按需加载：
+
+    ```text
+    In my commerce-api LogBrew project, group pymongo.command.slow and pymongo.command.failed logs from the last 24 hours by collection, command_name, and code_name, compare timestamps against pymongo.pool.checkout_failed and pymongo.pool.cleared spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    有关 OAuth 配置和只读 URL 权限范围，请参见 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| `CommandListener` 或 `ConnectionPoolListener` 从不触发 | 在创建 `MongoClient()` 之后才调用 `monitoring.register()`。 | 通过 `MongoClient(..., event_listeners=[...])` 直接传入监听器，或在创建客户端之前调用 `monitoring.register()`。 |
+| PyMongo 在连接池回调中记录 `NotImplementedError` | 自定义 `ConnectionPoolListener` 子类遗漏了 11 个必需方法之一。 | 实现所有连接池和连接生命周期方法，不使用的回调直接 `return`。 |
+| MongoDB 错误日志中出现原始邮箱或令牌 | 代码记录了 `event.command`、`event.reply` 或原始 `event.failure["errmsg"]`。 | 只记录白名单中的 `command_name`、`collection`、`code`、`codeName` 与 `errorLabels`，并用 `client.preview_json()` 验证。 |
+| `pymongo.command.slow` 日志缺少 `traceId` | 命令运行在 `use_logbrew_trace()` 或 `init_logbrew()` 中间件之外，或运行在未复制追踪上下文的工作线程中。 | 用 `database_operation_with_logbrew_span()` 包裹数据库调用，并在其他 Starlette 中间件之后调用 `init_logbrew()`。 |
+| `pymongo.pool.checkout_failed` 因 `reason: timeout` 上升 | 无索引查询或未关闭游标占满了 `maxPoolSize`。 | 使用 `with` 或 `to_list()` 关闭游标，为慢集合添加索引，并调整 `maxPoolSize` 和 `waitQueueTimeoutMS`。 |
+| 部署或停止时丢失最后一批日志或连接池指标 | 后台发送线程尚未刷新队列，进程就已退出。 | 在 `finally` 或 ASGI `lifespan` 关闭阶段关闭 `MongoClient` 或 `AsyncMongoClient`，并调用 `lb_client.shutdown()`。 |
+
+相关文档：[MongoDB](/zh-Hans/guides/mongodb)、
+[Python 日志](/zh-Hans/guides/python-logging)、[FastAPI](/zh-Hans/guides/fastapi)、
+[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[Pydantic](/zh-Hans/guides/pydantic)、
+[将 Python 日志发送到 LogBrew](/zh-Hans/guides/send-python-logs)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[结构化日志](/zh-Hans/concepts/structured-logging)、
+[告警](/zh-Hans/guides/alerting)、[实时日志](/zh-Hans/guides/live-tail)、
+[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、
+[SDK 集成](/zh-Hans/guides/sdk-ingestion)、
+[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli)
+与 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[Python 日志记录指南](https://logbrew.co/en/guides/python-logging)、
+[FastAPI 日志记录指南](https://logbrew.co/en/guides/fastapi-logging)、
+[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)、
+[LogBrew 日志管理](https://logbrew.co/en/logs)
+与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
