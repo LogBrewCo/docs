@@ -1,0 +1,348 @@
+---
+title: "CoreDNSとBINDのDNS監視とログをOTLP/HTTPで送信"
+sidebarTitle: "DNS監視"
+description: "OpenTelemetry CollectorでCoreDNSとBINDのDNSクエリ遅延、NXDOMAINやSERVFAILの急増、キャッシュヒット率、フィルタ済みDNSクエリログを収集し、OTLP/HTTPでLogBrewへ送信してCLIやホスト型MCPから障害原因を特定する手順です。"
+---
+
+<section>
+
+LogBrewは開発者とAIコーディングエージェント向けのオブザーバビリティプラットフォームで、
+カード登録不要の充実した無料枠を備えています。
+
+DNS解決の失敗や上流リゾルバーの遅延は依存するすべてのサービスを停止させますが、
+アプリケーションログには汎用的なHTTPやデータベースのタイムアウトとしてしか表れないことが
+よくあります。CoreDNSは`metrics`プラグインでポート`9153`（`/metrics`）にPrometheusカウンタ、
+応答コード、キャッシュヒット率、遅延ヒストグラムを公開し、`log`プラグインで構造化エラーログを
+出力します。BIND 9は`/var/log/named/queries.log`にクエリログを書き出し、`bind_exporter`経由で
+ポート`9119`（`/metrics`）にリゾルバーメトリクスを公開します。
+
+本ガイドでは[OpenTelemetry Collector Contrib](/ja/guides/opentelemetry-collector)（`0.167.0`）で
+CoreDNSとBINDのメトリクスをスクレイプし、フィルタ済みDNSクエリログを取得して、`gzip`圧縮した
+OTLP/HTTPバッチをLogBrew（`POST https://api.logbrew.co/v1/metrics`および
+`POST https://api.logbrew.co/v1/logs`）へ送信します。LogBrew SDKは不要です。取り込み後は、
+DNS応答コード、キャッシュ比率、リゾルバーエラーがアプリケーションログ・トレース・課題と並んで
+保存されるため、エンジニアやAIコーディングエージェントが[LogBrew CLI](/ja/reference/cli)または
+`https://logbrew.co/mcp`のホスト型[LogBrew MCPサーバー](/ja/guides/mcp)から`SERVFAIL`や`NXDOMAIN`の
+急増を診断できます。
+
+| CoreDNSメトリクス | 種別 | 意味 |
+| --- | --- | --- |
+| `coredns_dns_requests_total` | Counter | `server`、`zone`、`proto`、`family`、`type`別の受信DNSリクエスト数 |
+| `coredns_dns_responses_total` | Counter | `rcode`（`NOERROR`、`NXDOMAIN`、`SERVFAIL`、`REFUSED`）別のDNS応答数 |
+| `coredns_dns_request_duration_seconds` | Histogram | LogBrewに`.count`と`.sum`の系列として保存されるエンドツーエンドDNS遅延 |
+| `coredns_cache_hits_total` | Counter | CoreDNSキャッシュから直接応答したクエリ数（`type`は`success`または`denial`） |
+| `coredns_cache_misses_total` | Counter | CoreDNSキャッシュを外れて上流リゾルバーへ到達したクエリ数 |
+| `coredns_forward_responses_total` | Counter | 転送先`to`と`rcode`別に集計した上流フォワーダー応答数 |
+
+- **メトリクスは100%保持し生のクエリログを絞る:** `/metrics`上のCoreDNSまたは`bind_exporter`カウンタをすべてスクレイプしつつ、Collector側で通常の`NOERROR`ヒットを除外し、`SERVFAIL`・`REFUSED`・`NXDOMAIN`のエラーログだけを残します。
+- **Kubernetesの`ndots:5`検索ストームを早期検知する:** Pod既定の`/etc/resolv.conf`は外部ホスト名にもクラスター検索サフィックスを付与して`NXDOMAIN`を増やすため、`coredns_dns_responses_total`を`rcode`別に集計して増幅を把握します。
+- **上限を守ったOTLP/HTTP送信:** 各Collectorパイプラインの先頭に`memory_limiter`を配置し、`x-logbrew-key`、`retry_on_failure`、`sending_queue.batch`付きで`gzip`バッチを送信します（`zstd`は使用せず、解凍後4 MiB未満・1リクエストあたり16,384ポイント以下に維持します）。
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+- クラスターでCoreDNS（`v1.11`以降）が`prometheus :9153`プラグイン付きで稼働していること、またはBIND 9が`/var/log/named/queries.log`へクエリログを出力し`bind_exporter`がポート`9119`で待機していることを確認します。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと`server`取り込みキー（`lbw_ingest_...`）を作成します。OTLP取り込みには`sdk`キーや`cli`キーも使えますが、`read`キーは読み取り専用です。[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds)を参照してください。
+- `LOGBREW_INGEST_KEY`はユーザー所有の`0600`ファイル、シークレットマネージャー、またはKubernetesの`Secret`に保管します。取り込みキーをソース管理にコミットしないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create dns-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/dns-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/dns-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>OTLP/HTTPでDNSメトリクスとクエリログを収集</h2>
+
+CoreDNSまたはBIND 9のPrometheus公開とエラーログ出力を確認し、OpenTelemetry
+Collector Contrib `0.167.0`をデプロイして`gzip`圧縮のOTLP/HTTPバッチを
+`https://api.logbrew.co`へ送信します。
+
+<Steps>
+  <Step title="DNSメトリクスとエラーログ出力を確認">
+    CoreDNSの`Corefile`で`prometheus :9153`とエラー・拒否クラス（`SERVFAIL`、
+    `REFUSED`、`NXDOMAIN`）のログ出力を有効にするか、BIND 9で
+    `/var/log/named/queries.log`へクエリログを出力するよう設定します。
+
+    <CodeGroup>
+
+    ```text Corefile
+    .:53 {
+        errors
+        health {
+            lameduck 5s
+        }
+        ready
+        kubernetes cluster.local in-addr.arpa ip6.arpa {
+            pods insecure
+            fallthrough in-addr.arpa ip6.arpa
+            ttl 30
+        }
+        prometheus :9153
+        forward . /etc/resolv.conf {
+            max_concurrent 1000
+        }
+        cache 30
+        log . {
+            class error denial
+        }
+        loop
+        reload
+        loadbalance
+    }
+    ```
+
+    ```text named-logging.conf
+    logging {
+        channel queries_file {
+            file "/var/log/named/queries.log" versions 5 size 50m;
+            severity info;
+            print-time iso8601-utc;
+            print-severity yes;
+            print-category yes;
+        };
+        category queries { queries_file; };
+        category query-errors { queries_file; };
+    };
+    ```
+
+    </CodeGroup>
+
+    読み取り専用の`dig`クエリを実行し、CoreDNSがポート`9153`でPrometheus系列を
+    公開していることを確認します。
+
+    ```bash
+    dig +noall +answer +stats api.example.com A
+    kubectl -n kube-system port-forward svc/kube-dns 9153:9153 &
+    PF_PID=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:9153/metrics \
+      | grep -E "^coredns_(dns_requests|dns_responses|cache_hits|forward_responses)_total" \
+      | head -n 12
+    kill "$PF_PID"
+    ```
+
+    **チェックポイント:** `dig`が応答とクエリ時間を返し、`curl`が`rcode`ラベル付きの
+    `coredns_dns_requests_total`および`coredns_dns_responses_total`カウンタを表示します。
+  </Step>
+
+  <Step title="OpenTelemetry CollectorでDNSメトリクス取得とクエリログ収集を設定">
+    OpenTelemetry Collector Contrib `0.167.0`に`prometheus`レシーバー、BINDログ用の
+    任意`filelog`レシーバー、および`otlp_http/logbrew`エクスポーターを設定します。
+    `endpoint`には`/v1/metrics`や`/v1/logs`を付けず`https://api.logbrew.co`を指定し、
+    非推奨の独立`batch`プロセッサではなく`sending_queue.batch`を使用します。
+
+    <CodeGroup>
+
+    ```yaml otel-dns-coredns.yaml
+    receivers:
+      prometheus/coredns:
+        config:
+          scrape_configs:
+            - job_name: coredns
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [kube-system]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_label_k8s_app]
+                  regex: kube-dns
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_container_port_number]
+                  regex: "9153"
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_name]
+                  target_label: pod
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(coredns_(dns_requests_total|dns_responses_total|dns_request_duration_seconds.*|cache_hits_total|cache_misses_total|forward_responses_total|forward_request_duration_seconds.*))"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/dns:
+        attributes:
+          - { key: service.name, value: edge-dns, action: upsert }
+          - { key: service.version, value: coredns-1.12, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/coredns]
+          processors: [memory_limiter, resource/dns]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```yaml otel-dns-bind.yaml
+    receivers:
+      prometheus/bind:
+        config:
+          scrape_configs:
+            - job_name: bind-exporter
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets: ["127.0.0.1:9119"]
+      filelog/bind:
+        include:
+          - /var/log/named/queries.log
+        operators:
+          - type: regex_parser
+            regex: '^(?P<timestamp>\S+).*client\s+@\S+\s+(?P<client_ip>[^#]+)#\d+.*query:\s+(?P<qname>\S+)\s+IN\s+(?P<qtype>\S+).*?(?P<rcode>NOERROR|NXDOMAIN|SERVFAIL|REFUSED)?'
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      filter/dns_errors:
+        error_mode: ignore
+        logs:
+          log_record:
+            - 'attributes["rcode"] == "NOERROR"'
+      resource/dns:
+        attributes:
+          - { key: service.name, value: edge-dns, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/bind]
+          processors: [memory_limiter, resource/dns]
+          exporters: [otlp_http/logbrew]
+        logs:
+          receivers: [filelog/bind]
+          processors: [memory_limiter, filter/dns_errors, resource/dns]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Collector設定を検証してロールアウト">
+    リラベル正規表現の誤りや環境変数漏れを事前に防ぐため、デプロイ前にYAML設定を
+    検証します。
+
+    ```bash
+    otelcol-contrib validate --config=/etc/otelcol-contrib/otel-dns-coredns.yaml
+    kubectl -n observability apply -f otel-dns-configmap.yaml
+    kubectl -n observability rollout restart deployment/otel-collector
+    kubectl -n observability rollout status deployment/otel-collector
+    ```
+
+    **チェックポイント:** `otelcol-contrib validate`が`0`で終了し、Collectorの
+    Deploymentロールアウトが完了して、ログにHTTP `401`・`404`・`413`・`415`エラー
+    なしで`Everything is ready`が表示されます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLIとMCPでDNSシグナルを確認</h2>
+
+<Steps>
+  <Step title="logbrew doctorを実行しDNSメトリクスとログを読み取る">
+    15秒のスクレイプ周期を1回待ってから、[LogBrew CLI](/ja/guides/cli)（`v0.1.102`）で
+    プロジェクト状態とDNSメトリクス・フィルタ済みクエリログを確認します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service edge-dns --since 15m --json
+    logbrew read logs --service edge-dns --since 15m --json
+    logbrew explain metric coredns_dns_responses_total --project "$LOGBREW_PROJECT_ID" --since 1h --json
+    ```
+
+    **チェックポイント:** `logbrew doctor`が7項目すべてに合格し、`logbrew read metrics`が
+    サービス`edge-dns`配下に`coredns_dns_requests_total`、`coredns_dns_responses_total`、
+    `coredns_cache_hits_total`を一覧表示し、`logbrew read logs`が解析済みDNSエラーログを返します。
+  </Step>
+
+  <Step title="MCP経由でSERVFAILとNXDOMAIN急増を相関分析">
+    任意のAIコーディングエージェントを`https://logbrew.co/mcp`へ接続すると、
+    `metrics_list`、`metrics_series`、`logs_list`、`issues_investigate`を含む
+    40個のホスト型MCPツール（読み取り28・書き込み9・破壊的操作3）を実行できます。
+
+    ```text
+    In my production LogBrew project, inspect edge-dns metrics and logs from the last 60 minutes for coredns_dns_responses_total spikes with rcode SERVFAIL or NXDOMAIN, falling cache hit ratios, or rising coredns_forward_request_duration_seconds latency. Correlate affected services with open issues and application timeout logs. Do not change code yet.
+    ```
+
+    OAuth設定や読み取り専用URLスコープは[AIエージェントをMCPで接続](/ja/guides/mcp)を
+    参照してください。`SERVFAIL`急増や上流リゾルバー遅延をSlack・Discord・Teams・
+    メール・Webhookへ通知するには[アラート](/ja/guides/alerting)を設定します。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| ポート`9153`で接続が拒否される | CoreDNSの`Corefile`に`prometheus :9153`プラグインが設定されていない。 | `.:53`サーバーブロックに`prometheus :9153`を追加してCoreDNSを再読み込みします。 |
+| `NXDOMAIN`応答が`NOERROR`より多い | Kubernetes Podの`/etc/resolv.conf`既定値`ndots:5`により外部名にもクラスター検索サフィックスが試される。 | 外部ホスト名に末尾ドットを付けるかPodの`dnsConfig`で`ndots`を下げ、`coredns_dns_responses_total`を`rcode`別に監視します。 |
+| 遅延ヒストグラムのクエリ結果が空になる | `coredns_dns_request_duration_seconds`単体または`_bucket`系列を照会している。 | LogBrewでは`coredns_dns_request_duration_seconds.count`と`coredns_dns_request_duration_seconds.sum`を照会します。 |
+| `filelog/bind`からDNSログが送信されない | Collectorプロセスに`/var/log/named/queries.log`の読み取り権限がないか、BINDの`category queries`が無効。 | `named.conf`で`queries`チャネルを有効にし、Collectorグループへ読み取り権限を付与してログ出力を確認します。 |
+| CollectorにHTTP `401`または`404`が出る | 取り込みキーの未設定・`read`キー使用、または`endpoint`に`/v1/metrics`や`/v1/logs`が付いている。 | `server`・`sdk`・`cli`いずれかの取り込みキー（`lbw_ingest_...`）をエクスポートし、`endpoint: https://api.logbrew.co`をパスなしで設定します。 |
+| CollectorにHTTP `413`または`415`が出る | バッチが解凍後4 MiBまたは16,384ポイントを超えたか、`zstd`を使用している。 | `compression: gzip`を維持し、`filter/dns_errors`で通常の`NOERROR`行を除外しつつ`sending_queue.batch.max_size`を下げます。 |
+
+関連ドキュメント: [Kubernetes](/ja/guides/kubernetes)、
+[Cilium と Hubble](/ja/guides/cilium)、
+[kube-state-metrics](/ja/guides/kube-state-metrics)、
+[Prometheus メトリクス](/ja/guides/prometheus-metrics)、
+[OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、
+[Linux モニタリング](/ja/guides/linux-monitoring)、
+[Syslog](/ja/guides/syslog)、
+[NetFlow](/ja/guides/netflow)、
+[SNMP](/ja/guides/snmp)、
+[アラート](/ja/guides/alerting)、
+[安全なキャプチャ](/ja/guides/safe-capture)、
+[セットアップの確認](/ja/guides/verify-setup)、
+[CLI を使う](/ja/guides/cli)、
+[AIエージェントをMCPで接続](/ja/guides/mcp)。
+
+logbrew.co の関連ガイド: [OpenTelemetry Collector ガイド](https://logbrew.co/en/guides/otel-collector)、
+[モニタリングツールの比較](https://logbrew.co/en/guides/monitoring-comparison)、
+[LogBrew と Datadog の料金比較](https://logbrew.co/en/alternatives/datadog-pricing)、
+[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>
