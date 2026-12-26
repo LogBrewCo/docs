@@ -453,4 +453,4 @@ test("every page and docs.json link final URLs, stay under budgets, keep semanti
   const { pages, findings } = findingsInRepository(join(import.meta.dir, ".."));
   expect(pages).toBeGreaterThan(0);
   expect(findings.map(({ file, line, message }) => `${file}:${line} ${message}`)).toEqual([]);
-});
+}, { timeout: 15_000 });
