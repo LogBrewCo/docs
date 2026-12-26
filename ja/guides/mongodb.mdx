@@ -1,0 +1,273 @@
+---
+title: "MongoDB の監視：メトリクス、ログ、トレース"
+sidebarTitle: "MongoDB"
+description: "OpenTelemetry Collector の OTLP/HTTP で MongoDB の WiredTiger メトリクス、スロークエリログ、アプリ側ドライバートレースを LogBrew に送信し、CLI と MCP で遅延やロック競合を調査する手順です。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティ基盤で、クレジットカード不要の充実した無料枠を備えています。
+
+[OpenTelemetry Collector Contrib](/ja/guides/opentelemetry-collector)（`0.167.0`）と OpenTelemetry MongoDB 計装を使い、MongoDB のメトリクス、構造化スロークエリログ、アプリ側のドライバートレースを OTLP/HTTP（`https://api.logbrew.co`）経由で LogBrew に送信します。1 つの Collector が `mongodb` レシーバーで `serverStatus` と `dbStats` を収集し、`file_log` で `mongod.log` の JSON スロークエリログを読み取ります。さらにアプリ側計装により、遅延コマンドや `COLLSCAN` クエリをアクティブなリクエストトレースに紐付けます。
+
+| MongoDB シグナルまたはレシーバー | LogBrew の種別 | 意味 |
+| --- | --- | --- |
+| `mongodb.cache.operations`（`hit`、`miss`） | カウンターメトリクス | ストレージ要求における WiredTiger キャッシュのヒット数とミス数 |
+| `mongodb.connection.count`（`active`、`available`、`current`） | ゲージメトリクス | サーバーの上限接続数に対するクライアント接続の逼迫状況 |
+| `mongodb.operation.count` と `mongodb.operation.latency.time` | カウンターとゲージ | insert・query・update・delete・command の実行数とレイテンシ |
+| `mongodb.lock.acquire.wait_count` と `mongodb.lock.deadlock.count` | カウンターメトリクス | データベースやロックモード別の待機回数とデッドロック発生数 |
+| `mongodb.memory.usage`（`resident`、`virtual`） | ゲージメトリクス | 各 `mongod` ノードの常駐メモリと仮想メモリの使用量 |
+| スロークエリログ（`mongod.log` に対する `file_log`） | ログストリーム | 実行時間・名前空間・実行計画サマリーを含む構造化 JSON ログ |
+
+- **最小権限の監視ロール:** `admin` 上の組み込みロール `clusterMonitor` のみを付与し、アプリのコレクションを読まずにサーバーとレプリカ統計だけを収集します。
+- **安全なスロークエリ計測:** レベル `2` ではなく `slowms` と `sampleRate` を指定したプロファイリングレベル `1` を使い、本番の書き込み性能を保ちつつ `COLLSCAN` を `mongod.log` に記録します。
+- **上限付きの OTLP/HTTP バッチ:** `compression: gzip`（`zstd` は不可）を維持し、`sending_queue.batch.max_size` を `16384` 以下に抑えて、非圧縮 4 MiB 未満に収めます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>開始前の準備</h2>
+
+- MongoDB `6.0` 以降（MongoDB `4.4` 以降は `mongod.log` に構造化 JSON ログを出力します）と OpenTelemetry Collector Contrib `0.167.0` 以降を用意します。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキー（`lbw_ingest_...`）を作成します。OTLP 取り込みには `sdk` または `cli` キーも使えますが、`read` キーは参照専用です。[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds)を参照してください。
+- `LOGBREW_INGEST_KEY` と `MONGODB_MONITOR_PASSWORD` はシークレットマネージャーまたはシェル環境に保存し、ソース管理へコミットしないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create mongodb-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/mongodb-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/mongodb-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>MongoDB と OpenTelemetry Collector の設定</h2>
+
+<Steps>
+  <Step title="最小権限の監視ユーザーを作成しスロークエリログを有効化する">
+    管理者権限で `mongosh` に接続し、`admin` に `clusterMonitor` を持つ `otel_monitor` を作成します。続いて対象データベースで 100 ms しきい値・50% サンプリングのプロファイリングレベル `1` を有効にします。
+
+    ```javascript mongosh
+    db.getSiblingDB("admin").createUser({
+      user: "otel_monitor",
+      pwd: passwordPrompt(),
+      roles: [{ role: "clusterMonitor", db: "admin" }]
+    });
+
+    db.getSiblingDB("app").setProfilingLevel(1, {
+      slowms: 100,
+      sampleRate: 0.5
+    });
+    db.getSiblingDB("app").getProfilingStatus();
+    ```
+
+    `slowms` を超えた操作は `attr.durationMillis`、`attr.ns`、`attr.planSummary`（`COLLSCAN` や `IXSCAN` など）を含む 1 行 JSON として `/var/log/mongodb/mongod.log` に記録されます。
+
+    **確認ポイント:** `getProfilingStatus()` が `was: 1`、`slowms: 100`、`sampleRate: 0.5` を返し、`mongod.log` に JSON ログ行が出力されます。
+  </Step>
+
+  <Step title="Collector 設定と任意のアプリ側ドライバートレースを作成する">
+    MongoDB メトリクスを収集し `/var/log/mongodb/mongod.log` を追跡する `otel-collector.yaml` を保存します。すべてのパイプラインの先頭に `memory_limiter` を置き、`endpoint` にはパスを付けず `https://api.logbrew.co` を指定します。非推奨の単独 `batch` プロセッサーではなく `sending_queue.batch` を使います。タブを切り替えると、スロークエリを HTTP トレースに紐付ける Node.js または Python の計装例を確認できます。
+
+    <CodeGroup>
+
+    ```yaml otel-collector.yaml
+    receivers:
+      mongodb:
+        hosts:
+          - endpoint: mongodb:27017
+        username: otel_monitor
+        password: ${env:MONGODB_MONITOR_PASSWORD}
+        collection_interval: 30s
+        tls:
+          insecure: false
+          insecure_skip_verify: false
+        metrics:
+          mongodb.operation.latency.time:
+            enabled: true
+          mongodb.lock.acquire.wait_count:
+            enabled: true
+      file_log:
+        include:
+          - /var/log/mongodb/mongod.log
+        start_at: end
+        include_file_path: true
+        operators:
+          - type: json_parser
+            parse_from: body
+            timestamp:
+              parse_from: attributes.t.$date
+              layout_type: gotime
+              layout: "2006-01-02T15:04:05.000-07:00"
+        resource:
+          service.name: mongodb-primary
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/mongodb:
+        attributes:
+          - { key: service.name, value: mongodb-primary, action: insert }
+          - { key: deployment.environment.name, value: production, action: insert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [mongodb]
+          processors: [memory_limiter, resource/mongodb]
+          exporters: [otlp_http/logbrew]
+        logs:
+          receivers: [file_log]
+          processors: [memory_limiter, resource/mongodb]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```ts Node.js (OpenTelemetry mongodb)
+    // npm install @opentelemetry/sdk-node @opentelemetry/exporter-trace-otlp-proto @opentelemetry/instrumentation-mongodb mongodb
+    import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
+    import { MongoDBInstrumentation } from "@opentelemetry/instrumentation-mongodb";
+    import { NodeSDK } from "@opentelemetry/sdk-node";
+
+    export const sdk = new NodeSDK({
+      serviceName: "checkout-api",
+      traceExporter: new OTLPTraceExporter({
+        url: "https://api.logbrew.co/v1/traces",
+        headers: {
+          "x-logbrew-key": process.env.LOGBREW_INGEST_KEY ?? ""
+        }
+      }),
+      instrumentations: [
+        new MongoDBInstrumentation({ enhancedDatabaseReporting: false })
+      ]
+    });
+
+    sdk.start();
+    ```
+
+    ```python Python (OpenTelemetry PyMongo)
+    # pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http opentelemetry-instrumentation-pymongo pymongo
+    import os
+    from opentelemetry import trace
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.pymongo import PymongoInstrumentor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider = TracerProvider(resource=Resource.create({"service.name": "checkout-api"}))
+    provider.add_span_processor(
+        BatchSpanProcessor(
+            OTLPSpanExporter(
+                endpoint="https://api.logbrew.co/v1/traces",
+                headers={"x-logbrew-key": os.environ["LOGBREW_INGEST_KEY"]},
+            )
+        )
+    )
+    trace.set_tracer_provider(provider)
+    PymongoInstrumentor().instrument()
+    ```
+
+    </CodeGroup>
+
+    Node.js では生のフィルター値がスパン属性に入らないよう `enhancedDatabaseReporting: false` を維持してください。TLS なしのローカルノードでは `tls.insecure: true` を設定します。MongoDB Atlas などのマネージドクラスターでは `tls.insecure: false` を保ち、ホストのログファイルを参照できない場合はクラウドのログストリームから転送します。
+  </Step>
+
+  <Step title="Collector 設定を検証して送信を開始する">
+    コンテナやサービスを起動する前に、OpenTelemetry Collector Contrib `0.167.0` で `otel-collector.yaml` を検証します。
+
+    ```bash
+    export MONGODB_MONITOR_PASSWORD="replace_with_strong_password"
+    docker run --rm \
+      -e LOGBREW_INGEST_KEY \
+      -e MONGODB_MONITOR_PASSWORD \
+      -v "$PWD/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+      otel/opentelemetry-collector-contrib:0.167.0 \
+      validate --config=/etc/otelcol-contrib/config.yaml
+    ```
+
+    **確認ポイント:** `validate` が終了コード `0` で完了し、最初の 30 秒収集サイクル後に Collector ログへ HTTP `401`、`404`、`413`、`415` のエラーが出ないことを確認します。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI と MCP で MongoDB テレメトリを確認する</h2>
+
+<Steps>
+  <Step title="CLI でメトリクス、ログ、トレースを読み取る">
+    収集間隔を 1 回待ってから、[LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクト状態、MongoDB メトリクス、スロークエリログ、ドライバートレースを確認します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service mongodb-primary --since 15m --json
+    logbrew read logs --service mongodb-primary --since 15m --json
+    logbrew read traces --service checkout-api --since 15m --json
+    ```
+
+    **確認ポイント:** `logbrew doctor` の 7 項目すべてが成功し、`logbrew read metrics` に `mongodb-primary` 配下の `mongodb.cache.operations`、`mongodb.connection.count`、`mongodb.operation.count` が表示され、`logbrew read logs` に `mongod.log` のスロークエリが出力されます。
+  </Step>
+
+  <Step title="MCP 経由で MongoDB の遅延を調査する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` に接続すると、`metrics_list`、`metrics_series`、`logs_list`、`traces_list`、`issues_investigate` を含む全 40 種のホスト型 MCP ツール（参照 28・更新 9・削除系 3）を利用できます。
+
+    ```text
+    In my production LogBrew project, inspect mongodb-primary metrics over the last 60 minutes for spikes in mongodb.cache.operations misses, mongodb.connection.count, or mongodb.lock.acquire.wait_count. Correlate any spike with COLLSCAN entries in mongodb-primary logs and slow checkout-api traces. Do not change code yet.
+    ```
+
+    OAuth 設定や読み取り専用 URL スコープは [MCP で AI エージェントを接続](/ja/guides/mcp) を参照してください。接続数の逼迫やスロークエリ増加を Slack・Discord・Teams・メール・Webhook に通知するには [アラート](/ja/guides/alerting) を設定します。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| Collector が HTTP `401` または `Invalid ingest key` を記録する | `LOGBREW_INGEST_KEY` が未設定・失効済み、または `read` キーを指定している。 | 有効な `server`・`sdk`・`cli` キー（`lbw_ingest_...`）をエクスポートし、Collector を再起動する。 |
+| Collector が HTTP `404` を記録する | `endpoint` にベースホストではなく `/v1/metrics` や `/v1/logs` が含まれている。 | `endpoint: https://api.logbrew.co` を指定し、各シグナルパスはエクスポーターに自動付与させる。 |
+| Collector が HTTP `413` または `415` を記録する | バッチが非圧縮 4 MiB または 16,384 点を超えたか、未対応の圧縮方式を使用している。 | `compression: gzip` を維持し、`sending_queue.batch.max_size` を下げ、[アカウント使用量](/ja/reference/account-usage#account-usage)を確認する。 |
+| `serverStatus` または `dbStats` で `Unauthorized` が出る | 監視ユーザーに `admin` の `clusterMonitor` 権限が付与されていない。 | `otel_monitor` に `{ role: "clusterMonitor", db: "admin" }` を付与し、`MONGODB_MONITOR_PASSWORD` を確認する。 |
+| ローカルまたはマネージド MongoDB で TLS ハンドシェイクに失敗する | ローカルの非 TLS ノードが TLS を拒否しているか、マネージド環境で独自 CA が必要になっている。 | 非 TLS のローカルノードでは `tls.insecure: true` を設定し、プライベート CA では `tls.insecure: false` と `tls.ca_file` を使う。 |
+| スロークエリログが LogBrew に届かない | プロファイリングレベルが `0`、`slowms` が高すぎる、または `mongod.log` の読み取り権限がない。 | `db.setProfilingLevel(1, { slowms: 100, sampleRate: 0.5 })` を実行し、`/var/log/mongodb/mongod.log` の読み取り権限を確認する。 |
+
+関連ドキュメント: [OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、
+[PostgreSQL](/ja/guides/postgresql)、
+[MySQL](/ja/guides/mysql)、
+[SQL Server](/ja/guides/sql-server)、
+[Redis](/ja/guides/redis)、
+[Prisma](/ja/guides/prisma)、
+[Docker](/ja/guides/docker)、
+[Kubernetes](/ja/guides/kubernetes)、
+[アラート](/ja/guides/alerting)、
+[安全なキャプチャ](/ja/guides/safe-capture)、
+[セットアップの確認](/ja/guides/verify-setup)、
+[CLI の使い方](/ja/guides/cli)、
+[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+logbrew.co の関連ページ: [LogBrew ログ管理](https://logbrew.co/en/logs)、
+[OpenTelemetry Collector ガイド](https://logbrew.co/en/guides/otel-collector)、
+[監視ツールの比較](https://logbrew.co/en/guides/monitoring-comparison)、
+[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>

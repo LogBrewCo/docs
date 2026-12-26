@@ -1,0 +1,273 @@
+---
+title: "MongoDB 监控：指标、日志与链路追踪"
+sidebarTitle: "MongoDB"
+description: "通过 OpenTelemetry Collector OTLP/HTTP 将 MongoDB WiredTiger 缓存与连接指标、JSON 慢查询日志及应用驱动链路追踪发送至 LogBrew，涵盖最小权限配置并用 CLI 与 MCP 排查锁等待和扫描瓶颈。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供无需信用卡的慷慨免费额度。
+
+使用 [OpenTelemetry Collector Contrib](/zh-Hans/guides/opentelemetry-collector)（`0.167.0`）和 OpenTelemetry MongoDB 探针，通过 OTLP/HTTP（`https://api.logbrew.co`）将 MongoDB 指标、结构化慢查询日志以及应用侧驱动链路追踪发送至 LogBrew。单个 Collector 通过 `mongodb` 接收器采集 `serverStatus` 和 `dbStats` 数据，并用 `file_log` 读取 `mongod.log` 中的 JSON 慢查询日志，而应用侧探针将慢命令和 `COLLSCAN` 扫描关联回活跃请求链路。
+
+| MongoDB 信号或接收器 | LogBrew 类型 | 含义 |
+| --- | --- | --- |
+| `mongodb.cache.operations`（`hit`、`miss`） | 计数器指标 | 存储请求中 WiredTiger 缓存的命中与未命中速率 |
+| `mongodb.connection.count`（`active`、`available`、`current`） | 仪表盘指标 | 客户端连接相对于服务器剩余连接容量的饱和度 |
+| `mongodb.operation.count` 与 `mongodb.operation.latency.time` | 计数器与仪表盘指标 | 插入、查询、更新、删除与命令的吞吐量和延迟 |
+| `mongodb.lock.acquire.wait_count` 与 `mongodb.lock.deadlock.count` | 计数器指标 | 各数据库与锁模式下的锁等待压力和死锁次数 |
+| `mongodb.memory.usage`（`resident`、`virtual`） | 仪表盘指标 | 每个 `mongod` 节点的常驻内存与虚拟内存占用 |
+| 慢查询日志（采集 `mongod.log` 的 `file_log`） | 日志流 | 包含耗时、命名空间与执行计划摘要的结构化 JSON 慢操作 |
+
+- **最小权限监控角色：** 仅在 `admin` 库授予内置 `clusterMonitor` 角色，使 Collector 读取服务器和副本统计而不访问业务集合。
+- **安全的慢查询分析：** 使用带 `slowms` 和 `sampleRate` 的级别 `1` 代替级别 `2`，在保持生产写入性能的同时将慢 `COLLSCAN` 记录到 `mongod.log`。
+- **有界 OTLP/HTTP 批次：** 保持 `compression: gzip`（切勿使用 `zstd`），并将 `sending_queue.batch.max_size` 限制在 `16384` 以内，确保单次请求未压缩小于 4 MiB。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 运行 MongoDB `6.0` 及以上版本（MongoDB `4.4` 起向 `mongod.log` 输出结构化 JSON 日志）与 OpenTelemetry Collector Contrib `0.167.0` 及以上版本。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 或 `cli` 密钥也支持 OTLP 写入，而 `read` 密钥仅用于查询。参阅[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_INGEST_KEY` 与 `MONGODB_MONITOR_PASSWORD` 保存在密钥管理器或 Shell 环境变量中，切勿将凭据提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create mongodb-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/mongodb-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/mongodb-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 MongoDB 与 OpenTelemetry Collector</h2>
+
+<Steps>
+  <Step title="创建最小权限监控用户并开启慢查询日志">
+    使用管理员身份通过 `mongosh` 连接，在 `admin` 创建拥有 `clusterMonitor` 角色的 `otel_monitor`，并为业务数据库启用 100 ms 阈值、50% 采样的级别 `1` 分析：
+
+    ```javascript mongosh
+    db.getSiblingDB("admin").createUser({
+      user: "otel_monitor",
+      pwd: passwordPrompt(),
+      roles: [{ role: "clusterMonitor", db: "admin" }]
+    });
+
+    db.getSiblingDB("app").setProfilingLevel(1, {
+      slowms: 100,
+      sampleRate: 0.5
+    });
+    db.getSiblingDB("app").getProfilingStatus();
+    ```
+
+    MongoDB 会将慢于 `slowms` 的操作以单行 JSON 写入 `/var/log/mongodb/mongod.log`，包含 `attr.durationMillis`、`attr.ns` 以及 `attr.planSummary`（如 `COLLSCAN` 或 `IXSCAN`）。
+
+    **检查点：** `getProfilingStatus()` 返回 `was: 1`、`slowms: 100` 和 `sampleRate: 0.5`，且 `mongod.log` 中出现 JSON 日志行。
+  </Step>
+
+  <Step title="编写 Collector 配置与可选应用驱动追踪">
+    保存 `otel-collector.yaml` 以采集 MongoDB 指标并跟踪 `/var/log/mongodb/mongod.log`。在每条管道首位放置 `memory_limiter`，将 `endpoint` 设为不含路径后缀的 `https://api.logbrew.co`，并使用 `sending_queue.batch` 替代已弃用的独立 `batch` 处理器。切换标签可添加 Node.js 或 Python 驱动追踪，将慢查询关联到 HTTP 请求链路。
+
+    <CodeGroup>
+
+    ```yaml otel-collector.yaml
+    receivers:
+      mongodb:
+        hosts:
+          - endpoint: mongodb:27017
+        username: otel_monitor
+        password: ${env:MONGODB_MONITOR_PASSWORD}
+        collection_interval: 30s
+        tls:
+          insecure: false
+          insecure_skip_verify: false
+        metrics:
+          mongodb.operation.latency.time:
+            enabled: true
+          mongodb.lock.acquire.wait_count:
+            enabled: true
+      file_log:
+        include:
+          - /var/log/mongodb/mongod.log
+        start_at: end
+        include_file_path: true
+        operators:
+          - type: json_parser
+            parse_from: body
+            timestamp:
+              parse_from: attributes.t.$date
+              layout_type: gotime
+              layout: "2006-01-02T15:04:05.000-07:00"
+        resource:
+          service.name: mongodb-primary
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/mongodb:
+        attributes:
+          - { key: service.name, value: mongodb-primary, action: insert }
+          - { key: deployment.environment.name, value: production, action: insert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [mongodb]
+          processors: [memory_limiter, resource/mongodb]
+          exporters: [otlp_http/logbrew]
+        logs:
+          receivers: [file_log]
+          processors: [memory_limiter, resource/mongodb]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```ts Node.js (OpenTelemetry mongodb)
+    // npm install @opentelemetry/sdk-node @opentelemetry/exporter-trace-otlp-proto @opentelemetry/instrumentation-mongodb mongodb
+    import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
+    import { MongoDBInstrumentation } from "@opentelemetry/instrumentation-mongodb";
+    import { NodeSDK } from "@opentelemetry/sdk-node";
+
+    export const sdk = new NodeSDK({
+      serviceName: "checkout-api",
+      traceExporter: new OTLPTraceExporter({
+        url: "https://api.logbrew.co/v1/traces",
+        headers: {
+          "x-logbrew-key": process.env.LOGBREW_INGEST_KEY ?? ""
+        }
+      }),
+      instrumentations: [
+        new MongoDBInstrumentation({ enhancedDatabaseReporting: false })
+      ]
+    });
+
+    sdk.start();
+    ```
+
+    ```python Python (OpenTelemetry PyMongo)
+    # pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http opentelemetry-instrumentation-pymongo pymongo
+    import os
+    from opentelemetry import trace
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.pymongo import PymongoInstrumentor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider = TracerProvider(resource=Resource.create({"service.name": "checkout-api"}))
+    provider.add_span_processor(
+        BatchSpanProcessor(
+            OTLPSpanExporter(
+                endpoint="https://api.logbrew.co/v1/traces",
+                headers={"x-logbrew-key": os.environ["LOGBREW_INGEST_KEY"]},
+            )
+        )
+    )
+    trace.set_tracer_provider(provider)
+    PymongoInstrumentor().instrument()
+    ```
+
+    </CodeGroup>
+
+    在 Node.js 中保持 `enhancedDatabaseReporting: false`，避免将原始文档过滤条件写入 Span 属性。未启用 TLS 的本地节点请设为 `tls.insecure: true`。在 MongoDB Atlas 等托管集群上保持 `tls.insecure: false`，当无法挂载主机日志文件时通过云日志流导出慢查询日志。
+  </Step>
+
+  <Step title="校验 Collector 配置并开始发送">
+    启动容器或服务前，先用 OpenTelemetry Collector Contrib `0.167.0` 校验 `otel-collector.yaml`：
+
+    ```bash
+    export MONGODB_MONITOR_PASSWORD="replace_with_strong_password"
+    docker run --rm \
+      -e LOGBREW_INGEST_KEY \
+      -e MONGODB_MONITOR_PASSWORD \
+      -v "$PWD/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+      otel/opentelemetry-collector-contrib:0.167.0 \
+      validate --config=/etc/otelcol-contrib/config.yaml
+    ```
+
+    **检查点：** `validate` 以状态码 `0` 退出，且首个 30 秒采集周期后 Collector 启动日志中没有 HTTP `401`、`404`、`413` 或 `415` 导出错误。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 验证 MongoDB 遥测</h2>
+
+<Steps>
+  <Step title="用 CLI 查看 MongoDB 指标、日志和链路追踪">
+    等待一个采集周期后，使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）检查项目健康状态、MongoDB 指标、慢查询日志与应用驱动链路：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service mongodb-primary --since 15m --json
+    logbrew read logs --service mongodb-primary --since 15m --json
+    logbrew read traces --service checkout-api --since 15m --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部七项检查，`logbrew read metrics` 在 `mongodb-primary` 下显示 `mongodb.cache.operations`、`mongodb.connection.count` 与 `mongodb.operation.count`，`logbrew read logs` 返回来自 `mongod.log` 的慢查询记录。
+  </Step>
+
+  <Step title="通过 MCP 排查 MongoDB 变慢原因">
+    将任意 AI 编程智能体连接到 `https://logbrew.co/mcp`，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性操作），包括 `metrics_list`、`metrics_series`、`logs_list`、`traces_list` 和 `issues_investigate`：
+
+    ```text
+    In my production LogBrew project, inspect mongodb-primary metrics over the last 60 minutes for spikes in mongodb.cache.operations misses, mongodb.connection.count, or mongodb.lock.acquire.wait_count. Correlate any spike with COLLSCAN entries in mongodb-primary logs and slow checkout-api traces. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围参阅[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。若需在连接饱和或慢查询激增时通知 Slack、Discord、Teams、邮件或 Webhook，请配置[告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Collector 记录 HTTP `401` 或 `Invalid ingest key` | `LOGBREW_INGEST_KEY` 未设置、已吊销或误用了 `read` 密钥。 | 导出有效的 `server`、`sdk` 或 `cli` 密钥（`lbw_ingest_...`）并重启 Collector。 |
+| Collector 记录 HTTP `404` | `endpoint` 包含了 `/v1/metrics` 或 `/v1/logs`，而不是基础域名。 | 将 `endpoint: https://api.logbrew.co` 设为基础地址，由导出器自动拼接各信号路径。 |
+| Collector 记录 HTTP `413` 或 `415` | 批次未压缩超过 4 MiB 或 16,384 个数据点，或使用了不受支持的压缩方式。 | 保持 `compression: gzip`，调小 `sending_queue.batch.max_size`，并检查[账户用量](/zh-Hans/reference/account-usage#account-usage)。 |
+| `serverStatus` 或 `dbStats` 返回 `Unauthorized` | 监控账号缺少 `admin` 库上的 `clusterMonitor` 权限。 | 为 `otel_monitor` 授予 `{ role: "clusterMonitor", db: "admin" }` 并核对 `MONGODB_MONITOR_PASSWORD`。 |
+| 与本地或托管 MongoDB 的 TLS 握手失败 | 未启用 TLS 的本地节点拒绝 TLS，或托管集群需要自定义 CA 证书包。 | 非 TLS 本地节点设为 `tls.insecure: true`；私有 CA 保持 `tls.insecure: false` 并配置 `tls.ca_file`。 |
+| LogBrew 中看不到慢查询日志 | 分析级别为 `0`、`slowms` 阈值过高，或 Collector 无法读取 `mongod.log`。 | 执行 `db.setProfilingLevel(1, { slowms: 100, sampleRate: 0.5 })` 并确认 `/var/log/mongodb/mongod.log` 可读。 |
+
+相关文档：[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[PostgreSQL](/zh-Hans/guides/postgresql)、
+[MySQL](/zh-Hans/guides/mysql)、
+[SQL Server](/zh-Hans/guides/sql-server)、
+[Redis](/zh-Hans/guides/redis)、
+[Prisma](/zh-Hans/guides/prisma)、
+[Docker](/zh-Hans/guides/docker)、
+[Kubernetes](/zh-Hans/guides/kubernetes)、
+[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 与
+[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[LogBrew 日志管理](https://logbrew.co/en/logs)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[监控工具对比](https://logbrew.co/en/guides/monitoring-comparison)
+与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
