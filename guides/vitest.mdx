@@ -1,0 +1,454 @@
+---
+title: "Vitest unit and CI test logging and traces"
+sidebarTitle: "Vitest"
+description: "Capture Vitest unit and integration CI test failures, flaky retries, shard durations, and coverage traces with @logbrew/node, then triage via CLI and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+JavaScript and TypeScript teams run `vitest` (`5.1.2`, with `onTestCaseResult` and `onTestRunEnd` supported from Vitest 3 onward) for fast Vite-native ESM unit and integration suites across Node.js, React, Next.js, and monorepos. Once teams shard suites with `vitest run --shard` across parallel CI runners, terminal scrollback hides intermittent assertion diffs, slow setup hooks, flaky retries, and coverage drops across commits. This guide adds a custom Vitest `Reporter` powered by `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`) to send correlated test spans, duration and retry metrics, V8 coverage gauges, failure logs, and grouped issues to LogBrew.
+
+| Test signal | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Test failures and flaky retries | Custom `Reporter` using `onTestCaseResult()` with `captureLogBrewLog()` and `client.issue()` | `logs` and `issues` | Failing `full_name`, `module`, `state`, `retry_count`, `flaky` flag, `shard`, `commit_sha`, and bounded error summary |
+| Suite and shard traces | `client.span()` per test run and test case | `traces` | End-to-end shard waterfall linking slow modules and hooks to failing unit or integration tests |
+| Duration, retry, and coverage metrics | `client.metric()` (`vitest.test.duration_ms`, `vitest.test.retries`, `vitest.coverage.lines_pct`) | `metrics` | Slow test regressions, recurring CI flakes, and line or branch coverage drops across commits |
+| Vitest vs Jest and `node:test` CI | Native ESM Vitest runner with sharded GitHub Actions and structured reporter export | `logs`, `traces`, and `metrics` | Keeps Vite-native speed while preserving searchable CI diagnostics beyond local `vitest --ui` |
+
+- **Correlate sharded CI runs under one release:** attach `GITHUB_SHA`, `GITHUB_RUN_ID`, `VITEST_SHARD`, and `project` so you can separate a flaky test that passes on retry from a deterministic commit regression.
+- **Track flaky tests and coverage drift automatically:** read `testCase.diagnostic()` for `duration` and `retryCount`, and emit V8 `coverage/coverage-summary.json` percentages inside `onTestRunEnd()`.
+- **Keep secrets out of failure logs:** strip ANSI escapes and credential lines before logging, leave `.env` fixtures out of assertion messages, and verify serialized batches locally with `client.previewJson()`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js 22.12 or newer with `vitest` (`5.1.2`). Projects on Vitest 3 or 4 also support the `onTestCaseResult` and `onTestRunEnd` reporter hooks shown below.
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for reporter ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or CI secret manager. Never commit ingest keys to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-vitest --kind server --runtime node --environment ci \
+  --ingest-key-file "$HOME/.logbrew/billing-vitest.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-vitest.server")"
+export LOGBREW_SERVICE_NAME="billing-vitest"
+export LOGBREW_ENVIRONMENT="ci"
+export LOGBREW_RELEASE="billing-api@${GITHUB_SHA:-local}"
+```
+
+When you call `createLogBrewNodeClient()`, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Capture Vitest failures, flaky retries, and shard traces</h2>
+
+Register one custom `Reporter` in the Vitest main process so worker threads and forks do not open duplicate SDK clients. Vitest invokes `onTestCaseResult()` after each test finishes and awaits `onTestRunEnd()` before exiting.
+
+<Steps>
+  <Step title="Install the packages">
+    ```bash
+    npm install -D vitest @vitest/coverage-v8 @logbrew/node @logbrew/sdk
+    ```
+
+    Install `@vitest/coverage-v8` (`5.1.2`) if you want `onTestRunEnd()` to report `vitest.coverage.lines_pct` and `vitest.coverage.branches_pct` metrics from `coverage/coverage-summary.json`.
+  </Step>
+
+  <Step title="Add the custom reporter, Vitest config, and redaction test">
+    Save the reporter, configuration, and dry-run unit test below. The reporter imports `Reporter`, `TestCase`, `TestModule`, `SerializedError`, and `TestRunEndReason` from `vitest/node`, emits per-test spans and metrics, logs `vitest.test.flaky` warnings when `retryCount > 0` on a passing test, logs `vitest.test.failed` errors and grouped issues on failures, and flushes in `onTestRunEnd()`.
+
+    <CodeGroup>
+
+    ```ts tests/logbrew-reporter.ts
+    import { readFileSync } from "node:fs";
+    import type {
+      Reporter,
+      SerializedError,
+      TestCase,
+      TestModule,
+      TestRunEndReason
+    } from "vitest/node";
+    import {
+      captureLogBrewLog,
+      createLogBrewNodeClient,
+      createLogBrewTraceContext
+    } from "@logbrew/node";
+    import type { LogBrewClient } from "@logbrew/sdk";
+
+    const ANSI_ESCAPE = new RegExp("\\u001b\\[[0-9;]*m", "gu");
+    const SECRET_LINE =
+      /(authorization|api[_-]?key|cookie|password|secret|token)\s*[:=].*/iu;
+
+    export function sanitizeSummary(raw: string): string {
+      return raw
+        .replace(ANSI_ESCAPE, "")
+        .split("\n")
+        .slice(0, 12)
+        .map((line) => (SECRET_LINE.test(line) ? "[redacted]" : line))
+        .join("\n")
+        .slice(0, 400);
+    }
+
+    function readCoverageSummary(
+      summaryPath: string
+    ): { linesPct: number; branchesPct: number } | null {
+      try {
+        const parsed = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+          total?: {
+            lines?: { pct?: number };
+            branches?: { pct?: number };
+          };
+        };
+        const linesPct = parsed.total?.lines?.pct;
+        const branchesPct = parsed.total?.branches?.pct;
+        if (typeof linesPct !== "number" || typeof branchesPct !== "number") {
+          return null;
+        }
+        return { linesPct, branchesPct };
+      } catch {
+        return null;
+      }
+    }
+
+    export default class LogBrewVitestReporter implements Reporter {
+      private client: LogBrewClient | null = null;
+      private readonly runTrace = createLogBrewTraceContext();
+      private failedTests = 0;
+      private flakyTests = 0;
+      private totalDurationMs = 0;
+
+      onInit(): void {
+        const apiKey = process.env.LOGBREW_SERVER_API_KEY?.trim();
+        if (!apiKey) return;
+        this.client = createLogBrewNodeClient({ serverApiKey: apiKey });
+      }
+
+      onTestCaseResult(testCase: TestCase): void {
+        if (!this.client) return;
+
+        const result = testCase.result();
+        const diagnostic = testCase.diagnostic();
+        const durationMs =
+          Math.round((diagnostic?.duration ?? 0) * 100) / 100;
+        const retryCount = diagnostic?.retryCount ?? 0;
+        const isFailure = result.state === "failed";
+        const isFlaky = result.state === "passed" && retryCount > 0;
+        this.totalDurationMs += durationMs;
+
+        const meta = {
+          full_name: testCase.fullName,
+          module: testCase.module.relativeModuleId,
+          project: testCase.project.name || "default",
+          state: result.state,
+          retry_count: retryCount,
+          flaky: isFlaky,
+          duration_ms: durationMs,
+          shard: process.env.VITEST_SHARD ?? "1/1",
+          commit_sha: process.env.GITHUB_SHA ?? "local",
+          run_id: process.env.GITHUB_RUN_ID ?? "local"
+        };
+
+        this.client.span({
+          name: `vitest ${meta.module} ${testCase.name}`,
+          traceId: this.runTrace.traceId,
+          spanId: createLogBrewTraceContext().spanId,
+          parentSpanId: this.runTrace.spanId,
+          status: isFailure ? "error" : "ok",
+          durationMs,
+          metadata: meta
+        });
+
+        this.client.metric({
+          name: "vitest.test.duration_ms",
+          kind: "gauge",
+          value: durationMs,
+          unit: "ms",
+          temporality: "instant",
+          metadata: {
+            module: meta.module,
+            project: meta.project,
+            state: result.state,
+            shard: meta.shard,
+            commit_sha: meta.commit_sha
+          }
+        });
+
+        if (retryCount > 0) {
+          this.client.metric({
+            name: "vitest.test.retries",
+            kind: "counter",
+            value: retryCount,
+            unit: "1",
+            temporality: "delta",
+            metadata: {
+              full_name: meta.full_name,
+              module: meta.module,
+              shard: meta.shard,
+              commit_sha: meta.commit_sha
+            }
+          });
+        }
+
+        if (isFlaky) {
+          this.flakyTests += 1;
+          captureLogBrewLog(this.client, {
+            message: "vitest.test.flaky",
+            level: "warn",
+            logger: "vitest",
+            metadata: { ...meta, trace_id: this.runTrace.traceId }
+          });
+        }
+
+        if (isFailure) {
+          this.failedTests += 1;
+          const rawError =
+            result.errors
+              ?.map((err) => err.message || err.stack || "Vitest test failed")
+              .join("\n") ?? "Vitest test failed";
+          const summary = sanitizeSummary(rawError);
+
+          captureLogBrewLog(this.client, {
+            message: "vitest.test.failed",
+            level: "error",
+            logger: "vitest",
+            metadata: {
+              ...meta,
+              trace_id: this.runTrace.traceId,
+              error_summary: summary
+            }
+          });
+
+          this.client.issue({
+            title: `vitest failed: ${testCase.fullName}`,
+            level: "error",
+            message: summary,
+            metadata: { ...meta, trace_id: this.runTrace.traceId }
+          });
+        }
+      }
+
+      async onTestRunEnd(
+        testModules: ReadonlyArray<TestModule>,
+        unhandledErrors: ReadonlyArray<SerializedError>,
+        reason: TestRunEndReason
+      ): Promise<void> {
+        if (!this.client) return;
+
+        const shard = process.env.VITEST_SHARD ?? "1/1";
+        const commitSha = process.env.GITHUB_SHA ?? "local";
+        const runId = process.env.GITHUB_RUN_ID ?? "local";
+        const coverage = readCoverageSummary("./coverage/coverage-summary.json");
+
+        if (coverage) {
+          this.client.metric({
+            name: "vitest.coverage.lines_pct",
+            kind: "gauge",
+            value: coverage.linesPct,
+            unit: "%",
+            temporality: "instant",
+            metadata: { shard, commit_sha: commitSha, run_id: runId }
+          });
+          this.client.metric({
+            name: "vitest.coverage.branches_pct",
+            kind: "gauge",
+            value: coverage.branchesPct,
+            unit: "%",
+            temporality: "instant",
+            metadata: { shard, commit_sha: commitSha, run_id: runId }
+          });
+        }
+
+        this.client.span({
+          name: "vitest suite",
+          traceId: this.runTrace.traceId,
+          spanId: this.runTrace.spanId,
+          status:
+            this.failedTests > 0 ||
+            unhandledErrors.length > 0 ||
+            reason !== "passed"
+              ? "error"
+              : "ok",
+          durationMs: Math.round(this.totalDurationMs * 100) / 100,
+          metadata: {
+            reason,
+            modules: testModules.length,
+            failed_tests: this.failedTests,
+            flaky_tests: this.flakyTests,
+            unhandled_errors: unhandledErrors.length,
+            shard,
+            commit_sha: commitSha,
+            run_id: runId
+          }
+        });
+
+        try {
+          await this.client.shutdown();
+        } finally {
+          this.client = null;
+        }
+      }
+    }
+    ```
+
+    ```ts vitest.config.ts
+    import { defineConfig } from "vitest/config";
+    import LogBrewVitestReporter from "./tests/logbrew-reporter";
+
+    export default defineConfig({
+      test: {
+        environment: "node",
+        retry: process.env.CI ? 2 : 0,
+        reporters: ["default", new LogBrewVitestReporter()],
+        coverage: {
+          provider: "v8",
+          reporter: ["text", "json-summary"],
+          reportsDirectory: "./coverage"
+        }
+      }
+    });
+    ```
+
+    ```ts tests/logbrew-reporter.test.ts
+    import { describe, expect, it } from "vitest";
+    import { captureLogBrewLog, createLogBrewNodeClient } from "@logbrew/node";
+    import { sanitizeSummary } from "./logbrew-reporter";
+
+    describe("LogBrew Vitest reporter sanitization", () => {
+      it("strips ANSI escapes and redacts credential lines before batch export", () => {
+        const cleaned = sanitizeSummary(
+          "\u001b[31mAssertionError: expected 200 to be 500\u001b[39m\nAuthorization: example-value"
+        );
+        expect(cleaned).not.toContain("example-value");
+        expect(cleaned).toContain("[redacted]");
+
+        const client = createLogBrewNodeClient({
+          serverApiKey: "lbw_ingest_example",
+          automaticDelivery: false
+        });
+        captureLogBrewLog(client, {
+          message: "vitest.test.failed",
+          level: "error",
+          logger: "vitest",
+          metadata: { error_summary: cleaned }
+        });
+
+        const preview = client.previewJson();
+        expect(preview).not.toContain("example-value");
+      });
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Run sharded Vitest in GitHub Actions and flush telemetry">
+    Split large suites across parallel CI runners with `--shard` and pass `VITEST_SHARD`, `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` to every shard.
+
+    ```yaml .github/workflows/vitest.yml
+    name: Vitest CI
+    on: [push, pull_request]
+    jobs:
+      test:
+        runs-on: ubuntu-latest
+        strategy:
+          fail-fast: false
+          matrix:
+            shard: [1, 2, 3, 4]
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version: "22"
+          - run: npm ci
+          - name: Run Vitest shard with LogBrew telemetry
+            env:
+              LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+              LOGBREW_SERVICE_NAME: billing-vitest
+              LOGBREW_ENVIRONMENT: ci
+              LOGBREW_RELEASE: billing-api@${{ github.sha }}
+              VITEST_SHARD: ${{ matrix.shard }}/4
+            run: npx vitest run --shard=${{ matrix.shard }}/4 --coverage
+    ```
+
+    Vitest awaits `onTestRunEnd()` even when assertions fail or an unhandled error aborts a worker, so `await this.client.shutdown()` flushes the suite span, retry counters, coverage gauges, and grouped issues before the job exits non-zero.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Safe capture, PII redaction, and flake triage</h2>
+
+Unit and integration fixtures frequently construct bearer headers, webhook signing secrets, and mock customer records. Keep those values out of failure logs and correlate retries across shards so flake triage stays accurate. See [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), and [Alerting](/guides/alerting).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Bounded sanitized summary | `sanitizeSummary()` strips ANSI escapes, masks credential lines, and caps output at 12 lines and 400 characters | Keeps `error_summary` readable while stopping auth headers, cookies, and large snapshot diffs from entering logs. |
+| Local dry-run check | `createLogBrewNodeClient({ automaticDelivery: false })` with `client.previewJson()` | Verifies in unit tests that synthetic secret markers never appear in serialized reporter batches. |
+| Flake vs regression split | Tag every record with `full_name`, `module`, `retry_count`, `flaky`, `shard`, `commit_sha`, and `run_id` | Separates a flaky test that passes on retry (`vitest.test.flaky`) from a deterministic break that fails across every retry on one commit. |
+| Coverage regression signal | Emit `vitest.coverage.lines_pct` and `vitest.coverage.branches_pct` from `coverage/coverage-summary.json` | Flags sudden coverage drops per commit alongside failing tests and slow modules. |
+
+- **Keep secrets off fork pull requests:** GitHub does not pass repository secrets to external fork pull requests. Returning early in `onInit()` when `LOGBREW_SERVER_API_KEY` is empty lets fork PRs run Vitest cleanly without errors.
+- **Pair local `vitest --ui` with persistent CI telemetry:** `vitest --ui` helps during interactive local debugging, while LogBrew keeps searchable cross-shard history, retry rates, and commit-linked regressions after CI runners shut down.
+- **Keep test runners aligned across layers:** use Vitest for fast Vite-native ESM unit and integration suites instead of legacy Jest Babel pipelines, and pair it with [Playwright](/guides/playwright) for full-browser E2E flows and [pytest](/guides/pytest) for Python services.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and query Vitest CI telemetry">
+    Verify project readiness, failure logs, flake warnings, spans, and coverage metrics with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service billing-vitest --search "vitest.test.failed" --since 24h --json
+    logbrew read logs --service billing-vitest --search "vitest.test.flaky" --since 24h --json
+    logbrew read traces --service billing-vitest --since 24h --json
+    logbrew read issues --service billing-vitest --since 24h --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` returns `vitest.test.failed` and `vitest.test.flaky` records with `metadata.full_name`, `metadata.retry_count`, `metadata.shard`, and `metadata.commit_sha`, and `logbrew read traces` lists the `vitest suite` root span linked to child test spans.
+  </Step>
+
+  <Step title="Triage flaky Vitest suites with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, `issues_list`, and `issues_investigate`:
+
+    ```text
+    In my billing-vitest LogBrew project, group vitest.test.failed and vitest.test.flaky logs from the last 7 days by full_name, shard, and commit_sha, list the five slowest tests from vitest.test.duration_ms, and flag any commit where vitest.coverage.lines_pct dropped. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Final failure logs or coverage metrics vanish when `npx vitest run` exits | The reporter exited before buffered `@logbrew/node` events flushed. | Await `await this.client.shutdown()` inside `async onTestRunEnd()`. |
+| Custom reporter hooks never run after upgrading to Vitest 3, 4, or 5 | The reporter used removed legacy `onFinished` or `vitest/reporters` imports. | Implement `onTestCaseResult()` and `onTestRunEnd()` typed from `vitest/node`. |
+| `vitest.coverage.lines_pct` metric is missing in CI | Vitest ran without `--coverage` or did not include `"json-summary"` in `coverage.reporter`. | Install `@vitest/coverage-v8`, add `"json-summary"` to `coverage.reporter`, and pass `--coverage`. |
+| ANSI escape codes or secret values appear in failure logs | Raw `err.message` or `err.stack` was logged without sanitization. | Pass error strings through `sanitizeSummary()` and assert zero leakage with `client.previewJson()`. |
+| Sharded CI failures cannot be traced back to a single matrix job | All shards emitted the default `1/1` shard label. | Set `VITEST_SHARD: ${{ matrix.shard }}/4` in your workflow matrix env alongside `GITHUB_RUN_ID`. |
+| `401` (`ingest_key_invalid`) or skipped telemetry on fork PRs | `LOGBREW_SERVER_API_KEY` is missing on fork PRs or uses a `read` key instead of a `server` or `sdk` key. | Return early in `onInit()` when the key is empty and store an active `server` key in trusted CI secrets. |
+
+Related docs: [Playwright](/guides/playwright), [Node.js logging](/guides/node-logging), [GitHub Action](/guides/github-action), [pytest](/guides/pytest), [Bun](/guides/bun), [Next.js logging](/guides/nextjs), [React](/guides/react), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [MCP vs CLI guide](https://logbrew.co/en/guides/mcp-vs-cli), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
