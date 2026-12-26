@@ -1,0 +1,381 @@
+---
+title: "使用 LogBrew 实现 dbt Core 数据流水线可观测性"
+sidebarTitle: "dbt Core"
+description: "使用 logbrew-sdk 解析 dbt Core 的 run_results.json 模型执行耗时、影响行数指标、模式测试失败、链路追踪与结构化日志并发送至 LogBrew，再通过 LogBrew CLI 与托管 MCP 服务器关联排障并定位上游发布变更。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度且无需绑定银行卡。
+
+数据质量检查只能判断数据仓库字段是否通过 `not_null` 或 `unique` 断言，而数据可观测性能够揭示
+流水线中断原因、模型耗时退化趋势以及破坏下游数据表的上游服务发布版本。每次运行 `dbt build`、
+`dbt run` 或 `dbt test` 时，dbt Core 都会将节点耗时、行数和失败详情写入
+`target/run_results.json`，而 `dbt source freshness` 会将数据源新鲜度结果写入
+`target/sources.json`。
+
+本指南在 Python `3.10` 或更高版本中使用 `logbrew-sdk`（`0.1.38`）解析 dbt Core 运行产物，
+向 `https://api.logbrew.co/v1/events` 发送关联链路追踪、单模型耗时与行数 Gauge 指标、
+结构化日志及分组失败问题。写入后，数据仓库转换任务与应用日志、链路追踪和发布记录并列展示，
+工程师与 AI 编程代理可通过 [LogBrew CLI](/zh-Hans/reference/cli) 或托管于
+`https://logbrew.co/mcp` 的 [LogBrew MCP 服务器](/zh-Hans/guides/mcp) 直接排查失败模型。
+
+| 信号 | LogBrew 类型 | 含义 |
+| --- | --- | --- |
+| `dbt build` 与 `dbt <unique_id>` | Span | 每个 `invocation_id` 对应一条根链路，并为每个模型、种子、快照与测试创建子 Span |
+| `dbt.node.execution_time_ms` | Gauge 指标 | 节点毫秒级执行时长，用于及时发现 SQL 性能回退 |
+| `dbt.node.rows_affected` | Gauge 指标 | 适配器返回或写入的行数，用于发现静默零行加载 |
+| `dbt` 节点状态记录 | Log | 携带 `dbt_invocation_id`、`dbt_unique_id` 与 `dbt_status` 的 `info` 或 `error` 结构化日志 |
+| 失败的模型或模式测试 | Issue | 当节点状态为 `error` 或 `fail` 时创建的分组 `error` 问题，可直接分诊与告警 |
+
+- **即使 `dbt build` 以非零状态退出也上报失败：** 在调用上报脚本前先捕获 dbt 退出码并在最后返回原退出码，让 CI 正确标记失败的同时在 LogBrew 中完整保留链路与问题。
+- **将数据仓库异常与服务发布关联：** 使用 Git SHA 或镜像标签设置 `LOGBREW_RELEASE`，把 dbt 测试失败与同一项目中的模式变更或上游服务发布对齐。
+- **避免在遥测中发送原始 SQL 字面量：** 只上报节点 ID、状态、耗时、行数及脱敏后的测试摘要，不发送表行样本或数据仓库凭据。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 在 Python `3.10` 或更高版本中运行 `dbt-core`（`1.8` 或更高版本），并配置好 `dbt-postgres`、`dbt-snowflake` 或 `dbt-bigquery` 等适配器。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。将密钥保存至用户所属的 `0600` 文件或 CI 密钥管理器，切勿提交到代码库。参阅 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create analytics-dbt --kind server --runtime python --environment production \
+  --ingest-key-file "$HOME/.logbrew/analytics-dbt.server" --json
+python3 -m pip install "logbrew-sdk>=0.1.38"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/analytics-dbt.server")"
+export LOGBREW_SERVICE_NAME="analytics-dbt"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="analytics-dbt@${GITHUB_SHA:-local}"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，`logbrew-sdk` 会自动读取
+`LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT` 与
+`LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>向 LogBrew 上报 dbt Core 运行结果</h2>
+
+每次执行 `dbt build` 或 `dbt test` 后发送 `target/run_results.json`，并在需要时于
+`dbt source freshness` 后上报 `target/sources.json`。
+
+<Steps>
+  <Step title="使用 logbrew-sdk 解析 target/run_results.json">
+    将 `report_dbt_run.py` 保存在 `dbt_project.yml` 同级目录。该脚本通过
+    `HttpTransport()` 初始化一个 `LogBrewClient`，为每个节点发送子 Span、瞬时 Gauge
+    指标、结构化日志及针对 `error` 或 `fail` 节点的分组问题，最后调用
+    `client.shutdown()` 刷出队列。如需跟踪数据源新鲜度检查，可使用
+    `report_dbt_freshness.py`。
+
+    <CodeGroup>
+
+    ```python report_dbt_run.py
+    from __future__ import annotations
+
+    import json
+    import uuid
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from logbrew_sdk import HttpTransport, LogBrewClient
+
+
+    def main() -> int:
+        artifact = Path("target/run_results.json")
+        if not artifact.exists():
+            return 0
+
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+        invocation_id = str(payload.get("metadata", {}).get("invocation_id", "unknown"))
+        trace_id = uuid.uuid4().hex
+        root_span_id = uuid.uuid4().hex[:16]
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        total_ms = 0.0
+        failed_nodes = 0
+
+        client = LogBrewClient.create(transport=HttpTransport())
+        try:
+            for entry in payload.get("results", []):
+                node_id = str(entry.get("unique_id", "unknown"))
+                status = str(entry.get("status", "unknown"))
+                elapsed_ms = round(float(entry.get("execution_time", 0.0)) * 1000.0, 2)
+                total_ms += elapsed_ms
+                failed = status in {"error", "fail"}
+                if failed:
+                    failed_nodes += 1
+
+                meta: dict[str, str | int | float | bool | None] = {
+                    "dbt_invocation_id": invocation_id,
+                    "dbt_unique_id": node_id,
+                    "dbt_status": status,
+                    "dbt_execution_time_ms": elapsed_ms,
+                }
+                rows = entry.get("adapter_response", {}).get("rows_affected")
+                if isinstance(rows, int):
+                    meta["dbt_rows_affected"] = rows
+
+                client.span(
+                    f"evt_span_{uuid.uuid4().hex[:12]}",
+                    now,
+                    {
+                        "name": f"dbt {node_id}",
+                        "traceId": trace_id,
+                        "spanId": uuid.uuid4().hex[:16],
+                        "parentSpanId": root_span_id,
+                        "status": "error" if failed else "ok",
+                        "durationMs": elapsed_ms,
+                        "metadata": meta,
+                    },
+                )
+                client.metric(
+                    f"evt_metric_{uuid.uuid4().hex[:12]}",
+                    now,
+                    {
+                        "name": "dbt.node.execution_time_ms",
+                        "kind": "gauge",
+                        "value": elapsed_ms,
+                        "unit": "ms",
+                        "temporality": "instant",
+                        "metadata": meta,
+                    },
+                )
+                if isinstance(rows, int):
+                    client.metric(
+                        f"evt_metric_{uuid.uuid4().hex[:12]}",
+                        now,
+                        {
+                            "name": "dbt.node.rows_affected",
+                            "kind": "gauge",
+                            "value": float(rows),
+                            "unit": "1",
+                            "temporality": "instant",
+                            "metadata": meta,
+                        },
+                    )
+                client.log(
+                    f"evt_log_{uuid.uuid4().hex[:12]}",
+                    now,
+                    {
+                        "message": f"dbt node {node_id} finished with status {status}",
+                        "level": "error" if failed else "info",
+                        "logger": "dbt",
+                        "metadata": meta,
+                    },
+                )
+                if failed:
+                    summary = str(entry.get("message") or f"dbt node {node_id} failed")[:240]
+                    client.issue(
+                        f"evt_issue_{uuid.uuid4().hex[:12]}",
+                        now,
+                        {
+                            "title": f"dbt {status}: {node_id}",
+                            "level": "error",
+                            "message": summary,
+                            "metadata": meta,
+                        },
+                    )
+
+            client.span(
+                f"evt_span_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "name": "dbt build",
+                    "traceId": trace_id,
+                    "spanId": root_span_id,
+                    "status": "error" if failed_nodes else "ok",
+                    "durationMs": round(total_ms, 2),
+                    "metadata": {
+                        "dbt_invocation_id": invocation_id,
+                        "dbt_failed_nodes": failed_nodes,
+                    },
+                },
+            )
+        finally:
+            client.shutdown()
+        return 0
+
+
+    if __name__ == "__main__":
+        raise SystemExit(main())
+    ```
+
+    ```python report_dbt_freshness.py
+    from __future__ import annotations
+
+    import json
+    import uuid
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from logbrew_sdk import HttpTransport, LogBrewClient
+
+
+    def main() -> int:
+        artifact = Path("target/sources.json")
+        if not artifact.exists():
+            return 0
+
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        client = LogBrewClient.create(transport=HttpTransport())
+        try:
+            for source in payload.get("results", []):
+                unique_id = str(source.get("unique_id", "unknown"))
+                status = str(source.get("status", "unknown"))
+                level = "error" if status == "error" else ("warning" if status == "warn" else "info")
+                meta: dict[str, str | int | float | bool | None] = {
+                    "dbt_source_id": unique_id,
+                    "dbt_freshness_status": status,
+                }
+                client.log(
+                    f"evt_log_{uuid.uuid4().hex[:12]}",
+                    now,
+                    {
+                        "message": f"dbt source freshness {unique_id}: {status}",
+                        "level": level,
+                        "logger": "dbt.freshness",
+                        "metadata": meta,
+                    },
+                )
+                if status == "error":
+                    client.issue(
+                        f"evt_issue_{uuid.uuid4().hex[:12]}",
+                        now,
+                        {
+                            "title": f"dbt stale source: {unique_id}",
+                            "level": "error",
+                            "message": f"Source {unique_id} exceeded error_after threshold",
+                            "metadata": meta,
+                        },
+                    )
+        finally:
+            client.shutdown()
+        return 0
+
+
+    if __name__ == "__main__":
+        raise SystemExit(main())
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="运行 dbt build 并保留原始退出码">
+    包装 `dbt build` 确保即便模型或模式测试失败也会执行 `report_dbt_run.py`。在
+    GitHub Actions 中为上报步骤加上 `if: always()`，让工作流按失败结束的同时将链路与
+    问题完整送达 LogBrew。
+
+    <CodeGroup>
+
+    ```bash run-dbt.sh
+    #!/usr/bin/env bash
+    set -uo pipefail
+
+    dbt build --profiles-dir .
+    DBT_EXIT=$?
+
+    python3 report_dbt_run.py
+    exit "$DBT_EXIT"
+    ```
+
+    ```yaml .github/workflows/dbt-build.yml
+    - name: Run dbt build
+      run: dbt build --profiles-dir .
+
+    - name: Report dbt results to LogBrew
+      if: always()
+      env:
+        LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+        LOGBREW_SERVICE_NAME: analytics-dbt
+        LOGBREW_ENVIRONMENT: production
+        LOGBREW_RELEASE: analytics-dbt@${{ github.sha }}
+      run: python3 report_dbt_run.py
+    ```
+
+    </CodeGroup>
+
+    **检查点：** `bash run-dbt.sh` 返回 dbt 实际的退出码，且 `report_dbt_run.py`
+    以 `0` 退出且无 HTTP `401` 或校验错误。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 验证 dbt 信号</h2>
+
+<Steps>
+  <Step title="使用 CLI 查看 dbt 链路、指标、日志与问题">
+    使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）检查项目就绪状态并回读
+    模型耗时、执行链路、日志与失败测试问题：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read traces --service analytics-dbt --since 1h --json
+    logbrew read metrics --service analytics-dbt --since 1h --json
+    logbrew read logs --service analytics-dbt --since 1h --json
+    logbrew read issues --service analytics-dbt --since 1h --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部七项检查，`read traces` 列出包含子节点 Span
+    的 `dbt build` 根链路，`read metrics` 返回 `dbt.node.execution_time_ms` 与
+    `dbt.node.rows_affected`，`read issues` 对每个失败的模型或测试完成分组。
+  </Step>
+
+  <Step title="通过 MCP 诊断损坏的 dbt 模型">
+    将任意 AI 编程代理连接至 `https://logbrew.co/mcp`，即可调用全部 40 个托管 MCP
+    工具（28 个只读、9 个写入与 3 个破坏性操作），包括 `issues_investigate`、
+    `traces_list`、`metrics_series` 与 `logs_list`：
+
+    ```text
+    In my production LogBrew project, find the newest analytics-dbt error issues and slowest dbt.node.execution_time_ms models from the last 24 hours. Inspect the linked dbt build trace and check recent application releases that may have changed upstream schemas. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 权限范围请参阅 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+    如需在模型失败或耗时飙升时发送 Slack、Discord、Teams、邮件或 Webhook 通知，请配置
+    [告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 失败的 `dbt build` 跳过了 `report_dbt_run.py` | Shell 选项 `set -e` 在上报脚本执行前中止了任务。 | 关闭 `set -e` 后捕获 `DBT_EXIT=$?`，运行 `report_dbt_run.py` 并以 `exit "$DBT_EXIT"` 退出，或在 CI 中使用 `if: always()`。 |
+| 缺少 `target/run_results.json` | Jinja 或 YAML 解析错误在执行前终止了 dbt。 | 使用 `artifact.exists()` 保护脚本，如需编译期日志请用 [向 LogBrew 发送 Python 日志](/zh-Hans/guides/send-python-logs) 转发 stdout/stderr。 |
+| SDK 抛出 `metric temporality for gauge must be non-empty` | `client.metric(...)` 遗漏了必填字段 `temporality`。 | 在每条 `"kind": "gauge"` 指标载荷中加入 `"temporality": "instant"`。 |
+| 脚本返回 HTTP `401` | `LOGBREW_SERVER_API_KEY` 未设置或误用了 `read` 密钥而非 `server` 密钥。 | 导出有效的 `server` 接入密钥（`lbw_ingest_...`）并用 `logbrew doctor` 验证。 |
+| 短时 CI 任务丢失末尾事件 | 后台批次尚未刷出时 Python 进程已退出。 | 始终在 `finally` 块中调用 `client.shutdown()`，确保 `HttpTransport()` 在退出前发完队列。 |
+| 测试失败消息泄露行数据或密钥 | 自定义 dbt 测试打印了原始列值或连接字符串。 | 调用 `client.issue(...)` 前截断并脱敏 `entry.get("message")`，并查阅 [安全采集](/zh-Hans/guides/safe-capture)。 |
+
+相关文档：[Apache Airflow](/zh-Hans/guides/airflow)、
+[PostgreSQL](/zh-Hans/guides/postgresql)、
+[MySQL](/zh-Hans/guides/mysql)、
+[SQL Server](/zh-Hans/guides/sql-server)、
+[Python 日志](/zh-Hans/guides/python-logging)、
+[向 LogBrew 发送 Python 日志](/zh-Hans/guides/send-python-logs)、
+[GitHub Action](/zh-Hans/guides/github-action)、
+[GitLab CI](/zh-Hans/guides/gitlab-ci)、
+[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 以及
+[使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[Python 日志指南](https://logbrew.co/en/guides/python-logging)、
+[监控工具对比](https://logbrew.co/en/guides/monitoring-comparison)、
+[LogBrew 与 Datadog 定价对比](https://logbrew.co/en/alternatives/datadog-pricing)
+以及 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
