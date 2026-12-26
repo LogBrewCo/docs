@@ -1,0 +1,582 @@
+---
+title: "Logging di job APScheduler, errori e arresto pulito"
+sidebarTitle: "APScheduler"
+description: "Registra eventi APScheduler eseguiti, in errore, mancati e max-instances con logbrew-sdk, proteggi gli argomenti, esegui flush all'arresto e testa offline."
+---
+
+<section>
+
+LogBrew è una piattaforma di osservabilità per sviluppatori e agenti di programmazione, con un piano gratuito generoso senza carta di credito.
+
+I servizi e i worker Python usano `APScheduler` (`3.11.4`) per eseguire job a intervalli, cron o una tantum dentro `BackgroundScheduler` o `AsyncIOScheduler`. I job pianificati falliscono in silenzio in tre modi ricorrenti: un job solleva un'eccezione in un thread worker senza avvisi, un'esecuzione lenta provoca scarti `EVENT_JOB_MISSED` o `EVENT_JOB_MAX_INSTANCES` che non entrano nel corpo del job, oppure il processo termina prima dello svuotamento della telemetria in coda. Registrare `job.args`, `job.kwargs` o `event.retval` grezzi rischia anche di esporre email dei clienti e token API. Questa guida collega i listener di `APScheduler`, `use_logbrew_trace()`, `LogBrewLoggingHandler` e `create_issue_attributes_from_exception()` con `logbrew-sdk` (`0.1.38`) così ogni esecuzione consegna log, trace, metriche e problemi correlati senza esporre payload.
+
+| Segnale APScheduler | Pattern consigliato | Destinazione | Cosa cattura |
+| --- | --- | --- | --- |
+| Eventi di esecuzione, mancati e sovrapposti | `scheduler.add_listener()` su `EVENT_JOB_EXECUTED`, `EVENT_JOB_MISSED` e `EVENT_JOB_MAX_INSTANCES` | `logs`, `metrics` | `job_id`, `jobstore`, `trigger`, `outcome`, `schedule_delay_ms` e contatori `apscheduler.job.events` |
+| Errori non gestiti dei job | Ramo `EVENT_JOB_ERROR` che chiama `create_issue_attributes_from_exception()` | `issues`, `logs`, `metrics` | Tipo di eccezione, frame dello stack, `job_id` e `trigger` senza `job.args`, `job.kwargs` o `event.retval` |
+| Log nel job e durata | Wrapper `traced_job()` con `use_logbrew_trace()` e `LogBrewLoggingHandler` | `logs`, `traces`, `metrics` | Correlazione `traceId` per esecuzione, durata dello span e gauge `apscheduler.job.duration_ms` |
+| Arresto ordinato del processo | `scheduler.shutdown(wait=True)` prima di `handler.close()` e `client.shutdown()` | `logs`, `traces`, `metrics`, `issues` | Gli ultimi eventi dei listener vengono inviati del tutto prima dell'uscita |
+
+- **Consenti solo nomi sicuri di `job_id` e `trigger` invece di registrare `job.args`, `job.kwargs` o `event.retval`.** Emetti solo identificatori sicuri e nomi di classe trigger (`IntervalTrigger`, `CronTrigger`, `DateTrigger`) così email dei clienti, token e valori restituiti restano fuori dalla telemetria.
+- **Iscriviti a `EVENT_JOB_MISSED` e `EVENT_JOB_MAX_INSTANCES` oltre a `EVENT_JOB_EXECUTED` ed `EVENT_JOB_ERROR`.** Le esecuzioni mancate o bloccate per sovrapposizione non entrano mai nella funzione del job e solo i listener dello scheduler possono segnalarle.
+- **Chiama `scheduler.shutdown(wait=True)` prima di `client.shutdown()`.** Attendere la fine dei job attivi permette agli ultimi callback dei listener di accodare i propri eventi prima che il client LogBrew svuoti la coda e si chiuda.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Prima di iniziare</h2>
+
+- Usa Python `3.10` o successivo (`APScheduler` `3.11.4` e `logbrew-sdk` `0.1.38` funzionano su Python `3.10+`).
+- Crea un progetto e una chiave di ingestione `server` (`lbw_ingest_...`) con la [CLI di LogBrew](/it/guides/cli) (`v0.1.102`). Anche una chiave `sdk` funziona per l'ingestione SDK, mentre una chiave `read` può solo interrogare la telemetria. Vedi [Tipi di chiave di progetto](/it/guides/verify-setup#project-key-kinds).
+- Conserva `LOGBREW_SERVER_API_KEY` nel tuo gestore di segreti o in un file `0600` del proprietario, mai nel controllo versione.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-scheduler \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-scheduler.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-scheduler.server")"
+export LOGBREW_SERVICE_NAME="billing-scheduler"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-scheduler@1.0.0"
+```
+
+Installa APScheduler e l'SDK Python di LogBrew:
+
+```bash
+python3 -m pip install "APScheduler>=3.11,<4" "logbrew-sdk>=0.1.38,<0.2"
+```
+
+Se ometti `api_key`, `LogBrewClient.create()` legge automaticamente `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT` e `LOGBREW_RELEASE`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Strumenta listener APScheduler, trace dei job e arresto</h2>
+
+Collega un listener eventi a `BackgroundScheduler` (o `AsyncIOScheduler`) per `EVENT_JOB_EXECUTED`, `EVENT_JOB_ERROR`, `EVENT_JOB_MISSED` e `EVENT_JOB_MAX_INSTANCES`, poi avvolgi le funzioni job con `traced_job()` così le chiamate `logging` standard di Python ereditano `traceId` e `spanId` attivi.
+
+<Steps>
+  <Step title="Aggiungi listener sicuri, tracciamento dei job e arresto ordinato">
+    Salva `apscheduler_observability.py` accanto al punto di ingresso `worker_scheduler.py`. `attach_apscheduler_telemetry()` salta la telemetria in modo pulito quando `LOGBREW_SERVER_API_KEY` è vuota, mappa gli ID non elencati su `"unlisted_job"` e restituisce `shutdown_gracefully()` per completare i job in corso prima dello svuotamento di `LogBrewClient`.
+
+    <CodeGroup>
+
+    ```python apscheduler_observability.py
+    from __future__ import annotations
+
+    from datetime import datetime, timezone
+    from functools import wraps
+    import logging
+    import os
+    import time
+    from typing import Callable, ParamSpec, TypeVar
+    from uuid import uuid4
+
+    from apscheduler.events import (
+        EVENT_JOB_ERROR,
+        EVENT_JOB_EXECUTED,
+        EVENT_JOB_MAX_INSTANCES,
+        EVENT_JOB_MISSED,
+        JobEvent,
+        JobExecutionEvent,
+        JobSubmissionEvent,
+    )
+    from apscheduler.schedulers.base import BaseScheduler
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        Transport,
+        create_issue_attributes_from_exception,
+        create_logbrew_trace_context,
+        use_logbrew_trace,
+    )
+
+    P = ParamSpec("P")
+    R = TypeVar("R")
+
+    ALLOWED_TRIGGERS = frozenset({"IntervalTrigger", "CronTrigger", "DateTrigger"})
+    MAX_ID_LEN = 64
+    EVENT_MASK = (
+        EVENT_JOB_EXECUTED
+        | EVENT_JOB_ERROR
+        | EVENT_JOB_MISSED
+        | EVENT_JOB_MAX_INSTANCES
+    )
+    OUTCOME_BY_CODE = {
+        EVENT_JOB_EXECUTED: "executed",
+        EVENT_JOB_ERROR: "error",
+        EVENT_JOB_MISSED: "missed",
+        EVENT_JOB_MAX_INSTANCES: "max_instances",
+    }
+
+
+    def utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+    def safe_trigger_name(scheduler: BaseScheduler, job_id: str) -> str:
+        job = scheduler.get_job(job_id)
+        if job is None:
+            return "unknown"
+        trigger_name = type(job.trigger).__name__
+        return trigger_name if trigger_name in ALLOWED_TRIGGERS else "other"
+
+
+    def scheduled_time_utc(event: JobEvent) -> datetime | None:
+        scheduled: datetime | None = None
+        if isinstance(event, JobExecutionEvent):
+            scheduled = event.scheduled_run_time
+        elif isinstance(event, JobSubmissionEvent) and event.scheduled_run_times:
+            scheduled = event.scheduled_run_times[0]
+        if scheduled is None:
+            return None
+        if scheduled.tzinfo is None:
+            return scheduled.replace(tzinfo=timezone.utc)
+        return scheduled.astimezone(timezone.utc)
+
+
+    def attach_apscheduler_telemetry(
+        scheduler: BaseScheduler,
+        *,
+        allowed_job_ids: frozenset[str] | None = None,
+        api_key: str | None = None,
+        transport: Transport | None = None,
+        automatic_delivery: bool | None = None,
+    ) -> tuple[LogBrewClient | None, Callable[[], None]]:
+        resolved_key = (
+            api_key if api_key is not None else os.environ.get("LOGBREW_SERVER_API_KEY", "")
+        ).strip()
+        if not resolved_key:
+            return None, lambda: scheduler.shutdown(wait=True) if scheduler.running else None
+
+        client = LogBrewClient.create(
+            api_key=resolved_key,
+            transport=transport or HttpTransport(),
+            automatic_delivery=automatic_delivery,
+        )
+        logger = logging.getLogger("jobs.apscheduler")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = LogBrewLoggingHandler(client, level=logging.INFO)
+        logger.addHandler(handler)
+
+        def _safe_job_id(raw_job_id: str) -> str:
+            clean = raw_job_id[:MAX_ID_LEN]
+            if allowed_job_ids is not None and clean not in allowed_job_ids:
+                return "unlisted_job"
+            return clean
+
+        def _on_job_event(event: JobEvent) -> None:
+            outcome = OUTCOME_BY_CODE.get(event.code)
+            if outcome is None:
+                return
+
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            job_id = _safe_job_id(event.job_id)
+            trigger = safe_trigger_name(scheduler, event.job_id)
+            md: dict[str, str | int | float | bool] = {
+                "job_id": job_id,
+                "jobstore": str(event.jobstore)[:MAX_ID_LEN],
+                "trigger": trigger,
+                "outcome": outcome,
+            }
+            scheduled = scheduled_time_utc(event)
+            if scheduled is not None:
+                md["scheduled_run_time"] = scheduled.isoformat().replace("+00:00", "Z")
+                md["schedule_delay_ms"] = round(
+                    max(0.0, (now_dt - scheduled).total_seconds() * 1000.0), 2
+                )
+
+            if event.code == EVENT_JOB_ERROR and isinstance(event, JobExecutionEvent):
+                exc = event.exception or RuntimeError("APScheduler job failed without exception")
+                md["error_type"] = type(exc).__name__
+                client.issue(
+                    f"evt_apsched_issue_{uuid4().hex}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        exc,
+                        title=f"APScheduler job {job_id} raised {type(exc).__name__}",
+                        message=f"Job {job_id} failed with {type(exc).__name__}",
+                        mechanism="apscheduler.listener",
+                        handled=False,
+                        metadata=md,
+                    ),
+                )
+
+            level = (
+                "info"
+                if outcome == "executed"
+                else ("warning" if outcome in {"missed", "max_instances"} else "error")
+            )
+            client.log(
+                f"evt_apsched_log_{uuid4().hex}",
+                now,
+                {
+                    "level": level,
+                    "message": f"apscheduler.job.{outcome}",
+                    "logger": "jobs.apscheduler",
+                    "metadata": md,
+                },
+            )
+            client.metric(
+                f"evt_apsched_metric_{uuid4().hex}",
+                now,
+                {
+                    "name": "apscheduler.job.events",
+                    "kind": "counter",
+                    "temporality": "delta",
+                    "value": 1,
+                    "unit": "1",
+                    "metadata": {
+                        "job_id": job_id,
+                        "trigger": trigger,
+                        "outcome": outcome,
+                    },
+                },
+            )
+
+        scheduler.add_listener(_on_job_event, EVENT_MASK)
+
+        def shutdown_gracefully() -> None:
+            try:
+                if scheduler.running:
+                    scheduler.shutdown(wait=True)
+            finally:
+                scheduler.remove_listener(_on_job_event)
+                logger.removeHandler(handler)
+                handler.close()
+                client.shutdown()
+
+        return client, shutdown_gracefully
+
+
+    def traced_job(client: LogBrewClient | None, job_id: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+        def decorator(func: Callable[P, R]) -> Callable[P, R]:
+            @wraps(func)
+            def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+                if client is None:
+                    return func(*args, **kwargs)
+                trace = create_logbrew_trace_context()
+                start = time.monotonic()
+                status = "ok"
+                try:
+                    with use_logbrew_trace(trace):
+                        return func(*args, **kwargs)
+                except Exception:
+                    status = "error"
+                    raise
+                finally:
+                    duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+                    now = utc_now()
+                    with use_logbrew_trace(trace):
+                        client.span(
+                            f"evt_apsched_span_{uuid4().hex}",
+                            now,
+                            {
+                                "name": f"apscheduler {job_id}",
+                                "traceId": trace.trace_id,
+                                "spanId": trace.span_id,
+                                "status": status,
+                                "durationMs": duration_ms,
+                                "metadata": {"job_id": job_id, "status": status},
+                            },
+                        )
+                        client.metric(
+                            f"evt_apsched_dur_{uuid4().hex}",
+                            now,
+                            {
+                                "name": "apscheduler.job.duration_ms",
+                                "kind": "gauge",
+                                "temporality": "instant",
+                                "value": duration_ms,
+                                "unit": "ms",
+                                "metadata": {"job_id": job_id, "status": status},
+                            },
+                        )
+
+            return wrapper
+
+        return decorator
+    ```
+
+    ```python worker_scheduler.py
+    from __future__ import annotations
+
+    from datetime import timezone
+    import logging
+    import signal
+    import threading
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from apscheduler_observability import attach_apscheduler_telemetry, traced_job
+
+    logger = logging.getLogger("jobs.apscheduler")
+    ALLOWED_JOBS = frozenset({"sync_invoices", "cleanup_expired_tokens"})
+
+
+    def main() -> None:
+        stop_event = threading.Event()
+        scheduler = BackgroundScheduler(timezone=timezone.utc)
+        client, shutdown_gracefully = attach_apscheduler_telemetry(
+            scheduler,
+            allowed_job_ids=ALLOWED_JOBS,
+        )
+
+        @traced_job(client, "sync_invoices")
+        def sync_invoices() -> None:
+            logger.info("invoice.sync.completed", extra={"batch_count": 24})
+
+        @traced_job(client, "cleanup_expired_tokens")
+        def cleanup_expired_tokens() -> None:
+            logger.info("tokens.cleanup.completed", extra={"deleted_count": 7})
+
+        scheduler.add_job(
+            sync_invoices,
+            trigger="interval",
+            minutes=5,
+            id="sync_invoices",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=30,
+        )
+        scheduler.add_job(
+            cleanup_expired_tokens,
+            trigger="cron",
+            hour=2,
+            minute=0,
+            id="cleanup_expired_tokens",
+            max_instances=1,
+            misfire_grace_time=60,
+        )
+
+        def _handle_stop(signum: int, _frame: object) -> None:
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+
+        scheduler.start()
+        try:
+            stop_event.wait()
+        finally:
+            shutdown_gracefully()
+
+
+    if __name__ == "__main__":
+        main()
+    ```
+
+    </CodeGroup>
+
+    Il listener non legge mai `job.args`, `job.kwargs` o `event.retval`. Se esegui `AsyncIOScheduler` dentro il contesto `lifespan` di [FastAPI](/it/guides/fastapi), passa quell'istanza a `attach_apscheduler_telemetry()` e chiama `shutdown_gracefully()` dopo `yield`.
+  </Step>
+
+  <Step title="Verifica listener e protezione dei segreti offline con RecordingTransport">
+    Esegui un test offline con [pytest](/it/guides/pytest), `BackgroundScheduler`, `RecordingTransport.always_accept()` e `client.preview_json()` per confermare che tutti e quattro gli eventi si attivino e che argomenti, segreti e valori di ritorno restino fuori dai batch.
+
+    ```python test_apscheduler_observability.py
+    from __future__ import annotations
+
+    from datetime import datetime, timedelta, timezone
+    import json
+    import logging
+    import threading
+    import time
+
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from logbrew_sdk import RecordingTransport
+
+    from apscheduler_observability import attach_apscheduler_telemetry, traced_job
+
+    logger = logging.getLogger("jobs.apscheduler")
+
+
+    def test_apscheduler_listeners_and_secret_safety() -> None:
+        transport = RecordingTransport.always_accept()
+        scheduler = BackgroundScheduler(timezone=timezone.utc)
+        client, shutdown_gracefully = attach_apscheduler_telemetry(
+            scheduler,
+            allowed_job_ids=frozenset({"sync_invoices", "failing_sync", "missed_sync", "slow_sync"}),
+            api_key="lbw_ingest_test_placeholder",
+            transport=transport,
+            automatic_delivery=False,
+        )
+        assert client is not None
+
+        done_ok = threading.Event()
+        done_err = threading.Event()
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+
+        @traced_job(client, "sync_invoices")
+        def sync_invoices(customer_email: str, api_token: str) -> str:
+            logger.info("invoice.batch.synced", extra={"batch_size": 12})
+            done_ok.set()
+            return f"raw_secret_retval_{api_token}_{customer_email}"
+
+        def failing_sync(api_token: str) -> None:
+            done_err.set()
+            raise RuntimeError("upstream billing timeout")
+
+        def slow_sync() -> None:
+            slow_started.set()
+            release_slow.wait(timeout=2.0)
+
+        now = datetime.now(timezone.utc)
+        scheduler.add_job(
+            sync_invoices,
+            trigger="date",
+            run_date=now,
+            id="sync_invoices",
+            args=["alice@example.com"],
+            kwargs={"api_token": "tok_secret_999"},
+        )
+        scheduler.add_job(
+            failing_sync,
+            trigger="date",
+            run_date=now,
+            id="failing_sync",
+            kwargs={"api_token": "tok_secret_999"},
+        )
+        scheduler.add_job(
+            lambda: None,
+            trigger="date",
+            run_date=now - timedelta(seconds=10),
+            misfire_grace_time=1,
+            id="missed_sync",
+        )
+        scheduler.add_job(
+            slow_sync,
+            trigger="interval",
+            seconds=0.05,
+            max_instances=1,
+            next_run_time=now,
+            id="slow_sync",
+        )
+
+        scheduler.start()
+        try:
+            assert done_ok.wait(timeout=3.0)
+            assert done_err.wait(timeout=3.0)
+            assert slow_started.wait(timeout=3.0)
+            time.sleep(0.15)
+            release_slow.set()
+        finally:
+            time.sleep(0.1)
+            preview = client.preview_json()
+            shutdown_gracefully()
+
+        assert len(transport.sent_bodies) == 1
+        assert "tok_secret_999" not in preview
+        assert "alice@example.com" not in preview
+        assert "raw_secret_retval_" not in preview
+
+        batch = json.loads(preview)
+        messages = {e["attributes"].get("message") for e in batch["events"] if e["type"] == "log"}
+        assert {
+            "apscheduler.job.executed",
+            "apscheduler.job.error",
+            "apscheduler.job.missed",
+            "apscheduler.job.max_instances",
+            "invoice.batch.synced",
+        } <= messages
+        assert {"log", "metric", "span", "issue"} <= {e["type"] for e in batch["events"]}
+    ```
+
+    Esegui il test con `pytest`:
+
+    ```bash
+    pytest test_apscheduler_observability.py
+    ```
+
+    **Checkpoint:** `pytest` passa offline con `0` chiamate di rete, confermando che `tok_secret_999`, `alice@example.com` e `raw_secret_retval_` non entrano in `client.preview_json()` e che `shutdown_gracefully()` invia log, metriche, span e problemi in `transport.sent_bodies`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Mantieni la telemetria dei job sicura e limitata</h2>
+
+| Rischio | Perché compromette privacy o consegna | Regola sicura |
+| --- | --- | --- |
+| Registrare `job.args`, `job.kwargs` o `event.retval` | Copia email dei clienti, token e output grezzi nei log | Registra solo `job_id`, `jobstore` e nomi di classe trigger in allowlist. |
+| Omettere `EVENT_JOB_MISSED` e `EVENT_JOB_MAX_INSTANCES` | Gli executor saturi scartano i cicli prima di entrare nel corpo del job | Iscriviti a `EVENT_JOB_EXECUTED`, `EVENT_JOB_ERROR`, `EVENT_JOB_MISSED` e `EVENT_JOB_MAX_INSTANCES`. |
+| Chiudere `LogBrewClient` prima di `scheduler.shutdown(wait=True)` | I job attivi terminano dopo la chiusura del client e perdono gli ultimi eventi | Attendi i job attivi con `scheduler.shutdown(wait=True)` prima di `handler.close()` e `client.shutdown()`. |
+| Inserire ID tenant dinamici nei tag `job_id` | Crea cardinalità illimitata su `apscheduler.job.events` e `apscheduler.job.duration_ms` | Mantieni nomi `job_id` statici in `allowed_job_ids` e mappa gli ID sconosciuti a `"unlisted_job"`. |
+| Avviare un `BackgroundScheduler` per ogni worker web | Ogni worker Gunicorn o Uvicorn esegue la stessa pianificazione in parallelo | Esegui APScheduler in un singolo processo dedicato oppure coordina con un lock condiviso. |
+
+LogBrew redige anche lato server i pattern comuni di segreti e le chiavi di metadati sensibili. Vedi [Cattura sicura](/it/guides/safe-capture) e [Logging strutturato](/it/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica la consegna con CLI, live tail e MCP</h2>
+
+<Steps>
+  <Step title="Esegui logbrew doctor">
+    Conferma connettività API, autenticazione, accesso al progetto e prontezza dell'ingestione:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` segnala superati i controlli `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` e `logs`.
+  </Step>
+
+  <Step title="Leggi log, metriche, trace e problemi di APScheduler">
+    Interroga gli eventi `apscheduler.job`, controlla contatori e durate, leggi le trace per job o segui gli errori in diretta con [Live tail](/it/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service billing-scheduler --search "apscheduler.job" --since 15m --json
+    logbrew read metrics --name apscheduler.job.events --since 15m --json
+    logbrew read metrics --name apscheduler.job.duration_ms --since 15m --json
+    logbrew read traces --service billing-scheduler --since 15m --json
+    logbrew read issues --service billing-scheduler --since 15m --json
+    logbrew watch logs --severity warning,error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` restituisce record `apscheduler.job.executed`, `apscheduler.job.missed`, `apscheduler.job.max_instances` e `apscheduler.job.error` con `job_id` e `trigger`, `logbrew read metrics` mostra `apscheduler.job.events` e `apscheduler.job.duration_ms`, e `logbrew read issues` elenca le eccezioni non gestite.
+  </Step>
+
+  <Step title="Analizza job mancati o falliti con MCP ospitato">
+    Collega qualsiasi agente di programmazione IA al server MCP ospitato di LogBrew su `https://logbrew.co/mcp` per interrogare tutti i 40 strumenti MCP ospitati (28 lettura, 9 scrittura e 3 distruttivi). Gli strumenti iniziali (`projects_list`, `issues_list` e `issues_investigate`) si caricano subito, mentre `logs_list`, `traces_list` e `metrics_list` si caricano su richiesta:
+
+    ```text
+    In my billing-scheduler LogBrew project, group apscheduler.job.error, apscheduler.job.missed, and apscheduler.job.max_instances logs from the last 24 hours by job_id and trigger, compare against open issues, and list jobs with rising apscheduler.job.duration_ms. Do not change code yet.
+    ```
+
+    Vedi [Collega un agente IA con MCP](/it/guides/mcp) per configurazione OAuth e ambiti URL in sola lettura.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Risoluzione dei problemi</h2>
+
+| Sintomo | Causa | Soluzione |
+| --- | --- | --- |
+| I job girano puntuali, ma non arriva telemetria all'arresto | `client.shutdown()` è stato eseguito prima di `scheduler.shutdown(wait=True)`, oppure `LOGBREW_SERVER_API_KEY` era vuota. | Chiama prima `scheduler.shutdown(wait=True)` dentro `shutdown_gracefully()` e verifica `LOGBREW_SERVER_API_KEY`. |
+| Gli avvisi `apscheduler.job.missed` crescono dopo brevi pause | Un job ha atteso oltre `misfire_grace_time` un thread libero nell'executor. | Aumenta `misfire_grace_time`, abilita `coalesce=True` o amplia il pool di thread dell'executor. |
+| `apscheduler.job.max_instances` si ripete a ogni intervallo | Un'esecuzione precedente è ancora attiva al ciclo successivo con `max_instances=1`. | Controlla `apscheduler.job.duration_ms` in LogBrew, ottimizza l'I/O lento o allarga l'intervallo. |
+| `trigger` risulta `"unknown"` sui job `date` una tantum | APScheduler rimuove i job `DateTrigger` completati dal jobstore prima che il listener chiami `get_job()`. | Usa `IntervalTrigger` o `CronTrigger` per job ricorrenti oppure etichetta i job una tantum nei metadati di `traced_job()`. |
+| I log nel job non hanno correlazione `traceId` | Il job è partito senza `@traced_job()` o ha usato un logger senza `LogBrewLoggingHandler`. | Decora i job con `@traced_job(client, job_id)` e registra su `jobs.apscheduler` o collega `LogBrewLoggingHandler`. |
+| Ogni scadenza scatta due volte in produzione | `BackgroundScheduler` è stato avviato in ciascun worker Gunicorn o Uvicorn. | Esegui `worker_scheduler.py` come processo dedicato singolo invece di avviarlo in ogni worker web. |
+
+Documentazione correlata: [Job Cron](/it/guides/cron), [Apache Airflow](/it/guides/airflow), [FastAPI](/it/guides/fastapi), [Logging in Python](/it/guides/python-logging), [Invia log Python a LogBrew](/it/guides/send-python-logs), [pytest](/it/guides/pytest), [Click](/it/guides/click), [Cattura sicura](/it/guides/safe-capture), [Logging strutturato](/it/concepts/structured-logging), [Avvisi](/it/guides/alerting), [Live tail](/it/guides/live-tail), [OpenTelemetry (OTLP)](/it/guides/opentelemetry), [Integrazione SDK](/it/guides/sdk-ingestion), [Verifica la configurazione](/it/guides/verify-setup), [Usa la CLI](/it/guides/cli) e [Collega un agente IA con MCP](/it/guides/mcp).
+
+Altro su logbrew.co: [Guida al logging in Python](https://logbrew.co/en/guides/python-logging), [Guida alla propagazione di Trace ID](https://logbrew.co/en/guides/trace-id), [Guida agli avvisi](https://logbrew.co/en/guides/alerting), [Gestione log in LogBrew](https://logbrew.co/en/logs) e [Prezzi LogBrew](https://logbrew.co/en/pricing).
+
+</section>
