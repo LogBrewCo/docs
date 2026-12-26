@@ -1,0 +1,380 @@
+---
+title: "Gunicorn WSGI, Uvicorn worker logs, and traces"
+sidebarTitle: "Gunicorn"
+description: "Configure Gunicorn WSGI and UvicornWorker ASGI logging, fork-safe logbrew-sdk hooks, timeout capture, OTLP traces, and CLI or MCP triage."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Python teams run `gunicorn` (`27.0.1`) to manage multi-worker WSGI apps ([Django](/guides/django) and [Flask](/guides/flask)) and pair it with `uvicorn-worker` (`0.4.0`) and `uvicorn` (`0.58.0`) to supervise ASGI apps ([FastAPI](/guides/fastapi)) with graceful restarts and automatic worker recycling. Because Gunicorn uses a pre-fork process model, four production failures show up fast: creating telemetry clients before `fork()` with `--preload` shares dead threads and file descriptors across children, blocking I/O triggers silent `WORKER TIMEOUT` kills (`SIGABRT` / `SIGKILL`), default `gunicorn.access` lines leak query tokens or double-count requests alongside framework spans, and `--max-requests` recycling drops buffered logs unless workers flush on exit. This guide wires `gunicorn.conf.py` server hooks (`post_fork`, `worker_abort`, `worker_exit`), `uvicorn_worker.UvicornWorker`, and `logbrew-sdk` (`0.1.38`) so each worker owns an isolated `LogBrewClient` and streams structured logs, crash evidence, duration metrics, and W3C traces to LogBrew.
+
+| Gunicorn signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Worker boot and errors | Create `LogBrewClient.create()` in `post_fork` and attach `LogBrewLoggingHandler` to `gunicorn.error` | `logs`, `issues` | Worker startup, unhandled exceptions, and fork-safe delivery per PID |
+| `WORKER TIMEOUT` stalls | Log active thread stacks and call `client.flush()` in `worker_abort` | `logs`, `issues` | Blocking calls that exceed `--timeout` before the arbiter kills the worker |
+| WSGI and ASGI traces | Pair `logbrew-django` (`0.1.19`), `logbrew-flask` (`0.1.15`), or `logbrew-fastapi` (`0.1.22`) with `uvicorn_worker.UvicornWorker` | `traces`, `metrics` | Route templates, status codes, `http.server.duration`, and W3C `trace_id` |
+| Access logs and exit flush | Scrub query strings on `gunicorn.access`, omit auth headers, and call `client.shutdown()` in `worker_exit` | `logs` | Request ID, status, and latency without token leaks or dropped tail batches |
+
+- **Keep client ownership per worker:** never call `LogBrewClient.create()`, `HttpTransport()`, or `init_logbrew()` at import time when `--preload` is enabled. Initialize clients in `post_fork` or inside a per-worker app factory so each child owns its delivery thread and sockets.
+- **Avoid duplicate request volume:** when `logbrew-fastapi`, `logbrew-django`, or `logbrew-flask` already records request spans and `http.server.duration` metrics, set `accesslog = None` or keep `gunicorn.access` at `WARNING`.
+- **Drain batches before exit:** pair `--graceful-timeout 15` with `client.shutdown()` in `worker_exit` and `client.flush()` in `worker_abort` so deploys, `SIGHUP` reloads, and `--max-requests` recycling flush queued telemetry cleanly.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Python `3.10` or newer for `gunicorn` (`27.0.1`), `logbrew-sdk` (`0.1.38`), `logbrew-django` (`0.1.19`), and `logbrew-flask` (`0.1.15`). For ASGI apps with `uvicorn` (`0.58.0`) and `uvicorn-worker` (`0.4.0`), use Python `3.11` or newer.
+- Create a project and a `server` ingest key with the [LogBrew CLI](/guides/cli) (`v0.1.102`) and save it in an owner-only file. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in your secret manager or container environment, and never commit ingest keys to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+```
+
+Install Gunicorn with `logbrew-sdk` for WSGI services, or add `uvicorn-worker` and `logbrew-fastapi` for ASGI apps:
+
+```bash
+python3 -m pip install "gunicorn>=27.0.1" "logbrew-sdk>=0.1.38"
+python3 -m pip install "uvicorn-worker>=0.4.0" "uvicorn[standard]>=0.58.0" "logbrew-fastapi>=0.1.22"
+```
+
+When you omit `api_key` in `LogBrewClient.create(...)` or `init_logbrew(...)`, the SDK reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Wire Gunicorn hooks, structured logging, and UvicornWorker</h2>
+
+<Steps>
+  <Step title="Add fork-safe hooks in gunicorn.conf.py and wire your app">
+    Configure `gunicorn.conf.py` with structured `logconfig_dict`, per-worker `post_fork` initialization, `worker_abort` stack capture, and `worker_exit` shutdown flushing. Pair it with `app.py` for FastAPI under `uvicorn_worker.UvicornWorker`, or `wsgi_app.py` for Flask or Django WSGI apps.
+
+    <CodeGroup>
+
+    ```python gunicorn.conf.py
+    from __future__ import annotations
+
+    import logging
+    import os
+    import sys
+    import traceback
+    from typing import Any
+
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        install_process_error_capture,
+    )
+
+    bind = os.environ.get("GUNICORN_BIND", "0.0.0.0:8000")
+    workers = int(os.environ.get("GUNICORN_WORKERS", "4"))
+    timeout = int(os.environ.get("GUNICORN_TIMEOUT", "30"))
+    graceful_timeout = int(os.environ.get("GUNICORN_GRACEFUL_TIMEOUT", "15"))
+    keepalive = 5
+    max_requests = 1000
+    max_requests_jitter = 100
+    forwarded_allow_ips = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
+
+    accesslog = "-"
+    errorlog = "-"
+    access_log_format = '%(h)s "%(r)s" %(s)s %(b)s %(L)s req_id="%({x-request-id}i)s"'
+
+    logconfig_dict = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "json_line": {
+                "format": '{"ts":"%(asctime)s","level":"%(levelname)s","logger":"%(name)s","pid":%(process)d,"msg":"%(message)s"}'
+            }
+        },
+        "handlers": {
+            "console": {
+                "class": "logging.StreamHandler",
+                "formatter": "json_line",
+                "stream": "ext://sys.stderr",
+            }
+        },
+        "loggers": {
+            "gunicorn.error": {"level": "INFO", "handlers": ["console"], "propagate": False},
+            "gunicorn.access": {"level": "WARNING", "handlers": ["console"], "propagate": False},
+        },
+    }
+
+
+    class RedactAccessQueryFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if isinstance(record.args, dict) and "r" in record.args:
+                args = dict(record.args)
+                parts = str(args["r"]).split(" ")
+                if len(parts) >= 2:
+                    parts[1] = parts[1].split("?", 1)[0]
+                    args["r"] = " ".join(parts)
+                record.args = args
+            return True
+
+
+    _client: LogBrewClient | None = None
+    _handler: LogBrewLoggingHandler | None = None
+
+
+    def post_fork(server: Any, worker: Any) -> None:
+        global _client, _handler
+        if not os.environ.get("LOGBREW_SERVER_API_KEY", "").strip():
+            return
+        _client = LogBrewClient.create(transport=HttpTransport())
+        install_process_error_capture(_client)
+        _handler = LogBrewLoggingHandler(
+            _client,
+            level=logging.INFO,
+            metadata={"server": "gunicorn", "worker_pid": worker.pid},
+        )
+        for name in ("gunicorn.error", "gunicorn.access"):
+            lg = logging.getLogger(name)
+            lg.propagate = False
+            if name == "gunicorn.access":
+                lg.addFilter(RedactAccessQueryFilter())
+            lg.addHandler(_handler)
+        logging.getLogger("gunicorn.error").info("worker initialized", extra={"worker_pid": worker.pid})
+
+
+    def worker_abort(worker: Any) -> None:
+        frames = [
+            f"tid={tid}: " + " | ".join(line.strip() for line in traceback.format_stack(frame)[-3:])
+            for tid, frame in sys._current_frames().items()
+        ]
+        logging.getLogger("gunicorn.error").error(
+            "gunicorn worker timeout SIGABRT",
+            extra={"worker_pid": worker.pid, "frames": frames[:4]},
+        )
+        if _client is not None and not _client.closed:
+            _client.flush()
+
+
+    def worker_exit(server: Any, worker: Any) -> None:
+        if _handler is not None:
+            for name in ("gunicorn.error", "gunicorn.access"):
+                logging.getLogger(name).removeHandler(_handler)
+        if _client is not None and not _client.closed:
+            _client.shutdown()
+    ```
+
+    ```python app.py
+    from __future__ import annotations
+
+    import logging
+
+    from fastapi import FastAPI, Request
+    from logbrew_fastapi import get_active_logbrew_trace, init_logbrew
+
+    logger = logging.getLogger("orders.api")
+
+
+    def create_app() -> FastAPI:
+        app = FastAPI()
+        logbrew = init_logbrew(
+            app,
+            service_name="orders-api",
+            capture_request_metrics=True,
+        )
+        logger.setLevel(logging.INFO)
+        if logbrew.logging_handler not in logger.handlers:
+            logger.addHandler(logbrew.logging_handler)
+
+        @app.get("/orders/{order_id}")
+        async def get_order(order_id: str, request: Request) -> dict[str, object]:
+            trace = get_active_logbrew_trace()
+            logger.info(
+                "order loaded",
+                extra={
+                    "orderId": order_id,
+                    "requestId": request.headers.get("x-request-id"),
+                    "traceId": trace.trace_id if trace else None,
+                },
+            )
+            return {"ok": True, "orderId": order_id}
+
+        return app
+    ```
+
+    ```python wsgi_app.py
+    from __future__ import annotations
+
+    import logging
+
+    from flask import Flask, request
+    from logbrew_flask import get_active_logbrew_trace, init_logbrew
+    from logbrew_sdk import LogBrewLoggingHandler
+
+    logger = logging.getLogger("orders.wsgi")
+
+
+    def create_wsgi_app() -> Flask:
+        app = Flask(__name__)
+        logbrew = init_logbrew(
+            app,
+            service_name="orders-api",
+            capture_request_metrics=True,
+        )
+        logger.setLevel(logging.INFO)
+        if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+            logger.addHandler(LogBrewLoggingHandler(logbrew.client))
+
+        @app.get("/orders/<order_id>")
+        def get_order(order_id: str) -> dict[str, object]:
+            trace = get_active_logbrew_trace()
+            logger.info(
+                "wsgi order loaded",
+                extra={
+                    "orderId": order_id,
+                    "requestId": request.headers.get("X-Request-ID"),
+                    "traceId": trace.trace_id if trace else None,
+                },
+            )
+            return {"ok": True, "orderId": order_id}
+
+        return app
+    ```
+
+    </CodeGroup>
+
+    For Django WSGI apps, load `project.wsgi:application` without `--preload` and initialize `configure_logbrew()` per worker as shown in [Django](/guides/django).
+  </Step>
+
+  <Step title="Start Gunicorn and send a test request">
+    Launch Gunicorn with `uvicorn_worker.UvicornWorker` for FastAPI (or omit `-k` for WSGI apps like Flask and Django), then call the route with an explicit request ID:
+
+    ```bash
+    gunicorn --config gunicorn.conf.py -k uvicorn_worker.UvicornWorker "app:create_app()"
+    # WSGI (Flask): gunicorn --config gunicorn.conf.py "wsgi_app:create_wsgi_app()"
+
+    curl --fail -H "X-Request-ID: req_ord_1001" http://127.0.0.1:8000/orders/ord_1001
+    ```
+
+    **Checkpoint:** Gunicorn spawns 4 workers with isolated clients, the route returns `200`, and LogBrew receives 1 `GET /orders/{order_id}` span, 1 `http.server.duration` histogram point, and structured logs carrying `worker_pid`, `requestId`, and `traceId`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Worker sizing, ASGI vs WSGI, and privacy defaults</h2>
+
+Match the Gunicorn worker class to your framework concurrency model so blocking I/O does not trigger `WORKER TIMEOUT` kills:
+
+| Deployment mode | Worker class (`-k`) | Starting formula | Recommended LogBrew setup |
+| --- | --- | --- | --- |
+| Sync WSGI ([Django](/guides/django), [Flask](/guides/flask)) | `sync` or `gthread` (`--threads 2` to `4`) | `2 * CPU + 1` | Load app per worker without `--preload`; pair `post_fork` and `worker_exit` with `logbrew-django` or `logbrew-flask`. |
+| Async ASGI ([FastAPI](/guides/fastapi), Starlette) | `uvicorn_worker.UvicornWorker` (`uvicorn-worker` `0.4.0`) | `1` worker per vCPU | Use `"app:create_app()"` with `logbrew-fastapi` (`0.1.22`); keep `gunicorn.access` at `WARNING` or off. |
+| Single-process ASGI container | Standalone [Uvicorn](/guides/uvicorn) (`uvicorn --factory`) | `1` worker per container | Prefer standalone Uvicorn when Kubernetes or your orchestrator already supervises restarts. |
+
+- **Use `uvicorn_worker.UvicornWorker`:** `uvicorn` moved its Gunicorn worker class into the standalone `uvicorn-worker` (`0.4.0`) package. Pass `-k uvicorn_worker.UvicornWorker` (or `uvicorn_worker.UvicornH11Worker` on PyPy) instead of legacy `uvicorn.workers.UvicornWorker`.
+- **Keep `--preload` fork-safe:** if you enable `--preload` to share bytecode across workers, never call `LogBrewClient.create()`, `init_logbrew()`, or open database pools at import time. Create clients inside `post_fork` or the worker's ASGI lifespan hook.
+- **Scrub access logs and headers:** strip query strings with `RedactAccessQueryFilter`, omit `Authorization` and `Cookie` headers from `access_log_format`, keep `include_exception_text=False` unless debugging safe messages, and rely on LogBrew's server-side redaction of `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` keys. See [Safe capture](/guides/safe-capture).
+- **Restrict proxy forwarding:** set `forwarded_allow_ips` to your trusted [Nginx](/guides/nginx), [Caddy](/guides/caddy), or [Envoy](/guides/envoy) reverse proxy IP or CIDR instead of `*`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>OpenTelemetry OTLP/HTTP option and graceful shutdown</h2>
+
+- **Direct OTLP/HTTP export:** if your Gunicorn workers run OpenTelemetry SDKs or forward through an [OpenTelemetry Collector](/guides/opentelemetry-collector), set `OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"`, `OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"`, and `OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"`. Initialize OTel providers inside `post_fork`, never before fork. LogBrew accepts OTLP/HTTP logs at `https://api.logbrew.co/v1/logs` and traces at `https://api.logbrew.co/v1/traces` up to `4 MiB` uncompressed and `16,384` records per batch, with optional `gzip` compression.
+- **Background batching and worker recycling:** `HttpTransport()` delivers queued batches in the background (every 1 second or 50 events) so requests never block on network I/O. Set `graceful_timeout = 15` with `client.shutdown()` in `worker_exit` so `SIGTERM`, `SIGHUP`, and `max_requests` recycling drain buffered events before exit.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm authentication, project setup, and ingest readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read Gunicorn logs, linked traces, and live tail">
+    Query worker lifecycle logs, timeout records, linked traces, and unhandled issues, or stream incoming records with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns structured entries with `worker_pid`, `requestId`, and `traceId`, `logbrew read trace` joins the `GET /orders/{order_id}` span with those logs, and `logbrew watch logs` streams new records as NDJSON.
+  </Step>
+
+  <Step title="Investigate Gunicorn timeouts and crashes with MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and `issues_investigate`) load immediately, while `logs_list`, `traces_list`, and `metrics_list` load on demand:
+
+    ```text
+    In my production LogBrew project, find orders-api gunicorn.error logs and SIGABRT worker timeouts from the last 30 minutes, group them by worker_pid and stack frame, and inspect the slowest linked HTTP trace. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `CRITICAL WORKER TIMEOUT` kills workers without logs | Blocking I/O exceeded `--timeout` (default `30` seconds) and the arbiter sent `SIGABRT` / `SIGKILL`. | Capture thread stacks and call `client.flush()` in `worker_abort`, move slow I/O off sync workers, and tune `--timeout` with `--graceful-timeout`. |
+| Worker fails at startup with a post-fork client error | `LogBrewClient` or `init_logbrew()` ran at import time with `--preload` before fork. | Remove `--preload` or move all client initialization into `post_fork` and per-worker app factories. |
+| `ModuleNotFoundError: No module named 'uvicorn_worker'` | `uvicorn-worker` is not installed in the active virtual environment. | Run `python3 -m pip install "uvicorn-worker>=0.4.0" "uvicorn[standard]>=0.58.0"` and launch with `-k uvicorn_worker.UvicornWorker`. |
+| Every `gunicorn.error` line appears twice in LogBrew | `LogBrewLoggingHandler` is attached to `gunicorn.error` with `propagate = True` and to the root logger. | Set `"propagate": False` in `logconfig_dict` and attach `LogBrewLoggingHandler` once in `post_fork`. |
+| Access logs exhaust quota alongside framework spans | Both `gunicorn.access` and framework middleware record every `200 OK` request. | Set `accesslog = None` or keep `gunicorn.access` at `WARNING` while framework middleware tracks spans and duration metrics. |
+| Client IP shows `127.0.0.1` behind a reverse proxy | `forwarded_allow_ips` defaults to `127.0.0.1` and does not match the proxy address. | Set `forwarded_allow_ips` in `gunicorn.conf.py` to your reverse proxy IP or CIDR. |
+| Final logs disappear during deploys or recycling | Workers exited on `SIGTERM` or `--max-requests` before queued batches flushed. | Set `graceful_timeout = 15` and call `client.shutdown()` inside `worker_exit`. |
+
+Related docs: [Uvicorn](/guides/uvicorn), [FastAPI](/guides/fastapi),
+[Django](/guides/django), [Flask](/guides/flask),
+[Python logging](/guides/python-logging),
+[Send Python logs to LogBrew](/guides/send-python-logs),
+[Loguru](/guides/loguru), [Docker](/guides/docker), [Nginx](/guides/nginx),
+[Send OpenTelemetry data](/guides/opentelemetry),
+[OpenTelemetry Collector](/guides/opentelemetry-collector),
+[Structured logging](/concepts/structured-logging),
+[Safe capture](/guides/safe-capture), [Live tail](/guides/live-tail),
+[SDK integration](/guides/sdk-ingestion), [Verify your setup](/guides/verify-setup),
+[Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Python logging guide](https://logbrew.co/en/guides/python-logging),
+[FastAPI logging guide](https://logbrew.co/en/guides/fastapi-logging),
+[Django error tracking guide](https://logbrew.co/en/guides/django-errors),
+[Structured log format examples](https://logbrew.co/en/guides/log-format),
+[Trace ID propagation guide](https://logbrew.co/en/guides/trace-id),
+[Log management in LogBrew](https://logbrew.co/en/logs),
+and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
