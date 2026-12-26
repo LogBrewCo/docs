@@ -1,0 +1,431 @@
+---
+title: "Trace truy vấn SQLAlchemy, N+1 và log Alembic"
+sidebarTitle: "SQLAlchemy"
+description: "Theo dõi truy vấn SQLAlchemy 2.x ORM, bắt lỗi N+1 và timeout pool không lộ PII, giám sát migration Alembic và kiểm tra qua CLI hoặc MCP."
+---
+
+<section>
+
+LogBrew là nền tảng quan sát cho lập trình viên và AI coding agent, có gói miễn phí hào phóng không cần thẻ tín dụng.
+
+Các backend Python xây dựng bằng [FastAPI](/vi/guides/fastapi), [Flask](/vi/guides/flask), [Uvicorn](/vi/guides/uvicorn) và worker nền sử dụng SQLAlchemy (`2.1.10`) và Alembic (`1.20.1`) để kết nối [PostgreSQL](/vi/guides/postgresql), [MySQL](/vi/guides/mysql) và SQLite. Bốn sự cố cơ sở dữ liệu thường xuất hiện nhanh trên môi trường sản xuất: bật `echo=True` in toàn bộ tham số bind SQL thô (email, token và dữ liệu khách hàng) ra stdout và làm chậm đường dẫn nóng, quan hệ `lazy="select"` không kiểm soát gây bùng phát truy vấn N+1, `QueuePool` quá nhỏ phát sinh `sqlalchemy.exc.TimeoutError` khi lưu lượng tăng đột biến, và tác vụ nâng cấp schema Alembic ngắn hạn thoát trước khi báo cáo timeout khóa hoặc lỗi ràng buộc. Hướng dẫn này kết hợp `instrument_sqlalchemy_engine_with_logbrew_spans()`, hook `before_cursor_execute` / `after_cursor_execute` an toàn, listener của `QueuePool`, bắt lỗi trong `env.py` của Alembic và OpenTelemetry `SQLAlchemyInstrumentor` (`0.67b2`) để mọi mẫu SQL chậm, cảnh báo pool và lỗi migration đều gửi về LogBrew mà không rò rỉ giá trị bind.
+
+| Tín hiệu SQLAlchemy | Mẫu khuyến nghị | Đích đến | Nội dung thu được |
+| --- | --- | --- | --- |
+| Span truy vấn engine | Gắn `instrument_sqlalchemy_engine_with_logbrew_spans()` vào `engine` (hoặc `async_engine.sync_engine`) | `traces` | Span con theo câu lệnh kèm `dbSystem`, `dbOperation`, `dbName` và `rowCount`, không có SQL thô hay giá trị bind |
+| Log truy vấn chậm và N+1 | Gắn listener `before_cursor_execute` và `after_cursor_execute` với `LogBrewLoggingHandler` | `logs` | Chuỗi `sql_template` đã tham số hóa, `duration_ms` theo mili-giây, số truy vấn mỗi yêu cầu và `trace_id` liên kết |
+| Sức khỏe connection pool | Gắn listener pool `checkout` và `invalidate` đồng thời bắt `sqlalchemy.exc.TimeoutError` qua `create_issue_attributes_from_exception()` | `logs`, `issues` | Tình trạng đầy `QueuePool`, đột biến overflow, kết nối bị vô hiệu hóa và timeout chờ pool |
+| Triển khai schema Alembic | Bọc `context.run_migrations()` trong `alembic/env.py` bằng `LogBrewClient` và gọi `lb_client.shutdown()` trong `finally` | `logs`, `issues` | Thời lượng migration, bản revision đích, timeout khóa và stack trace lỗi DDL |
+
+- **Giữ `echo=False` trên sản xuất:** đặt logger `sqlalchemy.engine` ở mức `WARNING` và chỉ ghi chuỗi `statement` đã tham số hóa trong `after_cursor_execute`, tuyệt đối không ghi ánh xạ `parameters`.
+- **Chặn sớm lazy load ngoài ý muốn:** cấu hình `lazy="raise"` trên quan hệ ORM để bài kiểm thử phát hiện thiếu `selectinload()` hoặc `joinedload()` trước khi vòng lặp N+1 lên sản xuất.
+- **Gắn công cụ vào `sync_engine` cho async engine:** cả `instrument_sqlalchemy_engine_with_logbrew_spans()` lẫn `SQLAlchemyInstrumentor` đều gắn listener sự kiện SQLAlchemy vào `async_engine.sync_engine`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Trước khi bắt đầu</h2>
+
+- Dùng Python `3.11` trở lên cho SQLAlchemy `2.1.10` (Python `3.10` trở lên tương thích với SQLAlchemy `2.0.x`, `alembic` `1.20.1`, `logbrew-sdk` `0.1.38`, `logbrew-fastapi` `0.1.22` và `opentelemetry-instrumentation-sqlalchemy` `0.67b2`).
+- Tạo dự án và khóa gửi dữ liệu `server` bằng [LogBrew CLI](/vi/guides/cli) (`v0.1.102`) rồi lưu vào tệp chỉ chủ sở hữu đọc được. Xem [Các loại khóa dự án](/vi/guides/verify-setup#project-key-kinds).
+- Lưu `LOGBREW_SERVER_API_KEY` và `DATABASE_URL` trong trình quản lý bí mật hoặc biến môi trường chạy thực tế, không bao giờ commit thông tin đăng nhập lên kho mã nguồn.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-api.server")"
+export LOGBREW_SERVICE_NAME="billing-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-api@1.0.0"
+export DATABASE_URL="postgresql+psycopg://app:replace_me@127.0.0.1:5432/billing"
+```
+
+Cài đặt SQLAlchemy, Alembic và `logbrew-sdk`, kèm `logbrew-fastapi` nếu bạn chạy dịch vụ FastAPI bất đồng bộ:
+
+```bash
+python3 -m pip install "SQLAlchemy>=2.0.0" "alembic>=1.20.1" "logbrew-sdk>=0.1.38"
+python3 -m pip install "logbrew-fastapi>=0.1.22" "uvicorn[standard]>=0.58.0"
+```
+
+Khi bỏ qua `api_key` trong `LogBrewClient.create(...)` hoặc `init_logbrew(...)`, SDK tự động đọc `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT` và `LOGBREW_RELEASE`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Gắn trace cho engine SQLAlchemy, truy vấn chậm và phát hiện N+1</h2>
+
+<Steps>
+  <Step title="Gắn span, hook truy vấn chậm an toàn PII và listener pool">
+    Lưu `db_observability.py` để nối `instrument_sqlalchemy_engine_with_logbrew_spans()`, phát hiện truy vấn chậm và N+1 theo từng yêu cầu trên `before_cursor_execute` / `after_cursor_execute`, cùng giám sát `checkout` / `invalidate` cho `QueuePool`. Kết hợp với `async_fastapi_db.py` khi phục vụ yêu cầu FastAPI bằng `create_async_engine`.
+
+    <CodeGroup>
+
+    ```python db_observability.py
+    from contextvars import ContextVar
+    from datetime import datetime, timezone
+    import logging, os, time
+    from uuid import uuid4
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from sqlalchemy.pool import QueuePool
+    from logbrew_sdk import (
+        HttpTransport, LogBrewClient, LogBrewLoggingHandler,
+        create_issue_attributes_from_exception, get_active_logbrew_trace,
+        instrument_sqlalchemy_engine_with_logbrew_spans,
+    )
+
+    SLOW_MS, N_PLUS_ONE_LIMIT = 100, 20
+    request_query_count: ContextVar[int] = ContextVar("request_query_count", default=0)
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    logging.getLogger("sqlalchemy.pool").setLevel(logging.WARNING)
+    logger = logging.getLogger("sqlalchemy.observability")
+    logger.setLevel(logging.INFO)
+
+    def attach_sqlalchemy_observability(sync_engine, lb_client: LogBrewClient, db_name: str = "billing") -> None:
+        if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+            logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+        instrument_sqlalchemy_engine_with_logbrew_spans(
+            sync_engine, client=lb_client, db_name=db_name, metadata={"component": "orders-orm"},
+        )
+
+        @event.listens_for(sync_engine, "before_cursor_execute")
+        def _before(conn, _cur, _stmt, _params, _ctx, _many) -> None:
+            conn.info.setdefault("query_start_times", []).append(time.monotonic())
+
+        @event.listens_for(sync_engine, "after_cursor_execute")
+        def _after(conn, _cur, statement: str, _params, _ctx, _many) -> None:
+            stack = conn.info.get("query_start_times")
+            if not stack:
+                return
+            duration_ms = round((time.monotonic() - stack.pop()) * 1000, 1)
+            count = request_query_count.get() + 1
+            request_query_count.set(count)
+            trace = get_active_logbrew_trace()
+            sql_template = " ".join(statement.split())[:300]
+            # Log only parameterized statement text (never _params) to prevent bind-value PII leaks
+            if duration_ms >= SLOW_MS:
+                logger.warning("db.sqlalchemy_slow_query", extra={
+                    "db_name": db_name, "duration_ms": duration_ms,
+                    "sql_template": sql_template, "trace_id": trace.trace_id if trace else None,
+                })
+            if count == N_PLUS_ONE_LIMIT:
+                logger.warning("db.sqlalchemy_n_plus_one_suspected", extra={
+                    "db_name": db_name, "query_count": count,
+                    "sql_template": sql_template, "trace_id": trace.trace_id if trace else None,
+                })
+
+        @event.listens_for(sync_engine, "checkout")
+        def _checkout(_dbapi_conn, _rec, _proxy) -> None:
+            pool = sync_engine.pool
+            if isinstance(pool, QueuePool) and pool.overflow() > 0:
+                logger.warning("db.sqlalchemy_pool_overflow", extra={
+                    "db_name": db_name, "pool_size": pool.size(),
+                    "checked_out": pool.checkedout(), "overflow": pool.overflow(),
+                })
+
+        @event.listens_for(sync_engine, "invalidate")
+        def _invalidate(_dbapi_conn, _rec, exc: Exception | None) -> None:
+            logger.error("db.sqlalchemy_connection_invalidated", extra={
+                "db_name": db_name, "error_type": type(exc).__name__ if exc else "manual",
+            })
+
+    if __name__ == "__main__":
+        lb_client = LogBrewClient.create(transport=HttpTransport())
+        engine = create_engine(
+            os.environ["DATABASE_URL"], echo=False, pool_size=10,
+            max_overflow=10, pool_pre_ping=True, pool_timeout=15, pool_recycle=1800,
+        )
+        attach_sqlalchemy_observability(engine, lb_client)
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except PoolTimeoutError as exc:
+            lb_client.issue(
+                f"evt_sqlalchemy_pool_{uuid4().hex}",
+                datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                create_issue_attributes_from_exception(exc, mechanism="sqlalchemy.pool", metadata={"db_name": "billing"}),
+            )
+            raise
+        finally:
+            engine.dispose()
+            lb_client.shutdown()
+    ```
+
+    ```python async_fastapi_db.py
+    from contextlib import asynccontextmanager
+    import os
+    from fastapi import FastAPI
+    from sqlalchemy import ForeignKey, Integer, String, select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
+    from logbrew_fastapi import init_logbrew
+    from db_observability import attach_sqlalchemy_observability, request_query_count
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Order(Base):
+        __tablename__ = "orders"
+        id: Mapped[int] = mapped_column(Integer, primary_key=True)
+        items: Mapped[list["OrderItem"]] = relationship(back_populates="order", lazy="raise")
+
+    class OrderItem(Base):
+        __tablename__ = "order_items"
+        id: Mapped[int] = mapped_column(Integer, primary_key=True)
+        order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
+        sku: Mapped[str] = mapped_column(String(64))
+        order: Mapped[Order] = relationship(back_populates="items", lazy="raise")
+
+    async_engine = create_async_engine(
+        os.environ["ASYNC_DATABASE_URL"], echo=False,
+        pool_size=10, max_overflow=10, pool_pre_ping=True, pool_timeout=15, pool_recycle=1800,
+    )
+    SessionLocal = async_sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Pass async_engine.sync_engine for SQLAlchemy 2.x AsyncEngine listeners
+        attach_sqlalchemy_observability(async_engine.sync_engine, logbrew.client, db_name="billing")
+        try:
+            yield
+        finally:
+            await async_engine.dispose()
+
+    app = FastAPI(lifespan=lifespan)
+    logbrew = init_logbrew(app, service_name="billing-api", capture_request_metrics=True)
+
+    @app.get("/orders")
+    async def list_orders() -> dict[str, int]:
+        token = request_query_count.set(0)
+        try:
+            async with SessionLocal() as session:
+                orders = (await session.execute(select(Order).options(selectinload(Order.items)).limit(50))).scalars().all()
+            return {"count": len(orders), "queries": request_query_count.get()}
+        finally:
+            request_query_count.reset(token)
+    ```
+
+    </CodeGroup>
+
+    `instrument_sqlalchemy_engine_with_logbrew_spans()` chỉ gắn vào engine bạn truyền vào, an toàn khi gọi lặp lại và gỡ listener sạch sẽ qua `instrumentation.uninstall()`.
+  </Step>
+
+  <Step title="Chạy truy vấn thử nghiệm và xác nhận dữ liệu đến">
+    Chạy `db_observability.py` hoặc khởi động dịch vụ FastAPI bằng [Uvicorn](/vi/guides/uvicorn) rồi gọi endpoint `/orders`:
+
+    ```bash
+    python3 db_observability.py
+    export ASYNC_DATABASE_URL="postgresql+asyncpg://app:replace_me@127.0.0.1:5432/billing"
+    uvicorn async_fastapi_db:app --port 8000
+    curl --fail http://127.0.0.1:8000/orders
+    ```
+
+    **Điểm kiểm tra:** `/orders` trả về `200` kèm `queries: 2` (một lệnh `SELECT` trên `orders` và một truy vấn `IN` gộp từ `selectinload()`), và LogBrew lưu các span con `sqlalchemy` dưới trace cha FastAPI mà không chứa bất kỳ giá trị bind nào.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Ngăn truy vấn N+1, cạn pool và rò rỉ giá trị bind</h2>
+
+Mỗi lỗi vận hành của SQLAlchemy tương ứng với một cấu hình kiểm soát và tín hiệu rõ ràng:
+
+| Vấn đề | Nguyên nhân gốc | Cách khắc phục và tín hiệu quan sát |
+| --- | --- | --- |
+| Vòng lặp ORM N+1 âm thầm | Mặc định `lazy="select"` chạy thêm một lệnh `SELECT` cho từng dòng cha trong vòng lặp. | Đặt `lazy="raise"` cho quan hệ, tải trước dòng con bằng `selectinload()` hoặc `joinedload()` và cảnh báo trên `db.sqlalchemy_n_plus_one_suspected`. |
+| PII hoặc bí mật lọt vào log SQL | `create_engine(..., echo=True)` in câu lệnh SQL đầy đủ và từ điển tham số bind ở mức `INFO`. | Giữ `echo=False`, đặt `sqlalchemy.engine` ở `WARNING` và chỉ ghi `sql_template` đã tham số hóa trong `after_cursor_execute`. |
+| `sqlalchemy.exc.TimeoutError` | Toàn bộ kết nối `pool_size + max_overflow` bị giữ vượt quá `pool_timeout`. | Chỉnh `pool_size` và `max_overflow` theo `max_connections` của DB, giữ giao dịch ngắn, cảnh báo `db.sqlalchemy_pool_overflow` và bắt lỗi `TimeoutError`. |
+| Socket cũ sau failover DB | Kết nối nhàn rỗi bị ngắt sau khi máy chủ khởi động lại, hết hạn NAT hoặc chuyển primary. | Bật `pool_pre_ping=True` cùng `pool_recycle=1800` và theo dõi `db.sqlalchemy_connection_invalidated`. |
+| `InvalidRequestError` khi gắn hook lên `AsyncEngine` | Listener sự kiện nhắm vào engine đồng bộ bên dưới thay vì lớp bọc bất đồng bộ. | Truyền `async_engine.sync_engine` cho `event.listens_for(...)`, `instrument_sqlalchemy_engine_with_logbrew_spans()` và `SQLAlchemyInstrumentor`. |
+
+- **Chọn đúng bộ tải trước:** dùng `selectinload()` cho quan hệ một-nhiều để SQLAlchemy chạy một truy vấn `IN (...)` gộp mà không nhân bản dòng cha, và dùng `joinedload()` cho quan hệ nhiều-một.
+- **Giữ giá trị bind ngoài dữ liệu quan sát:** `instrument_sqlalchemy_engine_with_logbrew_spans()` chỉ ghi `framework=sqlalchemy`, `dbSystem`, `dbOperation`, `dbName` tùy chọn, `rowCount` không âm tùy chọn và loại ngoại lệ. Nó không bao giờ thu SQL thô, tham số bind, DSN, tên người dùng hay dòng kết quả. LogBrew còn ẩn ở phía máy chủ các khóa `authorization`, `cookie`, `password`, `secret`, `api_key` và `*token`. Xem [Thu thập an toàn](/vi/guides/safe-capture).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Thu thời lượng và lỗi migration schema Alembic</h2>
+
+Alembic chạy như một tác vụ triển khai ngắn hạn hoặc init container. Nếu không flush rõ ràng và bắt lỗi trong `alembic/env.py`, timeout khóa hoặc lệnh `ALTER TABLE` thất bại sẽ thoát ngay và chỉ để lại stdout tạm của container. Hãy bọc `context.run_migrations()` bằng `LogBrewClient` và gọi `lb_client.shutdown()` trong khối `finally`:
+
+Chạy migration kèm biến `LOGBREW_RELEASE` đặt theo phiên bản đang triển khai để lỗi migration gắn trực tiếp với bản phát hành gây ra:
+
+<CodeGroup>
+
+```bash Run migration
+LOGBREW_RELEASE="billing-api@1.0.1" alembic upgrade head
+```
+
+```python alembic/env.py
+from datetime import datetime, timezone
+import logging, os, time
+from uuid import uuid4
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler, create_issue_attributes_from_exception
+
+logger = logging.getLogger("alembic.observability")
+logger.setLevel(logging.INFO)
+
+def run_migrations_online() -> None:
+    lb_client = LogBrewClient.create(transport=HttpTransport())
+    if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+        logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+    section = context.config.get_section(context.config.config_ini_section, {})
+    section["sqlalchemy.url"] = os.environ["DATABASE_URL"]
+    connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    started = time.monotonic()
+    try:
+        with connectable.connect() as conn:
+            context.configure(connection=conn, target_metadata=None)
+            with context.begin_transaction():
+                context.run_migrations()
+        logger.info("alembic.migration_completed", extra={
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+            "target_revision": str(context.get_head_revision() or "head"),
+        })
+    except Exception as exc:
+        logger.error("alembic.migration_failed", extra={
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+            "error_type": type(exc).__name__,
+        })
+        lb_client.issue(
+            f"evt_alembic_{uuid4().hex}",
+            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            create_issue_attributes_from_exception(exc, mechanism="alembic.migration", metadata={"component": "alembic"}),
+        )
+        raise
+    finally:
+        connectable.dispose()
+        lb_client.shutdown()
+```
+
+</CodeGroup>
+
+Dùng `pool.NullPool` trong `alembic/env.py` để tiến trình migration chạy một lần giải phóng kết nối DB ngay sau khi DDL hoàn tất.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Tùy chọn OpenTelemetry SQLAlchemyInstrumentor (OTLP/HTTP)</h2>
+
+Nếu dịch vụ Python của bạn đã xuất span OpenTelemetry sang LogBrew qua OTLP/HTTP (`https://api.logbrew.co/v1/traces` và `https://api.logbrew.co/v1/logs`), hãy dùng `SQLAlchemyInstrumentor` (`opentelemetry-instrumentation-sqlalchemy` `0.67b2`) thay cho `instrument_sqlalchemy_engine_with_logbrew_spans()`:
+
+```bash
+python3 -m pip install "opentelemetry-sdk>=1.39.0" "opentelemetry-exporter-otlp-proto-http>=1.39.0" "opentelemetry-instrumentation-sqlalchemy>=0.67b2"
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"
+export OTEL_SERVICE_NAME="billing-api"
+export OTEL_BSP_SCHEDULE_DELAY="1000"
+```
+
+```python
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import create_async_engine
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
+
+sync_engine = create_engine(os.environ["DATABASE_URL"], echo=False, pool_pre_ping=True)
+SQLAlchemyInstrumentor().instrument(engine=sync_engine, enable_commenter=False)
+
+async_engine = create_async_engine(os.environ["ASYNC_DATABASE_URL"], echo=False, pool_pre_ping=True)
+SQLAlchemyInstrumentor().instrument(engine=async_engine.sync_engine, enable_commenter=False)
+```
+
+Chỉ gắn `instrument_sqlalchemy_engine_with_logbrew_spans()` hoặc `SQLAlchemyInstrumentor` trên cùng một engine, không dùng cả hai để tránh trùng lặp span con. LogBrew tiếp nhận lô OTLP/HTTP tối đa `4 MiB` chưa nén và `16,384` bản ghi mỗi yêu cầu. Xem [Gửi dữ liệu OpenTelemetry](/vi/guides/opentelemetry) để biết đầy đủ giới hạn OTLP và cấu hình Collector.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Kiểm chứng bằng CLI, live tail và MCP</h2>
+
+<Steps>
+  <Step title="Chạy logbrew doctor">
+    Xác nhận xác thực, quyền truy cập dự án và trạng thái sẵn sàng nhận dữ liệu:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Điểm kiểm tra:** `logbrew doctor` báo đạt ở tất cả các mục `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` và `logs`.
+  </Step>
+
+  <Step title="Đọc log truy vấn chậm, trace và lỗi migration SQLAlchemy">
+    Kiểm tra mẫu SQL chậm, cảnh báo N+1, tràn pool, trace liên kết và sự cố Alembic, hoặc xem luồng trực tiếp với [Live tail](/vi/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service billing-api --search "db.sqlalchemy_slow_query" --since 15m --json
+    logbrew read logs --service billing-api --search "alembic.migration" --since 15m --json
+    logbrew read traces --service billing-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service billing-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Điểm kiểm tra:** `logbrew read logs` trả về bản ghi `db.sqlalchemy_slow_query` gồm `sql_template` và `duration_ms` không có giá trị bind, `logbrew read trace` hiển thị span con `sqlalchemy` dưới span cha FastAPI, và `logbrew watch logs` phát bản ghi mới dạng NDJSON.
+  </Step>
+
+  <Step title="Phân tích truy vấn chậm, đợt N+1 và migration lỗi bằng MCP">
+    Kết nối bất kỳ AI coding agent nào tới máy chủ LogBrew MCP tại `https://logbrew.co/mcp` để dùng toàn bộ 40 công cụ MCP (28 đọc, 9 ghi và 3 thao tác hủy). Các công cụ mở đầu (`projects_list`, `issues_list` và `issues_investigate`) tải ngay lập tức, còn `logs_list`, `traces_list` và `metrics_list` tải theo yêu cầu:
+
+    ```text
+    In my production LogBrew project, find billing-api db.sqlalchemy_slow_query, db.sqlalchemy_n_plus_one_suspected, and alembic.migration_failed logs from the last 30 minutes, group slow templates by route trace, and check for QueuePool TimeoutError issues. Do not change code yet.
+    ```
+
+    Xem [Kết nối AI agent với MCP](/vi/guides/mcp) để thiết lập OAuth và phạm vi URL chỉ đọc.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Xử lý sự cố</h2>
+
+| Triệu chứng | Nguyên nhân | Cách sửa |
+| --- | --- | --- |
+| Email khách hàng hoặc token xuất hiện trong log stdout | `create_engine(..., echo=True)` hoặc `sqlalchemy.engine` ở mức `INFO` ghi ra từ điển tham số bind. | Đặt `echo=False`, giữ `sqlalchemy.engine` ở mức `WARNING` và chỉ ghi `sql_template` đã tham số hóa trong `after_cursor_execute`. |
+| `InvalidRequestError` khi đăng ký hook sự kiện trên `AsyncEngine` | Listener được truyền trực tiếp `async_engine` thay vì engine đồng bộ bên dưới. | Truyền `async_engine.sync_engine` cho `event.listens_for`, `instrument_sqlalchemy_engine_with_logbrew_spans()` và `SQLAlchemyInstrumentor`. |
+| `InvalidRequestError: '...' is not available due to lazy='raise'` | Một route truy cập thuộc tính quan hệ chưa tải bên trong vòng lặp hoặc serializer. | Tải trước quan hệ bằng `.options(selectinload(...))` hoặc `.options(joinedload(...))` trên truy vấn `select()`. |
+| `sqlalchemy.exc.TimeoutError: QueuePool limit of size ... overflow ... reached` | Độ đồng thời vượt `pool_size + max_overflow` hoặc phiên vẫn mở trong các lời gọi mạng chậm. | Đưa lời gọi HTTP bên ngoài ra khỏi giao dịch DB, chỉnh `pool_size` và `max_overflow` theo tải DB và xem log `db.sqlalchemy_pool_overflow`. |
+| Mỗi truy vấn SQLAlchemy tạo ra hai span | Cả `instrument_sqlalchemy_engine_with_logbrew_spans()` và `SQLAlchemyInstrumentor` đều gắn trên cùng một engine. | Chỉ giữ một bộ gắn span cho mỗi engine và dùng `after_cursor_execute` riêng cho log cảnh báo truy vấn chậm và N+1. |
+| Lỗi migration Alembic không xuất hiện trên LogBrew | Tiến trình ngắn `alembic upgrade head` kết thúc trước khi luồng nền đẩy hết hàng đợi. | Gọi `lb_client.shutdown()` trong khối `finally` của `run_migrations_online()` ở tệp `alembic/env.py`. |
+| Kết nối nhàn rỗi lỗi `OperationalError` sau khi DB khởi động lại | Các socket TCP trong pool bị cũ trong thời gian nhàn rỗi hoặc khi chuyển primary. | Đặt `pool_pre_ping=True` và `pool_recycle=1800` trong `create_engine()` và `create_async_engine()`. |
+
+Tài liệu liên quan: [PostgreSQL](/vi/guides/postgresql),
+[MySQL](/vi/guides/mysql), [SQL Server](/vi/guides/sql-server),
+[FastAPI](/vi/guides/fastapi), [Ghi log Python](/vi/guides/python-logging),
+[Gửi log Python đến LogBrew](/vi/guides/send-python-logs),
+[HTTPX](/vi/guides/httpx), [Uvicorn](/vi/guides/uvicorn),
+[Gunicorn](/vi/guides/gunicorn), [Django](/vi/guides/django), [Flask](/vi/guides/flask),
+[Prisma](/vi/guides/prisma), [Drizzle ORM](/vi/guides/drizzle),
+[Gửi dữ liệu OpenTelemetry](/vi/guides/opentelemetry),
+[OpenTelemetry Collector](/vi/guides/opentelemetry-collector),
+[Log có cấu trúc](/vi/concepts/structured-logging),
+[Thu thập an toàn](/vi/guides/safe-capture), [Live tail](/vi/guides/live-tail),
+[Tích hợp SDK](/vi/guides/sdk-ingestion), [Xác minh cài đặt](/vi/guides/verify-setup),
+[Sử dụng CLI](/vi/guides/cli) và [Kết nối AI agent với MCP](/vi/guides/mcp).
+
+Xem thêm trên logbrew.co: [Hướng dẫn ghi log Python](https://logbrew.co/en/guides/python-logging),
+[Hướng dẫn ghi log FastAPI](https://logbrew.co/en/guides/fastapi-logging),
+[Hướng dẫn truyền Trace ID](https://logbrew.co/en/guides/trace-id),
+[Ví dụ định dạng log có cấu trúc](https://logbrew.co/en/guides/log-format),
+[Quản lý log trên LogBrew](https://logbrew.co/en/logs)
+và [Bảng giá LogBrew](https://logbrew.co/en/pricing).
+
+</section>

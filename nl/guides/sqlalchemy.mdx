@@ -1,0 +1,431 @@
+---
+title: "SQLAlchemy query-tracing, N+1 en Alembic-logs"
+sidebarTitle: "SQLAlchemy"
+description: "Traceer SQLAlchemy 2.x ORM-queries, vang N+1-lazy-loads en pool-timeouts op zonder bind-PII, monitor Alembic-migraties en bevraag via CLI of MCP."
+---
+
+<section>
+
+LogBrew is een observabilityplatform voor ontwikkelaars en coding agents, met een royale gratis laag zonder betaalkaart.
+
+Python-backends met [FastAPI](/nl/guides/fastapi), [Flask](/nl/guides/flask), [Uvicorn](/nl/guides/uvicorn) en achtergrondworkers gebruiken SQLAlchemy (`2.1.10`) en Alembic (`1.20.1`) voor [PostgreSQL](/nl/guides/postgresql), [MySQL](/nl/guides/mysql) en SQLite. Vier databaseproblemen duiken in productie snel op: `echo=True` actief laten schrijft ruwe SQL-bindparameters (e-mails, tokens en klantgegevens) naar stdout en vertraagt kritieke paden, onbeschermde `lazy="select"`-relaties veroorzaken N+1-querygolven, een te kleine `QueuePool` gooit `sqlalchemy.exc.TimeoutError` bij verkeerspieken en kortlopende Alembic-schema-upgrades sluiten af voordat lock-timeouts of constraintfouten worden gemeld. Deze gids koppelt `instrument_sqlalchemy_engine_with_logbrew_spans()`, opgeschoonde `before_cursor_execute` / `after_cursor_execute`-hooks, `QueuePool`-listeners, Alembic-`env.py`-foutregistratie en OpenTelemetry `SQLAlchemyInstrumentor` (`0.67b2`) zodat elk traag SQL-sjabloon, elke poolwaarschuwing en elke migratiefout zonder bindwaarden in LogBrew terechtkomt.
+
+| SQLAlchemy-signaal | Aanbevolen patroon | Bestemming | Wat het opvangt |
+| --- | --- | --- | --- |
+| Engine-queryspans | Koppel `instrument_sqlalchemy_engine_with_logbrew_spans()` aan `engine` (of `async_engine.sync_engine`) | `traces` | Subspans per statement met `dbSystem`, `dbOperation`, `dbName` en `rowCount`, zonder ruwe SQL of bindwaarden |
+| Trage-query- en N+1-logs | Koppel `before_cursor_execute`- en `after_cursor_execute`-listeners aan `LogBrewLoggingHandler` | `logs` | Geparametriseerde `sql_template`-tekst, `duration_ms` in milliseconden, aantal queries per verzoek en gekoppelde `trace_id` |
+| Gezondheid van verbindingspool | Koppel `checkout`- en `invalidate`-poollisteners en vang `sqlalchemy.exc.TimeoutError` op met `create_issue_attributes_from_exception()` | `logs`, `issues` | Verzadigde `QueuePool`-capaciteit, overflow-pieken, verbroken verbindingen en pool-wachttimeouts |
+| Alembic-schema-deploys | Omwikkel `context.run_migrations()` in `alembic/env.py` met `LogBrewClient` en roep `lb_client.shutdown()` aan in `finally` | `logs`, `issues` | Migratieduur, doelrevisie, lock-timeouts en stacktraces van mislukte DDL |
+
+- **Houd `echo=False` in productie:** laat de logger `sqlalchemy.engine` op `WARNING` staan en log alleen de geparametriseerde `statement`-string in `after_cursor_execute`, nooit de gekoppelde `parameters`-mapping.
+- **Stop onbedoeld lazy-laden vroeg:** stel `lazy="raise"` in op ORM-relaties zodat tests ontbrekende `selectinload()`- of `joinedload()`-aanroepen vangen voordat N+1-lussen productie bereiken.
+- **Instrumenteer `sync_engine` voor async-engines:** zowel `instrument_sqlalchemy_engine_with_logbrew_spans()` als `SQLAlchemyInstrumentor` bevestigen SQLAlchemy-eventlisteners op `async_engine.sync_engine`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Voordat je begint</h2>
+
+- Gebruik Python `3.11` of nieuwer voor SQLAlchemy `2.1.10` (Python `3.10` of nieuwer werkt met SQLAlchemy `2.0.x`, `alembic` `1.20.1`, `logbrew-sdk` `0.1.38`, `logbrew-fastapi` `0.1.22` en `opentelemetry-instrumentation-sqlalchemy` `0.67b2`).
+- Maak een project en een `server` ingest-sleutel aan met de [LogBrew CLI](/nl/guides/cli) (`v0.1.102`) en sla die op in een bestand dat alleen door de eigenaar leesbaar is. Zie [Soorten projectsleutels](/nl/guides/verify-setup#project-key-kinds).
+- Bewaar `LOGBREW_SERVER_API_KEY` en `DATABASE_URL` in je secret manager of runtime-omgeving en commit nooit inloggegevens naar versiebeheer.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-api.server")"
+export LOGBREW_SERVICE_NAME="billing-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-api@1.0.0"
+export DATABASE_URL="postgresql+psycopg://app:replace_me@127.0.0.1:5432/billing"
+```
+
+Installeer SQLAlchemy, Alembic en `logbrew-sdk`, plus `logbrew-fastapi` als je een asynchrone FastAPI-service draait:
+
+```bash
+python3 -m pip install "SQLAlchemy>=2.0.0" "alembic>=1.20.1" "logbrew-sdk>=0.1.38"
+python3 -m pip install "logbrew-fastapi>=0.1.22" "uvicorn[standard]>=0.58.0"
+```
+
+Wanneer je `api_key` weglaat in `LogBrewClient.create(...)` of `init_logbrew(...)`, leest de SDK automatisch `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT` en `LOGBREW_RELEASE`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>SQLAlchemy-engines, trage queries en N+1-detectie instrumenteren</h2>
+
+<Steps>
+  <Step title="Span-instrumentatie, PII-veilige slow-query-hooks en poollisteners koppelen">
+    Sla `db_observability.py` op om `instrument_sqlalchemy_engine_with_logbrew_spans()`, slow-query- en N+1-detectie per verzoek op `before_cursor_execute` / `after_cursor_execute` en `QueuePool`-`checkout` / `invalidate`-monitoring te koppelen. Combineer dit met `async_fastapi_db.py` wanneer FastAPI verzoeken afhandelt met `create_async_engine`.
+
+    <CodeGroup>
+
+    ```python db_observability.py
+    from contextvars import ContextVar
+    from datetime import datetime, timezone
+    import logging, os, time
+    from uuid import uuid4
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from sqlalchemy.pool import QueuePool
+    from logbrew_sdk import (
+        HttpTransport, LogBrewClient, LogBrewLoggingHandler,
+        create_issue_attributes_from_exception, get_active_logbrew_trace,
+        instrument_sqlalchemy_engine_with_logbrew_spans,
+    )
+
+    SLOW_MS, N_PLUS_ONE_LIMIT = 100, 20
+    request_query_count: ContextVar[int] = ContextVar("request_query_count", default=0)
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    logging.getLogger("sqlalchemy.pool").setLevel(logging.WARNING)
+    logger = logging.getLogger("sqlalchemy.observability")
+    logger.setLevel(logging.INFO)
+
+    def attach_sqlalchemy_observability(sync_engine, lb_client: LogBrewClient, db_name: str = "billing") -> None:
+        if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+            logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+        instrument_sqlalchemy_engine_with_logbrew_spans(
+            sync_engine, client=lb_client, db_name=db_name, metadata={"component": "orders-orm"},
+        )
+
+        @event.listens_for(sync_engine, "before_cursor_execute")
+        def _before(conn, _cur, _stmt, _params, _ctx, _many) -> None:
+            conn.info.setdefault("query_start_times", []).append(time.monotonic())
+
+        @event.listens_for(sync_engine, "after_cursor_execute")
+        def _after(conn, _cur, statement: str, _params, _ctx, _many) -> None:
+            stack = conn.info.get("query_start_times")
+            if not stack:
+                return
+            duration_ms = round((time.monotonic() - stack.pop()) * 1000, 1)
+            count = request_query_count.get() + 1
+            request_query_count.set(count)
+            trace = get_active_logbrew_trace()
+            sql_template = " ".join(statement.split())[:300]
+            # Log only parameterized statement text (never _params) to prevent bind-value PII leaks
+            if duration_ms >= SLOW_MS:
+                logger.warning("db.sqlalchemy_slow_query", extra={
+                    "db_name": db_name, "duration_ms": duration_ms,
+                    "sql_template": sql_template, "trace_id": trace.trace_id if trace else None,
+                })
+            if count == N_PLUS_ONE_LIMIT:
+                logger.warning("db.sqlalchemy_n_plus_one_suspected", extra={
+                    "db_name": db_name, "query_count": count,
+                    "sql_template": sql_template, "trace_id": trace.trace_id if trace else None,
+                })
+
+        @event.listens_for(sync_engine, "checkout")
+        def _checkout(_dbapi_conn, _rec, _proxy) -> None:
+            pool = sync_engine.pool
+            if isinstance(pool, QueuePool) and pool.overflow() > 0:
+                logger.warning("db.sqlalchemy_pool_overflow", extra={
+                    "db_name": db_name, "pool_size": pool.size(),
+                    "checked_out": pool.checkedout(), "overflow": pool.overflow(),
+                })
+
+        @event.listens_for(sync_engine, "invalidate")
+        def _invalidate(_dbapi_conn, _rec, exc: Exception | None) -> None:
+            logger.error("db.sqlalchemy_connection_invalidated", extra={
+                "db_name": db_name, "error_type": type(exc).__name__ if exc else "manual",
+            })
+
+    if __name__ == "__main__":
+        lb_client = LogBrewClient.create(transport=HttpTransport())
+        engine = create_engine(
+            os.environ["DATABASE_URL"], echo=False, pool_size=10,
+            max_overflow=10, pool_pre_ping=True, pool_timeout=15, pool_recycle=1800,
+        )
+        attach_sqlalchemy_observability(engine, lb_client)
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except PoolTimeoutError as exc:
+            lb_client.issue(
+                f"evt_sqlalchemy_pool_{uuid4().hex}",
+                datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                create_issue_attributes_from_exception(exc, mechanism="sqlalchemy.pool", metadata={"db_name": "billing"}),
+            )
+            raise
+        finally:
+            engine.dispose()
+            lb_client.shutdown()
+    ```
+
+    ```python async_fastapi_db.py
+    from contextlib import asynccontextmanager
+    import os
+    from fastapi import FastAPI
+    from sqlalchemy import ForeignKey, Integer, String, select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
+    from logbrew_fastapi import init_logbrew
+    from db_observability import attach_sqlalchemy_observability, request_query_count
+
+    class Base(DeclarativeBase):
+        pass
+
+    class Order(Base):
+        __tablename__ = "orders"
+        id: Mapped[int] = mapped_column(Integer, primary_key=True)
+        items: Mapped[list["OrderItem"]] = relationship(back_populates="order", lazy="raise")
+
+    class OrderItem(Base):
+        __tablename__ = "order_items"
+        id: Mapped[int] = mapped_column(Integer, primary_key=True)
+        order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
+        sku: Mapped[str] = mapped_column(String(64))
+        order: Mapped[Order] = relationship(back_populates="items", lazy="raise")
+
+    async_engine = create_async_engine(
+        os.environ["ASYNC_DATABASE_URL"], echo=False,
+        pool_size=10, max_overflow=10, pool_pre_ping=True, pool_timeout=15, pool_recycle=1800,
+    )
+    SessionLocal = async_sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Pass async_engine.sync_engine for SQLAlchemy 2.x AsyncEngine listeners
+        attach_sqlalchemy_observability(async_engine.sync_engine, logbrew.client, db_name="billing")
+        try:
+            yield
+        finally:
+            await async_engine.dispose()
+
+    app = FastAPI(lifespan=lifespan)
+    logbrew = init_logbrew(app, service_name="billing-api", capture_request_metrics=True)
+
+    @app.get("/orders")
+    async def list_orders() -> dict[str, int]:
+        token = request_query_count.set(0)
+        try:
+            async with SessionLocal() as session:
+                orders = (await session.execute(select(Order).options(selectinload(Order.items)).limit(50))).scalars().all()
+            return {"count": len(orders), "queries": request_query_count.get()}
+        finally:
+            request_query_count.reset(token)
+    ```
+
+    </CodeGroup>
+
+    `instrument_sqlalchemy_engine_with_logbrew_spans()` koppelt alleen aan de meegegeven engine, is idempotent bij herhaalde aanroepen en verwijdert listeners netjes met `instrumentation.uninstall()`.
+  </Step>
+
+  <Step title="Voer een testquery uit en controleer de ontvangst">
+    Voer `db_observability.py` uit of start de FastAPI-service met [Uvicorn](/nl/guides/uvicorn) en roep het `/orders`-endpoint aan:
+
+    ```bash
+    python3 db_observability.py
+    export ASYNC_DATABASE_URL="postgresql+asyncpg://app:replace_me@127.0.0.1:5432/billing"
+    uvicorn async_fastapi_db:app --port 8000
+    curl --fail http://127.0.0.1:8000/orders
+    ```
+
+    **Checkpoint:** `/orders` retourneert `200` met `queries: 2` (een `SELECT` op `orders` en een gebundelde `IN`-query vanuit `selectinload()`), en LogBrew slaat `sqlalchemy`-subspans op onder de bovenliggende FastAPI-trace zonder bindwaarden.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>N+1-queries, pooluitputting en gelekte bindwaarden voorkomen</h2>
+
+Elk SQLAlchemy-runtimeprobleem heeft een duidelijke instelling en een gericht telemetriesignaal:
+
+| Probleem | Oorzaak | Oplossing en telemetriesignaal |
+| --- | --- | --- |
+| Stille N+1-ORM-lussen | Standaard `lazy="select"` voert een extra `SELECT` uit per bovenliggende rij in een lus. | Stel `lazy="raise"` in op relaties, laad onderliggende rijen met `selectinload()` of `joinedload()` en alarmeer op `db.sqlalchemy_n_plus_one_suspected`. |
+| PII of geheimen in SQL-logs | `create_engine(..., echo=True)` print volledige SQL-statements en gebonden parameterdicts op niveau `INFO`. | Houd `echo=False`, zet `sqlalchemy.engine` op `WARNING` en log alleen de geparametriseerde `sql_template` in `after_cursor_execute`. |
+| `sqlalchemy.exc.TimeoutError` | Alle `pool_size + max_overflow`-verbindingen blijven langer bezet dan `pool_timeout`. | Stem `pool_size` en `max_overflow` af op `max_connections` van de database, houd transacties kort, alarmeer op `db.sqlalchemy_pool_overflow` en leg `TimeoutError`-issues vast. |
+| Verouderde sockets na DB-failover | Inactieve verbindingen breken na een herstart, NAT-timeout of primary-failover. | Schakel `pool_pre_ping=True` en `pool_recycle=1800` in en monitor `db.sqlalchemy_connection_invalidated`. |
+| `InvalidRequestError` bij hooks op `AsyncEngine` | Eventlisteners richten zich op de onderliggende sync-engine in plaats van de async-wrapper. | Geef `async_engine.sync_engine` door aan `event.listens_for(...)`, `instrument_sqlalchemy_engine_with_logbrew_spans()` en `SQLAlchemyInstrumentor`. |
+
+- **Kies de juiste eager loader:** gebruik `selectinload()` voor een-op-veel-collecties zodat SQLAlchemy precies een gebundelde `IN (...)`-query draait zonder rijen te vermenigvuldigen, en gebruik `joinedload()` voor veel-op-een-relaties.
+- **Houd bindwaarden buiten telemetrie:** `instrument_sqlalchemy_engine_with_logbrew_spans()` legt alleen `framework=sqlalchemy`, `dbSystem`, `dbOperation`, optioneel `dbName`, optioneel niet-negatief `rowCount` en het uitzonderingstype vast. Het verzamelt nooit ruwe SQL, bindparameters, DSN's, gebruikersnamen of resultaatrijen. LogBrew maskeert aan de serverzijde ook `authorization`, `cookie`, `password`, `secret`, `api_key` en `*token`. Zie [Veilige vastlegging](/nl/guides/safe-capture).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Duur en fouten van Alembic-schemamigraties vastleggen</h2>
+
+Alembic draait als kortlopende deploy-taak of init-container. Zonder expliciete flush en foutvastlegging in `alembic/env.py` sluit een lock-timeout of mislukte `ALTER TABLE` direct af met alleen vluchtige container-stdout. Omwikkel `context.run_migrations()` met `LogBrewClient` en roep `lb_client.shutdown()` aan in een `finally`-blok:
+
+Voer migraties uit met `LOGBREW_RELEASE` ingesteld op de gedeployde versie zodat migratiefouten direct gekoppeld worden aan de bijbehorende release:
+
+<CodeGroup>
+
+```bash Run migration
+LOGBREW_RELEASE="billing-api@1.0.1" alembic upgrade head
+```
+
+```python alembic/env.py
+from datetime import datetime, timezone
+import logging, os, time
+from uuid import uuid4
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler, create_issue_attributes_from_exception
+
+logger = logging.getLogger("alembic.observability")
+logger.setLevel(logging.INFO)
+
+def run_migrations_online() -> None:
+    lb_client = LogBrewClient.create(transport=HttpTransport())
+    if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+        logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+    section = context.config.get_section(context.config.config_ini_section, {})
+    section["sqlalchemy.url"] = os.environ["DATABASE_URL"]
+    connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    started = time.monotonic()
+    try:
+        with connectable.connect() as conn:
+            context.configure(connection=conn, target_metadata=None)
+            with context.begin_transaction():
+                context.run_migrations()
+        logger.info("alembic.migration_completed", extra={
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+            "target_revision": str(context.get_head_revision() or "head"),
+        })
+    except Exception as exc:
+        logger.error("alembic.migration_failed", extra={
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+            "error_type": type(exc).__name__,
+        })
+        lb_client.issue(
+            f"evt_alembic_{uuid4().hex}",
+            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            create_issue_attributes_from_exception(exc, mechanism="alembic.migration", metadata={"component": "alembic"}),
+        )
+        raise
+    finally:
+        connectable.dispose()
+        lb_client.shutdown()
+```
+
+</CodeGroup>
+
+Gebruik `pool.NullPool` in `alembic/env.py` zodat eenmalige migratieprocessen databaseverbindingen direct vrijgeven zodra DDL klaar is.
+
+</section>
+
+<section>
+
+<h2 noAnchor>OpenTelemetry SQLAlchemyInstrumentor-optie (OTLP/HTTP)</h2>
+
+Als je Python-service al OpenTelemetry-spans naar LogBrew stuurt via OTLP/HTTP (`https://api.logbrew.co/v1/traces` en `https://api.logbrew.co/v1/logs`), gebruik dan `SQLAlchemyInstrumentor` (`opentelemetry-instrumentation-sqlalchemy` `0.67b2`) in plaats van `instrument_sqlalchemy_engine_with_logbrew_spans()`:
+
+```bash
+python3 -m pip install "opentelemetry-sdk>=1.39.0" "opentelemetry-exporter-otlp-proto-http>=1.39.0" "opentelemetry-instrumentation-sqlalchemy>=0.67b2"
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"
+export OTEL_SERVICE_NAME="billing-api"
+export OTEL_BSP_SCHEDULE_DELAY="1000"
+```
+
+```python
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import create_async_engine
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
+
+sync_engine = create_engine(os.environ["DATABASE_URL"], echo=False, pool_pre_ping=True)
+SQLAlchemyInstrumentor().instrument(engine=sync_engine, enable_commenter=False)
+
+async_engine = create_async_engine(os.environ["ASYNC_DATABASE_URL"], echo=False, pool_pre_ping=True)
+SQLAlchemyInstrumentor().instrument(engine=async_engine.sync_engine, enable_commenter=False)
+```
+
+Koppel ofwel `instrument_sqlalchemy_engine_with_logbrew_spans()` ofwel `SQLAlchemyInstrumentor` aan een engine, niet beide tegelijk, om dubbele subspans te vermijden. LogBrew accepteert OTLP/HTTP-batches tot `4 MiB` ongecomprimeerd en `16,384` records per verzoek. Zie [OpenTelemetry-gegevens verzenden](/nl/guides/opentelemetry) voor alle OTLP-limieten en Collector-opstellingen.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Levering controleren met CLI, live tail en MCP</h2>
+
+<Steps>
+  <Step title="logbrew doctor uitvoeren">
+    Bevestig authenticatie, projecttoegang en gereedheid voor ingestie:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` meldt dat de controles `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` en `logs` slagen.
+  </Step>
+
+  <Step title="SQLAlchemy slow-query-logs, traces en migratie-issues uitlezen">
+    Bekijk trage SQL-sjablonen, N+1-waarschuwingen, pool-overflows, gekoppelde traces en Alembic-issues, of volg nieuwe records rechtstreeks met [Live tail](/nl/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service billing-api --search "db.sqlalchemy_slow_query" --since 15m --json
+    logbrew read logs --service billing-api --search "alembic.migration" --since 15m --json
+    logbrew read traces --service billing-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service billing-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` geeft `db.sqlalchemy_slow_query`-records terug met `sql_template` en `duration_ms` zonder bindwaarden, `logbrew read trace` toont `sqlalchemy`-subspans onder de bovenliggende FastAPI-span en `logbrew watch logs` streamt nieuwe records als NDJSON.
+  </Step>
+
+  <Step title="Trage queries, N+1-golven en mislukte migraties onderzoeken met MCP">
+    Verbind elke AI coding agent met de gehoste LogBrew MCP-server op `https://logbrew.co/mcp` om alle 40 gehoste MCP-tools (28 lees-, 9 schrijf- en 3 destructieve tools) te bevragen. Starttools (`projects_list`, `issues_list` en `issues_investigate`) laden direct, terwijl `logs_list`, `traces_list` en `metrics_list` op aanvraag laden:
+
+    ```text
+    In my production LogBrew project, find billing-api db.sqlalchemy_slow_query, db.sqlalchemy_n_plus_one_suspected, and alembic.migration_failed logs from the last 30 minutes, group slow templates by route trace, and check for QueuePool TimeoutError issues. Do not change code yet.
+    ```
+
+    Zie [Een AI-agent verbinden met MCP](/nl/guides/mcp) voor OAuth-configuratie en alleen-lezen URL-bereik.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Problemen oplossen</h2>
+
+| Symptoom | Oorzaak | Oplossing |
+| --- | --- | --- |
+| E-mailadressen van klanten of tokens verschijnen in stdout-logs | `create_engine(..., echo=True)` of `sqlalchemy.engine` op `INFO` logt gekoppelde parameterdicts. | Zet `echo=False`, houd `sqlalchemy.engine` op `WARNING` en log alleen de geparametriseerde `sql_template` in `after_cursor_execute`. |
+| `InvalidRequestError` bij het registreren van eventhooks op `AsyncEngine` | Listeners ontvingen rechtstreeks `async_engine` in plaats van de onderliggende sync-engine. | Geef `async_engine.sync_engine` door aan `event.listens_for`, `instrument_sqlalchemy_engine_with_logbrew_spans()` en `SQLAlchemyInstrumentor`. |
+| `InvalidRequestError: '...' is not available due to lazy='raise'` | Een route las een niet-geladen relatieattribuut in een lus of serializer. | Laad de relatie vooraf met `.options(selectinload(...))` of `.options(joinedload(...))` in de `select()`-query. |
+| `sqlalchemy.exc.TimeoutError: QueuePool limit of size ... overflow ... reached` | Gelijktijdigheid overschrijdt `pool_size + max_overflow` of sessies blijven open tijdens trage netwerkverzoeken. | Houd externe HTTP-aanroepen buiten DB-transacties, stem `pool_size` en `max_overflow` af op de DB-capaciteit en controleer `db.sqlalchemy_pool_overflow`-logs. |
+| Elke SQLAlchemy-query maakt twee spans aan | Zowel `instrument_sqlalchemy_engine_with_logbrew_spans()` als `SQLAlchemyInstrumentor` zijn aan dezelfde engine gekoppeld. | Houd een span-instrumentor per engine aan en gebruik `after_cursor_execute` alleen voor trage-query- en N+1-waarschuwingen. |
+| Mislukte Alembic-migraties verschijnen niet in LogBrew | Het kortlopende proces `alembic upgrade head` sloot af voordat de achtergrondthread de wachtrij leegde. | Roep `lb_client.shutdown()` aan in het `finally`-blok van `run_migrations_online()` in `alembic/env.py`. |
+| Inactieve verbindingen falen met `OperationalError` na een databaseherstart | Gepoolde TCP-sockets werden ongeldig tijdens inactiviteit of primary-failover. | Stel `pool_pre_ping=True` en `pool_recycle=1800` in op `create_engine()` en `create_async_engine()`. |
+
+Gerelateerde documentatie: [PostgreSQL](/nl/guides/postgresql),
+[MySQL](/nl/guides/mysql), [SQL Server](/nl/guides/sql-server),
+[FastAPI](/nl/guides/fastapi), [Python-logging](/nl/guides/python-logging),
+[Python-logs naar LogBrew verzenden](/nl/guides/send-python-logs),
+[HTTPX](/nl/guides/httpx), [Uvicorn](/nl/guides/uvicorn),
+[Gunicorn](/nl/guides/gunicorn), [Django](/nl/guides/django), [Flask](/nl/guides/flask),
+[Prisma](/nl/guides/prisma), [Drizzle ORM](/nl/guides/drizzle),
+[OpenTelemetry-gegevens verzenden](/nl/guides/opentelemetry),
+[OpenTelemetry Collector](/nl/guides/opentelemetry-collector),
+[Gestructureerde logging](/nl/concepts/structured-logging),
+[Veilige vastlegging](/nl/guides/safe-capture), [Live tail](/nl/guides/live-tail),
+[SDK-integratie](/nl/guides/sdk-ingestion), [Configuratie verifiëren](/nl/guides/verify-setup),
+[CLI gebruiken](/nl/guides/cli) en [Een AI-agent verbinden met MCP](/nl/guides/mcp).
+
+Meer op logbrew.co: [Python-logginggids](https://logbrew.co/en/guides/python-logging),
+[FastAPI-logginggids](https://logbrew.co/en/guides/fastapi-logging),
+[Trace ID-propagatiegids](https://logbrew.co/en/guides/trace-id),
+[Voorbeelden van gestructureerde logformaten](https://logbrew.co/en/guides/log-format),
+[Logbeheer in LogBrew](https://logbrew.co/en/logs)
+en [LogBrew-prijzen](https://logbrew.co/en/pricing).
+
+</section>
