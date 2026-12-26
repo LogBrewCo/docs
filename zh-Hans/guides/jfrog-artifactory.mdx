@@ -1,0 +1,282 @@
+---
+title: "JFrog Artifactory 监控：OpenMetrics 指标与日志"
+sidebarTitle: "JFrog Artifactory"
+description: "通过 OpenTelemetry Collector OTLP/HTTP 将 JFrog Artifactory OpenMetrics 指标、请求与访问日志及 CI 制品拉取链路发送至 LogBrew，再使用 CLI 与 MCP 排查 503 下载异常、令牌过期与数据库连接池压力。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供无需信用卡的充裕免费额度。
+
+使用 [OpenTelemetry Collector Contrib](/zh-Hans/guides/opentelemetry-collector)（`0.167.0`）与 OpenTelemetry 埋点，通过 OTLP/HTTP（`https://api.logbrew.co`）将 JFrog Artifactory OpenMetrics 指标（`/artifactory/api/v1/metrics`）、竖线分隔的请求与访问日志以及 CI 制品拉取链路发送至 LogBrew。单个 Collector 通过 `prometheus` 接收器抓取 `/artifactory/api/v1/metrics`，通过 `file_log` 读取 `/var/opt/jfrog/artifactory/log` 下的 `artifactory-request.log` 与 `artifactory-access.log`，同时 CI 客户端链路追踪可将缓慢的镜像拉取和包下载关联到活跃流水线链路中。
+
+| Artifactory 信号或接收器 | LogBrew 类型 | 含义 |
+| --- | --- | --- |
+| `jfrt_http_connections_*` | 仪表盘指标（Gauge） | 面向远程仓库的活跃、可用及租用出站 HTTP 连接池数量 |
+| `jfrt_db_connections_*` | 仪表盘指标（Gauge） | 发往 Artifactory 后端数据库的活跃、空闲及最大连接池数量 |
+| `jfrt_runtime_heap_*` | 仪表盘指标（Gauge） | Artifactory 节点的 JVM 堆内存使用量、已分配堆内存与 GC 压力 |
+| `jfsh_*` 与 `jfbh_*` | 计数器与仪表盘指标 | 平台共享上传下载总量以及二进制存储健康状态 |
+| `artifactory-request.log`（`file_log`） | 日志流 | 竖线分隔的 HTTP 方法、路径、状态码、响应字节数、耗时与 User-Agent |
+| `artifactory-access.log`（`file_log`） | 日志流 | 鉴权拒绝（`401` 与 `403`）、CI 令牌过期事件与访问审计记录 |
+
+- **最小权限指标令牌：** 创建仅具 `system:metrics:r` 权限的平台访问令牌，不要用管理员密码抓取 `/artifactory/api/v1/metrics`。
+- **分离请求与鉴权信号：** 解析 `artifactory-request.log` 追踪 `5xx` 飙升、高 `duration_ms` 与大体积 `resp_bytes` 下载，同时借助 `artifactory-access.log` 定位过期 CI 令牌。
+- **有界 OTLP/HTTP 批次：** 保持 `compression: gzip`（切勿使用 `zstd`）并将 `sending_queue.batch.max_size` 限制在 `4096`（上限 `16384`），确保每次请求未压缩大小低于 4 MiB。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 运行已在 `system.yaml` 中开启 OpenMetrics 的自托管 JFrog Artifactory `7.21.1` 或更高版本（仅转发请求与访问日志时亦支持 Artifactory OSS），以及 OpenTelemetry Collector Contrib `0.167.0` 或更高版本。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 或 `cli` 密钥同样支持 OTLP 写入，而 `read` 密钥仅用于查询。参阅 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_INGEST_KEY` 与 `JFROG_METRICS_TOKEN` 保存在密钥管理器或环境变量中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create artifactory-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/artifactory-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/artifactory-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 JFrog Artifactory 与 OpenTelemetry Collector</h2>
+
+<Steps>
+  <Step title="开启 OpenMetrics 并验证请求日志路径">
+    在 `$JFROG_HOME/artifactory/var/etc/system.yaml` 中启用
+    `shared.metrics.enabled: true` 与
+    `artifactory.database.metrics.enabled: true`，重启 Artifactory，然后使用具备
+    `system:metrics:r` 权限的 Bearer 令牌验证 `/artifactory/api/v1/metrics`：
+
+    ```bash
+    curl -fsS -H "Authorization: Bearer ${JFROG_METRICS_TOKEN}" \
+      "https://artifactory.internal:8082/artifactory/api/v1/metrics" | head -n 10
+
+    ls -l /var/opt/jfrog/artifactory/log/artifactory-request.log \
+      /var/opt/jfrog/artifactory/log/artifactory-access.log
+    ```
+
+    确认 Collector 服务用户具备读取
+    `/var/opt/jfrog/artifactory/log/artifactory-request.log` 与
+    `/var/opt/jfrog/artifactory/log/artifactory-access.log` 的权限。
+
+    **检查点：** `/artifactory/api/v1/metrics` 返回含 `jfrt_` 指标行的 HTTP
+    `200`，且两份 Artifactory 日志文件在磁盘上均可读取。
+  </Step>
+
+  <Step title="编写 Collector 配置与可选 CI 拉取链路追踪">
+    保存 `otel-collector.yaml` 以抓取 `/artifactory/api/v1/metrics` 并跟踪
+    `artifactory-request.log` 与 `artifactory-access.log`。将 `memory_limiter`
+    放在每条流水线首位，`endpoint` 保持为不带信号路径后缀的
+    `https://api.logbrew.co`，并使用 `sending_queue.batch` 替代已弃用的独立
+    `batch` 处理器。切换标签页可添加 Node.js 或 Python CI 制品拉取链路。
+
+    <CodeGroup>
+
+    ```yaml otel-collector.yaml
+    receivers:
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: jfrog-artifactory
+              scrape_interval: 30s
+              metrics_path: /artifactory/api/v1/metrics
+              scheme: https
+              authorization:
+                type: Bearer
+                credentials: ${env:JFROG_METRICS_TOKEN}
+              tls_config:
+                ca_file: /etc/otelcol-contrib/certs/jfrog-ca.pem
+              static_configs:
+                - targets: ["artifactory.internal:8082"]
+      file_log:
+        include:
+          - /var/opt/jfrog/artifactory/log/artifactory-request.log
+          - /var/opt/jfrog/artifactory/log/artifactory-access.log
+        operators:
+          - type: regex_parser
+            if: 'attributes["log.file.name"] == "artifactory-request.log"'
+            regex: '^(?P<timestamp>[^|]+)\|(?P<trace_id>[^|]*)\|(?P<remote_addr>[^|]*)\|(?P<username>[^|]*)\|(?P<http_method>[^|]*)\|(?P<url_path>[^|]*)\|(?P<http_status>\d+)\|(?P<req_bytes>-?\d+)\|(?P<resp_bytes>-?\d+)\|(?P<duration_ms>\d+)\|(?P<user_agent>.*)$'
+            timestamp:
+              parse_from: attributes.timestamp
+              layout: "%Y-%m-%dT%H:%M:%S.%LZ"
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/artifactory:
+        attributes:
+          - { key: service.name, value: jfrog-artifactory, action: insert }
+          - { key: deployment.environment.name, value: production, action: insert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus]
+          processors: [memory_limiter, resource/artifactory]
+          exporters: [otlp_http/logbrew]
+        logs:
+          receivers: [file_log]
+          processors: [memory_limiter, resource/artifactory]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```typescript Node.js (CI artifact fetch)
+    // npm install @opentelemetry/sdk-node @opentelemetry/exporter-trace-otlp-proto @opentelemetry/instrumentation-http
+    import { NodeSDK } from "@opentelemetry/sdk-node";
+    import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
+    import { HttpInstrumentation } from "@opentelemetry/instrumentation-http";
+
+    const sdk = new NodeSDK({
+      serviceName: "ci-artifact-fetch",
+      traceExporter: new OTLPTraceExporter({
+        url: "https://api.logbrew.co/v1/traces",
+        headers: { "x-logbrew-key": process.env.LOGBREW_INGEST_KEY ?? "" },
+      }),
+      instrumentations: [new HttpInstrumentation()],
+    });
+
+    sdk.start();
+    ```
+
+    ```python Python (CI artifact fetch)
+    # pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http opentelemetry-instrumentation-urllib3
+    import os
+    from opentelemetry import trace
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.urllib3 import URLLib3Instrumentor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider = TracerProvider(resource=Resource.create({"service.name": "ci-artifact-fetch"}))
+    provider.add_span_processor(
+        BatchSpanProcessor(
+            OTLPSpanExporter(
+                endpoint="https://api.logbrew.co/v1/traces",
+                headers={"x-logbrew-key": os.environ["LOGBREW_INGEST_KEY"]},
+            )
+        )
+    )
+    trace.set_tracer_provider(provider)
+    URLLib3Instrumentor().instrument()
+    ```
+
+    </CodeGroup>
+
+    生产环境中请将 `tls_config.ca_file` 指向内部 CA 证书，不要跳过 TLS 校验。
+    在未提供 `/artifactory/api/v1/metrics` 的 Artifactory OSS 实例上，移除
+    `metrics` 流水线并仅通过 `file_log` 转发请求与访问日志。
+  </Step>
+
+  <Step title="校验 Collector 配置并启动发送">
+    启动服务或容器前，使用 OpenTelemetry Collector Contrib `0.167.0` 校验
+    `otel-collector.yaml`：
+
+    ```bash
+    docker run --rm \
+      -e LOGBREW_INGEST_KEY \
+      -e JFROG_METRICS_TOKEN \
+      -v "$PWD/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+      otel/opentelemetry-collector-contrib:0.167.0 \
+      validate --config=/etc/otelcol-contrib/config.yaml
+    ```
+
+    **检查点：** `validate` 以退出码 `0` 结束，且首个 30 秒抓取周期结束后
+    Collector 日志中未出现 HTTP `401`、`404`、`413` 或 `415` 导出错误。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI 与 MCP 验证 Artifactory 遥测数据</h2>
+
+<Steps>
+  <Step title="使用 CLI 查看 Artifactory 指标、日志与链路">
+    等待一个抓取周期，然后通过 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）
+    验证项目健康状态、OpenMetrics 指标、请求日志与 CI 拉取链路：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service jfrog-artifactory --since 15m --json
+    logbrew read logs --service jfrog-artifactory --since 15m --json
+    logbrew read traces --service ci-artifact-fetch --since 15m --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部七项检查，`logbrew read metrics` 在
+    `jfrog-artifactory` 下返回 `jfrt_http_connections_` 与
+    `jfrt_db_connections_` 指标，`logbrew read logs` 返回解析后的
+    `artifactory-request.log` 条目。
+  </Step>
+
+  <Step title="通过 MCP 排查下载错误与连接池飙升">
+    将任意 AI 编程智能体连接到 `https://logbrew.co/mcp`，即可调用全部 40 个
+    托管 MCP 工具（28 个只读、9 个写入、3 个破坏性工具），包括 `metrics_list`、
+    `metrics_series`、`logs_list`、`traces_list` 与 `issues_investigate`：
+
+    ```text
+    In my production LogBrew project, inspect jfrog-artifactory metrics over the last 60 minutes for spikes in jfrt_db_connections, jfrt_http_connections, or jfrt_runtime_heap. Correlate any spike with HTTP 401 or 503 entries in jfrog-artifactory logs and slow ci-artifact-fetch traces. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围参阅 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+    如需在 `5xx` 下载升高、CI 令牌返回 `401` 或数据库连接池饱和时通知 Slack、
+    Discord、Teams、邮件或 Webhook，请配置 [告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Collector 记录 HTTP `401` 或 `Invalid ingest key` | `LOGBREW_INGEST_KEY` 未设置、已吊销或误用 `read` 密钥。 | 导出有效的 `server`、`sdk` 或 `cli` 密钥（`lbw_ingest_...`）并重启 Collector。 |
+| Collector 记录 HTTP `404` | `endpoint` 包含了 `/v1/metrics` 或 `/v1/logs` 而非基础主机地址。 | 设置 `endpoint: https://api.logbrew.co`，由导出器自动拼接信号路径。 |
+| Collector 记录 HTTP `413` 或 `415` | 批次超出未压缩 4 MiB 或 16,384 个数据点，或使用了不支持的压缩格式。 | 保持 `compression: gzip`，调低 `sending_queue.batch.max_size`，并检查 [账户用量](/zh-Hans/reference/account-usage#account-usage)。 |
+| `/artifactory/api/v1/metrics` 返回 `401`、`403` 或 `404` | `system.yaml` 未开启 OpenMetrics，或令牌缺少 `system:metrics:r` 权限。 | 启用 `shared.metrics.enabled: true`，重启 Artifactory，并签发带 `system:metrics:r` 权限的令牌。 |
+| LogBrew 中未出现请求日志 | Collector 无法读取 `/var/opt/jfrog/artifactory/log`，或尚无新增日志行。 | 为 Artifactory 日志目录授予读取权限并触发一次测试制品请求。 |
+| CI 构建报 `503` 或容器拉取缓慢 | 数据库连接池饱和，或无缓存构建反复拉取大体积镜像层。 | 将 `jfrt_db_connections_` 饱和趋势与 `artifactory-request.log` 中高 `resp_bytes` 及 `duration_ms` 路径进行关联。 |
+
+相关文档：[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[Prometheus 指标](/zh-Hans/guides/prometheus-metrics)、
+[Docker](/zh-Hans/guides/docker)、
+[Kubernetes](/zh-Hans/guides/kubernetes)、
+[GitHub Actions](/zh-Hans/guides/github-action)、
+[GitLab CI](/zh-Hans/guides/gitlab-ci)、
+[CircleCI](/zh-Hans/guides/circleci)、
+[Buildkite](/zh-Hans/guides/buildkite)、
+[Java](/zh-Hans/guides/java)、
+[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 与
+[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[LogBrew 日志管理](https://logbrew.co/en/logs)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[对比监控工具](https://logbrew.co/en/guides/monitoring-comparison)
+与[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
