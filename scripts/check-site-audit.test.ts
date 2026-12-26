@@ -34,6 +34,7 @@ import {
   textNodeBudget,
   thinEnglishPage,
   tooManyTextNodes,
+  trailingBrandInGuideTitle,
   underlinkedEnglishPages,
   unescapedMdxSyntax,
   unindexedNavigationPages,
@@ -275,6 +276,23 @@ test("flags missing or over-50-grapheme English titles while allowing 50 graphem
 
   // Localized pages stay governed by the locale check rather than the 50-grapheme English cap.
   expect(englishTitleLength("de/guides/over.mdx", `---\ntitle: "${over}"\n---\n`)).toEqual([]);
+});
+
+test("flags guide frontmatter titles ending with LogBrew across all locales while allowing mid-title mentions and non-guides", () => {
+  const enDup = '---\ntitle: "dbt Core pipeline observability with LogBrew"\n---\n';
+  const deDup = '---\ntitle: "Argo CD GitOps-Observability mit LogBrew"\n---\n';
+  const zhDup = '---\ntitle: "将 Apache Airflow 日志与链路发送至 LogBrew"\n---\n';
+  const midMention = '---\ntitle: "Install and use the LogBrew CLI"\n---\n';
+  const clean = '---\ntitle: "dbt Core pipeline observability: logs and traces"\n---\n';
+
+  const enFindings = trailingBrandInGuideTitle("guides/dbt.mdx", enDup);
+  expect(enFindings).toHaveLength(1);
+  expect(enFindings[0]?.line).toBe(2);
+  expect(trailingBrandInGuideTitle("de/guides/argocd.mdx", deDup)).toHaveLength(1);
+  expect(trailingBrandInGuideTitle("zh-Hans/guides/airflow.mdx", zhDup)).toHaveLength(1);
+  expect(trailingBrandInGuideTitle("guides/cli.mdx", midMention)).toEqual([]);
+  expect(trailingBrandInGuideTitle("guides/dbt.mdx", clean)).toEqual([]);
+  expect(trailingBrandInGuideTitle("ar/introduction.mdx", '---\ntitle: "قابلية الملاحظة مع LogBrew"\n---\n')).toEqual([]);
 });
 
 test("flags English pages under 400 prose words excluding frontmatter and code blocks while passing at 400 and skipping localized pages", () => {

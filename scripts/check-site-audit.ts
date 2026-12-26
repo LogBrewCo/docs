@@ -1,4 +1,4 @@
-// Finds 15 site audit issues in the page sources before they reach the live site:
+// Finds 16 site audit issues in the page sources before they reach the live site:
 // - a link that answers with a redirect: the bare LogBrew website root (it answers 307 and sends
 //   each visitor to a language page) or the source of a redirect in docs.json;
 // - a redirect source that Mintlify matches only as literal text, so each old URL answers 404;
@@ -13,6 +13,8 @@
 //   audits flag as a short meta description;
 // - an English page whose frontmatter title is missing or longer than 50 graphemes (over 60
 //   rendered graphemes once Mintlify appends " - LogBrew");
+// - a guide page in any locale whose frontmatter title ends with "LogBrew", which Mintlify renders
+//   as a duplicate "... LogBrew - LogBrew" HTML title;
 // - a page or docs.json whose description is longer than 160 graphemes, which search
 //   engines truncate in snippets;
 // - an English page with fewer than 2 incoming internal links from other English pages, which
@@ -525,6 +527,26 @@ export function englishTitleLength(file: string, page: string): Finding[] {
       file,
       line: title.line,
       message: `English frontmatter title has ${count} graphemes, over the ${maxEnglishTitleGraphemes}-grapheme cap (rendered title with " - LogBrew" exceeds 60 graphemes)`,
+    },
+  ];
+}
+
+const guidePagePattern = /^(?:[^/]+\/)?guides\/[^/]+\.mdx$/u;
+const trailingBrandTitle = /logbrew[\s\p{P}]*$/iu;
+
+// Mintlify appends " - LogBrew" to every page's HTML <title>, so a guide title ending with
+// "LogBrew" renders as a duplicate "... LogBrew - LogBrew" suffix in search results.
+export function trailingBrandInGuideTitle(file: string, page: string): Finding[] {
+  const normalized = file.replaceAll("\\", "/");
+  if (!guidePagePattern.test(normalized)) return [];
+  const title = frontmatterField(page, frontmatterTitleLine);
+  if (title === undefined || !trailingBrandTitle.test(title.value)) return [];
+  return [
+    {
+      file,
+      line: title.line,
+      message:
+        'guide frontmatter title ends with "LogBrew"; Mintlify appends " - LogBrew" automatically, which produces a duplicate brand suffix',
     },
   ];
 }
@@ -1062,6 +1084,7 @@ export function findingsInRepository(root: string): { pages: number; findings: F
       ...lowSemanticHtml(file, page),
       ...nonEnglishLanguageDrift(file, page),
       ...englishTitleLength(file, page),
+      ...trailingBrandInGuideTitle(file, page),
       ...thinEnglishPage(file, page),
       ...shortMetaDescription(file, page),
       ...longMetaDescription(file, page),
