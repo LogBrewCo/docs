@@ -1,0 +1,351 @@
+---
+title: "Docker Compose のログ、メトリクス、トレース"
+sidebarTitle: "Docker Compose"
+description: "Docker Compose v2 の json-file ログローテーション、OpenTelemetry Collector または Fluent Bit サイドカー、複数サービスの traceparent トレース、LogBrew CLI と MCP による調査を構成する手順を解説します。"
+---
+
+<section>
+
+LogBrew は、開発者とコーディングエージェント向けのオブザーバビリティプラットフォームで、カード不要で使える充実した無料枠を提供しています。
+
+複数コンテナで構成する Docker Compose v2 スタックでは、単一コンテナ操作では見えにくい障害が起きます。データベースの起動競合でワーカーが再起動ループに入ったり、ローテーションなしの `json-file` ログがホストディスクを圧迫したり、共有トレース文脈のないまま遅延リクエストが `api` と `worker` をまたいだりします。このガイドでは、上限付き `json-file` ログローテーション（`max-size` と `max-file`）、ヘルスチェック、そして [OpenTelemetry Collector](/ja/guides/opentelemetry-collector)（`0.167.0`）または [Fluent Bit](/ja/guides/fluent-bit)（`5.2`）サイドカーを備えた `compose.yaml` スタックを構成し、コンテナログ（`POST https://api.logbrew.co/v1/logs`）、コンテナごとの CPU・メモリメトリクス（`POST https://api.logbrew.co/v1/metrics`）、W3C `traceparent` トレース（`POST https://api.logbrew.co/v1/traces`）を gzip 圧縮 OTLP/HTTP で LogBrew に送信します。
+
+| Compose シグナル | 推奨パターン | LogBrew 送信先 | 検知できる問題 |
+| --- | --- | --- | --- |
+| コンテナの stdout と stderr | `max-size`、`max-file`、`labels: com.docker.compose.service` を付けた `json-file` ドライバ | `POST https://api.logbrew.co/v1/logs` | サービスごとのクラッシュスタックトレース、終了エラー、ディスク上限付きローテーションログ |
+| コンテナの CPU、メモリ、I/O | `otel-collector` サイドカー内の `docker_stats` レシーバー | `POST https://api.logbrew.co/v1/metrics` | コンテナごとのメモリリーク、OOM 逼迫、CPU スロットリング、ネットワーク急増 |
+| 複数サービス間のリクエストトレース | `traceparent` 伝播付きで `http://otel-collector:4318` へ OTLP/HTTP 送信 | `POST https://api.logbrew.co/v1/traces` | `api`、`worker`、データベース呼び出しにまたがる遅延急増と連鎖障害 |
+| 起動競合と再起動ループ | `healthcheck`、`depends_on`（`condition: service_healthy`）、`restart: unless-stopped` | `logs` と `alert_rule` | 依存サービスの起動競合、準備プローブ失敗、コンテナの反復再起動 |
+
+- **ホストディスク枯渇を防止:** すべてのサービスの `logging` ブロックに `max-size` と `max-file` を設定し、サイドカーが読み取りながら `*-json.log` を安全にローテーションします。
+- **サービス間トレースを維持:** 共通ブリッジネットワーク上の各 Compose サービスを `http://otel-collector:4318` に向け、サービス間で W3C `traceparent` ヘッダーを伝播させます。
+- **シークレットをログとコンテナから分離:** 認証情報は平文の `environment` 変数ではなく Docker Compose の `secrets` で `/run/secrets/` にマウントし、OTLP 送信前に機密属性を除去します。
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+- Docker Engine と Docker Compose v2（`docker compose version`）が動作する Linux ホストまたは Docker Desktop 環境を用意します。旧 Python 版の `docker-compose` v1 コマンドは `docker compose` プラグインに置き換えます。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキー（`lbw_ingest_...`）を作成します。`sdk` キーまたは `cli` キーでも送信できますが、`read` キーは読み取り専用です。[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。
+- `LOGBREW_INGEST_KEY` は `0600` 権限のファイルまたはシークレットマネージャーに保管します。`.env` ファイルをソース管理に含めたり、`compose.yaml` や `Dockerfile` に取り込みキーを書き込んだりしないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create compose-stack-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/compose-stack-prod.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/compose-stack-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>compose.yaml とテレメトリサイドカーを構成する</h2>
+
+`compose.yaml` に共通のログ設定アンカーを定義し、起動順を保つヘルスチェックを追加したうえで、各レコードに `com.docker.compose.service` を付与するサイドカーコレクターを接続します。
+
+<Steps>
+  <Step title="ログローテーション、ヘルスチェック、シークレット付きの compose.yaml を作成する">
+    次の内容を `compose.yaml` として保存します。各アプリサービスは `x-logging` を継承して上限付き `json-file` ログローテーション（`10m` × `3` ファイル）と `com.docker.compose.service` ラベルを有効にし、`otel-collector` は自身のログを無限ループで読み込まないよう `driver: local` を使用します。
+
+    ```yaml compose.yaml
+    x-logging: &compose-logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+        labels: com.docker.compose.service
+
+    services:
+      otel-collector:
+        image: otel/opentelemetry-collector-contrib:0.167.0
+        user: "0:0"
+        restart: unless-stopped
+        environment:
+          LOGBREW_INGEST_KEY: ${LOGBREW_INGEST_KEY:?Set LOGBREW_INGEST_KEY}
+        volumes:
+          - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+          - /var/lib/docker/containers:/var/lib/docker/containers:ro
+          - /var/run/docker.sock:/var/run/docker.sock:ro
+        logging:
+          driver: local
+
+      postgres:
+        image: postgres:17-alpine
+        restart: unless-stopped
+        environment:
+          POSTGRES_DB: app
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+        secrets:
+          - db_password
+        volumes:
+          - pgdata:/var/lib/postgresql/data
+        healthcheck:
+          test: ["CMD-SHELL", "pg_isready -U app -d app"]
+          interval: 5s
+          timeout: 3s
+          retries: 5
+        logging: *compose-logging
+
+      api:
+        image: registry.example.com/checkout-api:1.4.2
+        restart: unless-stopped
+        ports:
+          - "127.0.0.1:8080:8080"
+        environment:
+          OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+          OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+          OTEL_PROPAGATORS: tracecontext,baggage
+          OTEL_SERVICE_NAME: api
+          OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=production
+          WORKER_URL: http://worker:8081
+          DB_PASSWORD_FILE: /run/secrets/db_password
+        secrets:
+          - db_password
+        healthcheck:
+          test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+          interval: 10s
+          timeout: 3s
+          retries: 3
+        depends_on:
+          postgres:
+            condition: service_healthy
+          otel-collector:
+            condition: service_started
+        logging: *compose-logging
+
+      worker:
+        image: registry.example.com/checkout-worker:1.4.2
+        restart: unless-stopped
+        environment:
+          OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+          OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+          OTEL_PROPAGATORS: tracecontext,baggage
+          OTEL_SERVICE_NAME: worker
+          OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=production
+          DB_PASSWORD_FILE: /run/secrets/db_password
+        secrets:
+          - db_password
+        depends_on:
+          postgres:
+            condition: service_healthy
+          otel-collector:
+            condition: service_started
+        logging: *compose-logging
+
+    volumes:
+      pgdata:
+
+    secrets:
+      db_password:
+        file: ./secrets/db_password.txt
+    ```
+
+    公開インターフェースで待ち受けさせないサービスは、リバースプロキシ配下でホストポートを `127.0.0.1` にバインドします。`/var/run/docker.sock` は `otel-collector` のみにマウントし、アプリケーションコンテナにはマウントしないでください。
+  </Step>
+
+  <Step title="OpenTelemetry Collector または Fluent Bit サイドカーを構成する">
+    1 つのサイドカーでログ、`docker_stats` コンテナメトリクス、複数サービストレースをまとめて扱う場合は `otel-collector.yaml` を使用します。軽量な OTLP/HTTP コンテナログ送信のみが必要な場合は `fluent-bit.yaml` を使用します。
+
+    <CodeGroup>
+
+    ```yaml otel-collector.yaml
+    receivers:
+      file_log:
+        include:
+          - /var/lib/docker/containers/*/*-json.log
+        start_at: end
+        operators:
+          - type: container
+            format: docker
+            add_metadata_from_filepath: false
+          - type: move
+            from: attributes.attrs["com.docker.compose.service"]
+            to: resource["service.name"]
+            on_error: send_quiet
+          - type: remove
+            field: attributes.attrs
+            on_error: send_quiet
+      docker_stats:
+        endpoint: unix:///var/run/docker.sock
+        collection_interval: 15s
+        container_labels_to_resource_attributes:
+          - strict: com.docker.compose.service
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      attributes/scrub_secrets:
+        actions:
+          - { key: authorization, action: delete }
+          - { key: cookie, action: delete }
+          - { key: password, action: delete }
+          - { key: token, action: delete }
+          - { key: api_key, action: delete }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure:
+          enabled: true
+        sending_queue:
+          enabled: true
+          batch:
+            flush_timeout: 1s
+            max_size: 4096
+
+    service:
+      pipelines:
+        logs:
+          receivers: [file_log, otlp]
+          processors: [memory_limiter, attributes/scrub_secrets]
+          exporters: [otlp_http/logbrew]
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, attributes/scrub_secrets]
+          exporters: [otlp_http/logbrew]
+        metrics:
+          receivers: [docker_stats, otlp]
+          processors: [memory_limiter]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```yaml fluent-bit.yaml
+    service:
+      flush: 1
+      log_level: info
+
+    pipeline:
+      inputs:
+        - name: tail
+          tag: compose.*
+          path: /var/lib/docker/containers/*/*-json.log
+          db: /var/lib/fluent-bit/compose.db
+          read_from_head: false
+          mem_buf_limit: 50MB
+          processors:
+            logs:
+              - name: opentelemetry_envelope
+              - name: content_modifier
+                context: otel_resource_attributes
+                action: upsert
+                key: service.name
+                value: compose-stack
+              - name: content_modifier
+                context: otel_resource_attributes
+                action: upsert
+                key: deployment.environment.name
+                value: production
+
+      outputs:
+        - name: opentelemetry
+          match: "compose.*"
+          host: api.logbrew.co
+          port: 443
+          logs_uri: /v1/logs
+          tls: on
+          tls.verify: on
+          compress: gzip
+          batch_size: 1000
+          logs_body_key: $log
+          logs_body_key_attributes: true
+          logs_trace_id_message_key: $trace_id
+          logs_span_id_message_key: $span_id
+          header:
+            - Authorization Bearer ${LOGBREW_INGEST_KEY}
+    ```
+
+    </CodeGroup>
+
+    `otlp_http/logbrew` が `/v1/logs`、`/v1/traces`、`/v1/metrics` を自動付与できるよう、`endpoint` はパスなしの `https://api.logbrew.co` に設定します。`0.144.0` 未満の Collector では `otlp_http` の代わりに `otlphttp`、`0.149.0` 未満では `file_log` の代わりに `filelog` を使用し、`0.167.0` 未満では `memory_limiter` の後に `batch` プロセッサを追加します。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>複数サービスの traceparent 相関とシークレット管理</h2>
+
+`api` が Compose ネットワーク経由で `worker`（`http://worker:8081`）を呼び出すと、OpenTelemetry SDK が送信リクエストに W3C `traceparent` ヘッダーを付与し、受信側で抽出します。両サービスが `http://otel-collector:4318` へスパンを送信するため、1 つの `trace_id` で HTTP レイテンシ、ワーカー処理、構造化 JSON ログを LogBrew 上で関連付けられます。
+
+| 運用管理項目 | Compose の設定またはパターン | 重要な理由 |
+| --- | --- | --- |
+| W3C `traceparent` 伝播 | `api` と `worker` に `OTEL_PROPAGATORS: tracecontext,baggage` を設定 | 上流の API リクエストと下流のワーカースパンおよびログ行を 1 つの `trace_id` で結び付けます。 |
+| 上限付き `json-file` ローテーション | `x-logging` に `max-size: "10m"` と `max-file: "3"` を指定 | `file_log` で読み取れる構造化 JSON を維持しつつ、コンテナあたりのディスク使用量を 30 MiB に抑えます。 |
+| Docker `secrets` と属性除去 | `/run/secrets/db_password` をマウントし `attributes/scrub_secrets` を適用 | `docker inspect`、プロセス環境変数、送信 OTLP 属性からパスワードを除外します。[ログのマスク](/ja/guides/safe-capture) を参照してください。 |
+| ヘルスチェックとアラート | `depends_on`（`condition: service_healthy`）と `event_count` ルール | DB 起動時のクラッシュループを防ぎ、[アラート](/ja/guides/alerting) で反復コンテナエラーを通知します。 |
+
+- **Dockerfile と `compose.yaml` の違い:** `Dockerfile` は単一の不変イメージをビルドし、`compose.yaml` は複数コンテナのサービス、ネットワーク、ボリューム、ヘルスチェック、オブザーバビリティサイドカーを接続します。
+- **安全な再デプロイ:** 変更したサービスを再ビルドして反映するには `docker compose up -d --build` を実行し、`pgdata` のような名前付きボリュームを消去したい場合を除き `-v` なしで `docker compose down` を実行します。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI と MCP で到達を確認する</h2>
+
+<Steps>
+  <Step title="スタックを起動し CLI でログ、メトリクス、トレースを確認する">
+    `compose.yaml` を検証して各コンテナをデタッチモードで起動し、[LogBrew CLI](/ja/guides/cli)（`v0.1.102`）で準備状態とテレメトリを確認します。
+
+    ```bash
+    docker compose config -q
+    docker compose up -d
+    docker compose ps
+
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service api --since 15m --json
+    logbrew read traces --service api --since 15m --json
+    logbrew read metrics --name container.memory.usage.total --since 15m --json
+    ```
+
+    **チェックポイント:** `docker compose ps` で `postgres` と `api` が `healthy` になり、`logbrew doctor` の準備チェックがすべて成功します。`logbrew read logs` は `api` と `worker` に紐づくレコードを返し、`logbrew read traces` は両サービスのスパンを 1 つの `trace_id` にまとめ、`logbrew read metrics` は `container.memory.usage.total` サンプルを返します。
+  </Step>
+
+  <Step title="ホスト型 MCP で Compose の再起動と遅延急増を調査する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` に接続し、`logs_list`、`metrics_list`、`traces_list`、`issues_list` でコンテナのログ、メトリクス、トレース、課題を調査します。
+
+    ```text
+    In my compose-stack-prod LogBrew project, find error logs and slow traces across api and worker from the last 30 minutes, check whether container.memory.usage.total spiked before any container restart, and return the failing trace_id with linked spans. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用プロジェクトスコープについては、[MCP で AI エージェントを接続する](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| ログが `unknown_service` として表示される | アプリサービスに `labels: com.docker.compose.service` が未設定、またはコンテナを再作成していない。 | `x-logging` に `labels: com.docker.compose.service` を追加し、`docker compose up -d --force-recreate` を実行します。 |
+| Collector が自身のログをループで再送する | `otel-collector` が `local` ではなく `json-file` ログドライバを使っている。 | `file_log` が Collector 出力を除外するよう、`otel-collector` に `logging: { driver: local }` を設定します。 |
+| Collector が HTTP `401`、`404`、`413`、`415` を記録する | キーが無効または `read` キー、`endpoint` にパス付き、バッチが 4 MiB または 16,384 件超過、あるいは `zstd` 圧縮。 | `server`・`sdk`・`cli` キー（`lbw_ingest_...`）、`endpoint: https://api.logbrew.co`、`compression: gzip`、`16384` 以下の `sending_queue.batch.max_size` を使用します。 |
+| 起動時にアプリコンテナが再起動ループに入る | `postgres` が接続を受け付ける前に起動したか、ヘルスチェック用バイナリが欠けている。 | 依存サービスに `healthcheck` を追加し、`depends_on` に `condition: service_healthy` を設定して `logbrew read logs --level error` を確認します。 |
+| `api` と `worker` の間でトレースが途切れる | 送信側の HTTP またはキュークライアントが W3C `traceparent` ヘッダーを転送していない。 | 全サービスに `OTEL_PROPAGATORS: tracecontext,baggage` を設定し、HTTP クライアントを OpenTelemetry で計装します。 |
+| 停止後に名前付きボリュームのデータが消えた | `docker compose down -v` がコンテナと一緒に宣言済みボリュームを削除した。 | 通常停止では `-v` を付けずに `docker compose down` を実行し、破壊的リセットの前にボリュームをバックアップします。 |
+
+関連ドキュメント：[Docker](/ja/guides/docker)、[Docker セキュリティ](/ja/guides/docker-security)、[OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、[Fluent Bit](/ja/guides/fluent-bit)、[OpenTelemetry データを送信する](/ja/guides/opentelemetry)、[Kubernetes](/ja/guides/kubernetes)、[Cron ジョブ](/ja/guides/cron)、[アラート](/ja/guides/alerting)、[ログのマスク](/ja/guides/safe-capture)、[セットアップを検証する](/ja/guides/verify-setup)、[CLI を使う](/ja/guides/cli)、[MCP で AI エージェントを接続する](/ja/guides/mcp)。
+
+logbrew.co の関連ページ：[LogBrew ログ管理](https://logbrew.co/en/logs)、[OpenTelemetry Collector ガイド](https://logbrew.co/en/guides/otel-collector)、[構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>
