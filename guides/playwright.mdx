@@ -1,0 +1,398 @@
+---
+title: "Playwright E2E test logging, errors, and traces"
+sidebarTitle: "Playwright"
+description: "Capture Playwright E2E failures, browser console and network errors, traceparent spans, and flaky CI retries with @logbrew/node, then triage via CLI and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Teams run `@playwright/test` (`1.66.1`) across Chromium, Firefox, and WebKit to verify critical user flows before release. When an E2E spec times out or flakes in CI, HTML trace zips expire quickly and hide whether the root cause was an uncaught `pageerror`, a browser console error, a `500` API response, or a selector race. This guide adds a custom Playwright `Reporter` powered by `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`), a shared test fixture for browser error capture and W3C `traceparent` header propagation, and optional `@logbrew/browser` (`0.1.34`) wiring to send correlated test spans, duration metrics, failure logs, and grouped issues to LogBrew.
+
+| Test signal | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Test failures and retries | Custom `Reporter` with `captureLogBrewLog()` and `client.issue()` | `logs` and `issues` | Failing title, browser `project`, `status` (`failed`, `timedOut`), `retry`, `commit_sha`, and bounded error summary |
+| Suite and test traces | `client.span()` per run and spec plus `createTraceparent()` headers | `traces` | End-to-end waterfall linking failing Playwright specs to backend API spans |
+| Browser console and API errors | Playwright `test.extend()` fixture (`pageerror`, `console`, `requestfailed`, `5xx`) | `logs` and `traces` | Uncaught browser exceptions, console errors, and failing API routes behind timeouts |
+| CI duration metrics | `client.metric()` (`playwright.test.duration_ms`) | `metrics` | Slow specs and browser-project regressions before CI hits the 30-second timeout |
+
+- **Correlate retries across CI runs:** attach `GITHUB_SHA`, `GITHUB_RUN_ID`, `project`, and `retry` so you can separate a flaky spec that passes on retry from a deterministic commit regression.
+- **Join browser tests to backend spans:** inject a W3C `traceparent` header on `**/api/**` requests so one `trace_id` connects the Playwright test span to your Node.js, Python, or Go API trace.
+- **Keep secrets out of failure logs:** strip ANSI escapes and credential lines before logging, leave `storageState` auth files out of artifacts, and verify serialized batches locally with `client.previewJson()`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js 18.19 or newer with `@playwright/test` (`1.66.1`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for reporter ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or CI secret manager. Never commit ingest keys to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-playwright --kind server --runtime node --environment ci \
+  --ingest-key-file "$HOME/.logbrew/checkout-playwright.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-playwright.server")"
+export LOGBREW_SERVICE_NAME="checkout-playwright"
+export LOGBREW_ENVIRONMENT="ci"
+export LOGBREW_RELEASE="checkout-web@${GITHUB_SHA:-local}"
+```
+
+When you call `createLogBrewNodeClient()`, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Capture Playwright failures, browser errors, and traces</h2>
+
+Wire a single custom `Reporter` in the Playwright runner process so parallel workers do not open duplicate SDK clients, and pair it with a shared `page` fixture that propagates `traceparent` headers and counts browser errors per test.
+
+<Steps>
+  <Step title="Install the packages">
+    ```bash
+    npm install -D @playwright/test @logbrew/node @logbrew/sdk
+    ```
+
+    If your web app also uses `@logbrew/browser` (`0.1.34`), keep a separate `browser` ingest key in the frontend build and set `captureAutomatedBrowsers: true` only in dedicated E2E or synthetic environments. See [Browser JavaScript](/guides/browser).
+  </Step>
+
+  <Step title="Add the custom reporter, trace fixture, and config">
+    Save the reporter, fixture, and configuration below. Each test that imports `{ test, expect }` from `./tests/fixtures` forwards a W3C `traceparent` header on `**/api/**` requests and attaches its `trace_id`, `span_id`, browser error count, and `5xx` status to `testInfo.annotations` for the reporter to flush in `onEnd()`.
+
+    <CodeGroup>
+
+    ```ts tests/logbrew-reporter.ts
+    import type {
+      FullConfig,
+      FullResult,
+      Reporter,
+      Suite,
+      TestCase,
+      TestResult
+    } from "@playwright/test/reporter";
+    import {
+      captureLogBrewLog,
+      createLogBrewNodeClient,
+      createLogBrewTraceContext
+    } from "@logbrew/node";
+    import type { LogBrewClient } from "@logbrew/sdk";
+
+    const ANSI_ESCAPE = new RegExp("\\u001b\\[[0-9;]*m", "gu");
+    const SECRET_LINE =
+      /(authorization|api[_-]?key|cookie|password|secret|token)\s*[:=].*/iu;
+
+    function sanitizeSummary(raw: string): string {
+      return raw
+        .replace(ANSI_ESCAPE, "")
+        .split("\n")
+        .slice(0, 12)
+        .map((line) => (SECRET_LINE.test(line) ? "[redacted]" : line))
+        .join("\n")
+        .slice(0, 400);
+    }
+
+    function annotationValue(test: TestCase, type: string): string | undefined {
+      return test.annotations.find((item) => item.type === type)?.description;
+    }
+
+    export default class LogBrewPlaywrightReporter implements Reporter {
+      private client: LogBrewClient | null = null;
+      private readonly runTrace = createLogBrewTraceContext();
+      private failedTests = 0;
+
+      onBegin(_config: FullConfig, _suite: Suite): void {
+        const apiKey = process.env.LOGBREW_SERVER_API_KEY?.trim();
+        if (!apiKey) return;
+        this.client = createLogBrewNodeClient({ serverApiKey: apiKey });
+      }
+
+      onTestEnd(test: TestCase, result: TestResult): void {
+        if (!this.client) return;
+
+        const traceId =
+          annotationValue(test, "logbrew.trace_id") ?? this.runTrace.traceId;
+        const spanId =
+          annotationValue(test, "logbrew.span_id") ??
+          createLogBrewTraceContext().spanId;
+        const browserErrors = Number(
+          annotationValue(test, "logbrew.browser_errors") ?? "0"
+        );
+        const failedApiStatus = Number(
+          annotationValue(test, "logbrew.failed_api_status") ?? "0"
+        );
+        const isFailure =
+          result.status === "failed" ||
+          result.status === "timedOut" ||
+          result.status === "interrupted";
+        const meta = {
+          title: test.titlePath().join(" > "),
+          project: test.parent.project()?.name ?? "default",
+          status: result.status,
+          retry: result.retry,
+          duration_ms: result.duration,
+          browser_errors: browserErrors,
+          failed_api_status: failedApiStatus,
+          commit_sha: process.env.GITHUB_SHA ?? "local",
+          run_id: process.env.GITHUB_RUN_ID ?? "local"
+        };
+
+        this.client.span({
+          name: `playwright ${meta.project} ${test.title}`,
+          traceId,
+          spanId,
+          parentSpanId: this.runTrace.spanId,
+          status: isFailure ? "error" : "ok",
+          durationMs: result.duration,
+          metadata: meta
+        });
+
+        this.client.metric({
+          name: "playwright.test.duration_ms",
+          kind: "gauge",
+          value: result.duration,
+          unit: "ms",
+          temporality: "instant",
+          metadata: {
+            project: meta.project,
+            status: result.status,
+            retry: result.retry,
+            commit_sha: meta.commit_sha
+          }
+        });
+
+        if (isFailure) {
+          this.failedTests += 1;
+          const summary = sanitizeSummary(
+            result.error?.message ?? "Playwright test failed"
+          );
+          captureLogBrewLog(this.client, {
+            message: "playwright.test.failed",
+            level: "error",
+            logger: "playwright",
+            metadata: {
+              ...meta,
+              trace_id: traceId,
+              error_summary: summary
+            }
+          });
+          this.client.issue({
+            title: `playwright ${meta.project} failed: ${test.title}`,
+            level: "error",
+            message: summary,
+            metadata: { ...meta, trace_id: traceId }
+          });
+        }
+      }
+
+      async onEnd(result: FullResult): Promise<void> {
+        if (!this.client) return;
+
+        this.client.span({
+          name: "playwright suite",
+          traceId: this.runTrace.traceId,
+          spanId: this.runTrace.spanId,
+          status:
+            this.failedTests > 0 || result.status !== "passed" ? "error" : "ok",
+          durationMs: result.duration,
+          metadata: {
+            status: result.status,
+            failed_tests: this.failedTests,
+            commit_sha: process.env.GITHUB_SHA ?? "local",
+            run_id: process.env.GITHUB_RUN_ID ?? "local"
+          }
+        });
+
+        try {
+          await this.client.shutdown();
+        } finally {
+          this.client = null;
+        }
+      }
+    }
+    ```
+
+    ```ts tests/fixtures.ts
+    import { test as base, expect } from "@playwright/test";
+    import { createLogBrewTraceContext } from "@logbrew/node";
+    import { createTraceparent } from "@logbrew/sdk";
+
+    export const test = base.extend({
+      page: async ({ page }, use, testInfo) => {
+        const trace = createLogBrewTraceContext();
+        const traceparent = createTraceparent({
+          traceId: trace.traceId,
+          spanId: trace.spanId
+        });
+        let browserErrors = 0;
+        let failedApiStatus = 0;
+
+        page.on("pageerror", () => {
+          browserErrors += 1;
+        });
+        page.on("console", (msg) => {
+          if (msg.type() === "error") browserErrors += 1;
+        });
+        page.on("requestfailed", (req) => {
+          if (req.url().includes("/api/")) browserErrors += 1;
+        });
+        page.on("response", (res) => {
+          if (res.url().includes("/api/") && res.status() >= 500) {
+            failedApiStatus = res.status();
+          }
+        });
+
+        await page.route("**/api/**", async (route) => {
+          const headers = {
+            ...route.request().headers(),
+            traceparent
+          };
+          await route.continue({ headers });
+        });
+
+        await use(page);
+
+        testInfo.annotations.push(
+          { type: "logbrew.trace_id", description: trace.traceId },
+          { type: "logbrew.span_id", description: trace.spanId },
+          { type: "logbrew.browser_errors", description: String(browserErrors) },
+          {
+            type: "logbrew.failed_api_status",
+            description: String(failedApiStatus)
+          }
+        );
+      }
+    });
+
+    export { expect };
+    ```
+
+    ```ts playwright.config.ts
+    import { defineConfig, devices } from "@playwright/test";
+
+    export default defineConfig({
+      testDir: "./tests",
+      timeout: 30_000,
+      retries: process.env.CI ? 2 : 0,
+      reporter: [["list"], ["./tests/logbrew-reporter.ts"]],
+      use: {
+        baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "http://127.0.0.1:3000",
+        trace: "on-first-retry",
+        screenshot: "only-on-failure"
+      },
+      projects: [
+        { name: "chromium", use: { ...devices["Desktop Chrome"] } },
+        { name: "firefox", use: { ...devices["Desktop Firefox"] } },
+        { name: "webkit", use: { ...devices["Desktop Safari"] } }
+      ]
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Run Playwright in GitHub Actions and flush failure telemetry">
+    Install browser binaries explicitly and pass `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` to the Playwright job.
+
+    ```yaml .github/workflows/playwright.yml
+    name: Playwright E2E
+    on: [push, pull_request]
+    jobs:
+      e2e:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version: "22"
+          - run: npm ci
+          - run: npx playwright install --with-deps chromium
+          - name: Run Playwright E2E with LogBrew telemetry
+            env:
+              LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+              LOGBREW_SERVICE_NAME: checkout-playwright
+              LOGBREW_ENVIRONMENT: ci
+              LOGBREW_RELEASE: checkout-web@${{ github.sha }}
+              PLAYWRIGHT_BASE_URL: http://127.0.0.1:3000
+            run: npx playwright test --project=chromium
+    ```
+
+    Playwright invokes `onEnd()` even when tests fail or time out, so `await this.client.shutdown()` flushes the suite span, duration gauges, and grouped issues before the workflow exits non-zero.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Safe capture, PII redaction, and flake triage</h2>
+
+E2E suites log into staging accounts, load `storageState` cookies, and inspect checkout or billing forms. Keep credentials and personal data out of reporter logs and correlate retries cleanly so flake triage stays accurate. See [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), and [Alerting](/guides/alerting).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Scoped `traceparent` routing | Inject `traceparent` only on `**/api/**` inside `page.route()` | Joins browser tests to backend spans without leaking trace headers to third-party scripts or breaking CORS preflights. |
+| Bounded sanitized summary | `sanitizeSummary()` strips ANSI escapes, masks credential lines, and caps output at 400 characters | Keeps `error_summary` readable while stopping auth tokens, cookies, and large DOM dumps from entering logs. |
+| Local dry-run check | `LogBrewClient.create({ automaticDelivery: false })` with `client.previewJson()` | Verifies in unit tests that synthetic secret markers never appear in serialized reporter batches. |
+| Flake vs regression split | Tag every record with `title`, `project`, `retry`, `status`, `commit_sha`, and `run_id` | Separates a flaky spec that passes on `retry: 1` from a deterministic break that fails across all retries on one commit. |
+
+- **Keep secrets off fork pull requests:** GitHub does not pass repository secrets to external fork pull requests. Returning early in `onBegin()` when `LOGBREW_SERVER_API_KEY` is empty lets fork PRs run Playwright without errors.
+- **Limit trace zip retention and redact URLs:** configure `trace: "on-first-retry"` and never upload `storageState` JSON files as public CI artifacts. Avoid logging raw query strings that may contain session or reset tokens.
+- **Replace sleep calls with deterministic locators:** use `getByRole()` and `data-testid` locators with Playwright auto-waiting instead of fixed `waitForTimeout()` calls, and tag critical flows (`@smoke`, `@checkout`) so CI alerts prioritize release blockers first.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and query E2E telemetry">
+    Verify project readiness, failure logs, correlated traces, and grouped issues with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service checkout-playwright --search "playwright.test.failed" --since 24h --json
+    logbrew read traces --service checkout-playwright --since 24h --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service checkout-playwright --since 24h --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` returns `playwright.test.failed` records with `metadata.project`, `metadata.retry`, `metadata.browser_errors`, and `metadata.commit_sha`, and `logbrew read trace` shows the Playwright test span joined to downstream backend API spans.
+  </Step>
+
+  <Step title="Triage flaky E2E specs with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, `issues_list`, and `issues_investigate`:
+
+    ```text
+    In my checkout-playwright LogBrew project, group playwright.test.failed logs from the last 7 days by title, project, and commit_sha, flag specs that failed on retry 0 and passed on retry 1 as flakes, and list correlated 5xx backend traces. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Final failure logs vanish when `npx playwright test` exits | The reporter exited before buffered `@logbrew/node` events flushed. | Await `await this.client.shutdown()` inside `async onEnd()`. |
+| Backend API spans do not join the Playwright test trace | `traceparent` was not attached to API requests, or CORS blocked the `traceparent` request header. | Forward `traceparent` inside `page.route("**/api/**", ...)` and allow `traceparent` in backend CORS headers. |
+| `@logbrew/browser` skips page views and Web Vitals during Playwright runs | `@logbrew/browser` disables page views and Web Vitals when `navigator.webdriver` is true. | Pass `captureAutomatedBrowsers: true` to `installLogBrewBrowser()` only in synthetic or E2E test builds. |
+| ANSI escape codes or secret values appear in failure logs | Raw `result.error.message` was logged without sanitization. | Pass error strings through `sanitizeSummary()` before calling `captureLogBrewLog()` or `client.issue()`. |
+| Parallel workers emit missing or duplicate telemetry | Each spec created its own `LogBrewClient` inside worker processes instead of using the runner reporter. | Initialize `createLogBrewNodeClient()` once inside `LogBrewPlaywrightReporter` and pass per-test metadata via `testInfo.annotations`. |
+| `401` (`ingest_key_invalid`) or skipped telemetry on fork PRs | `LOGBREW_SERVER_API_KEY` is missing on fork PRs or uses a `read` or `browser` key instead of a `server` key. | Return early in `onBegin()` when the key is empty and store an active `server` key in trusted CI secrets. |
+
+Related docs: [Browser JavaScript](/guides/browser), [Node.js logging](/guides/node-logging), [GitHub Action](/guides/github-action), [pytest](/guides/pytest), [Express logger](/guides/express-logging), [Next.js logging](/guides/nextjs), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [MCP vs CLI guide](https://logbrew.co/en/guides/mcp-vs-cli), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
