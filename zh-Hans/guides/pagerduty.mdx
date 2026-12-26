@@ -1,0 +1,360 @@
+---
+title: "PagerDuty 告警集成、Webhook 与值班事件响应"
+sidebarTitle: "PagerDuty"
+description: "将带签名的 LogBrew 告警 Webhook 路由至 PagerDuty Events API v2，使用确定性 dedup_key 合并重复告警，同时采集 PagerDuty v3 审计日志并通过 CLI 与托管 MCP 快速定位故障根因。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供丰厚的免费额度且无需绑定信用卡。
+
+将 LogBrew 告警与 PagerDuty 连接后，生产环境中已分组的问题与告警规则可通过 PagerDuty Events API v2（`POST https://events.pagerduty.com/v2/enqueue`）通知值班工程师，避免同一故障反复触发大量重复呼叫。你还可以将 PagerDuty v3 事件生命周期 Webhook（`incident.triggered`、`incident.acknowledged`、`incident.escalated`、`incident.resolved`）经由 `@logbrew/node`（`0.1.40`）或 OTLP/HTTP（`https://api.logbrew.co/v1/logs`）回传至 LogBrew，并配置 Prometheus Alertmanager（`v0.35.1`）双路路由，让值班告警与应用日志、链路追踪和发布版本处于同一时间线。
+
+| 集成路径 | 方向 | 采集内容 |
+| --- | --- | --- |
+| LogBrew `generic` Webhook 至 Events API v2 | 出站 | 将 `new_issue`、`regressed_issue`、`reopened_issue`、`alert_rule`、`usage_warning`、`usage_limit` 映射为 PagerDuty 事件 |
+| 确定性 `dedup_key`（`issue.id`、`rule.id`、`usage.meter`） | 出站 | 将重复触发合并到同一个未关闭的 PagerDuty 事件中，防止对同一故障重复告警 |
+| PagerDuty Webhooks v3（`incident.*`） | 入站 | 校验 `X-PagerDuty-Signature` 并将触发、确认、升级与解决状态记录为 LogBrew 审计日志 |
+| Alertmanager `pagerduty_configs` 与 `webhook_configs` | 双路路由 | 在呼叫 PagerDuty 的同时通过 OpenTelemetry Collector 将告警事件与指标发送到 LogBrew |
+| LogBrew CLI（`v0.1.102`）与托管 MCP（`https://logbrew.co/mcp`） | 排查 | 直接根据 `issue.id` 或服务名拉取分组堆栈、关联日志与请求链路追踪 |
+
+- **转发前校验原始字节：** 使用 `whsec_` 密钥在 300 秒时间窗内校验 `{webhook-id}.{webhook-timestamp}.{raw_body}` 对应的 `webhook-signature`（`v1,`），并对入站 PagerDuty v3 请求校验 `X-PagerDuty-Signature`。
+- **避免敏感数据进入告警负载：** LogBrew Webhook 仅传输告警元数据与链接，不发送原始堆栈、用户记录或密钥；值班人员可在 CLI、MCP 或控制台完成认证后查看完整证据。
+- **恢复后自动关闭事件：** 当健康检查恢复或值班人员修复故障时，使用相同的 `dedup_key` 发送 `"event_action": "resolve"`，使 PagerDuty 自动结束告警。
+
+</section>
+
+<section>
+
+<h2 noAnchor>准备工作</h2>
+
+- 在 PagerDuty 目标服务中添加 **Events API v2** 集成并复制 32 位 Integration Key（`PAGERDUTY_ROUTING_KEY`）。如需将 PagerDuty v3 Webhook 回传至 LogBrew，同时复制签名密钥（`PAGERDUTY_WEBHOOK_SECRET`）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建带 `server` 写入密钥的项目，并准备具备 `project_access_manage` 权限的 API 令牌以创建项目 Webhook。请将密钥保存在仅限所有者访问的文件或密钥管理器中，切勿提交到代码仓库。参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 在 `443` 端口部署带公网 IP 且无重定向的 HTTPS 中继端点，确保 LogBrew `generic` Webhook 在 10 秒内收到 `2xx` 响应。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-api --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-api.ingest" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-api.ingest")"
+export LOGBREW_TOKEN="<api_token_with_project_access_manage>"
+export PAGERDUTY_ROUTING_KEY="<32_char_events_v2_integration_key>"
+
+curl -sS -X POST "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks" \
+  -H "Authorization: Bearer $LOGBREW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "PagerDuty relay",
+    "format": "generic",
+    "url": "https://alerts.example.com/webhooks/logbrew-pagerduty",
+    "events": ["new_issue", "regressed_issue", "reopened_issue", "alert_rule"]
+  }'
+```
+
+将创建响应中仅显示一次的 `signing_secret`（`whsec_...`）保存为
+`LOGBREW_WEBHOOK_SECRET`，并把返回的 `id` 记录为 `LOGBREW_WEBHOOK_ID`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 LogBrew Webhook、PagerDuty v3 日志与 Alertmanager</h2>
+
+<Steps>
+  <Step title="校验 LogBrew Webhook 并转发至 PagerDuty Events API v2">
+    针对每条 LogBrew `generic` Webhook，先对原始请求字节执行 Standard
+    Webhooks HMAC-SHA256 验签，再携带确定性 `dedup_key` 转发至 PagerDuty
+    Events API v2，收到 PagerDuty 受理（`HTTP 202`）后返回 `2xx`。切换标签页可
+    查看入站 PagerDuty v3 审计日志采集与 Prometheus Alertmanager 双路路由配置。
+
+    <CodeGroup>
+
+    ```ts src/pagerduty-relay.ts (Events API v2)
+    import { createHmac, timingSafeEqual } from "node:crypto";
+
+    interface LogBrewWebhookPayload {
+      id: string;
+      type: string;
+      occurred_at?: string;
+      text?: string;
+      url?: string;
+      project?: { id?: string; name?: string };
+      issue?: { id?: string; title?: string } | null;
+      rule?: { id?: string; name?: string; kind?: string } | null;
+      usage?: { meter?: string } | null;
+    }
+
+    const SEVERITY_MAP: Record<string, "critical" | "error" | "warning" | "info"> = {
+      usage_limit: "critical",
+      usage_warning: "warning",
+      new_issue: "error",
+      regressed_issue: "error",
+      reopened_issue: "error",
+      alert_rule: "error",
+      assigned_issue: "info",
+      test: "info"
+    };
+
+    export function verifyLogBrewSignature(
+      secret: string,
+      headers: { id: string; timestamp: string; signature: string },
+      rawBody: Buffer,
+      nowSeconds = Math.floor(Date.now() / 1000)
+    ): boolean {
+      const ts = Number(headers.timestamp);
+      if (!Number.isInteger(ts) || Math.abs(nowSeconds - ts) > 300) return false;
+      if (!secret.startsWith("whsec_")) return false;
+      const key = Buffer.from(secret.slice("whsec_".length), "base64");
+      const digest = createHmac("sha256", key)
+        .update(`${headers.id}.${headers.timestamp}.`)
+        .update(rawBody)
+        .digest("base64");
+      const expected = Buffer.from(`v1,${digest}`);
+      const actual = Buffer.from(headers.signature);
+      return expected.length === actual.length && timingSafeEqual(expected, actual);
+    }
+
+    export function buildDedupKey(payload: LogBrewWebhookPayload): string {
+      if (payload.issue?.id) return `logbrew:issue:${payload.issue.id}`.slice(0, 255);
+      if (payload.rule?.id) return `logbrew:rule:${payload.rule.id}`.slice(0, 255);
+      if (payload.usage?.meter) {
+        return `logbrew:usage:${payload.type}:${payload.usage.meter}`.slice(0, 255);
+      }
+      return `logbrew:delivery:${payload.id}`.slice(0, 255);
+    }
+
+    export async function forwardLogBrewToPagerDuty(
+      rawBody: Buffer,
+      headers: { id: string; timestamp: string; signature: string }
+    ): Promise<Response> {
+      const secret = process.env.LOGBREW_WEBHOOK_SECRET ?? "";
+      if (!verifyLogBrewSignature(secret, headers, rawBody)) {
+        return new Response("invalid signature", { status: 401 });
+      }
+
+      const event = JSON.parse(rawBody.toString("utf8")) as LogBrewWebhookPayload;
+      if (event.type === "test") {
+        return new Response("ok", { status: 200 });
+      }
+
+      const dedupKey = buildDedupKey(event);
+      const summary = (event.text ?? event.issue?.title ?? event.rule?.name ?? "LogBrew alert").slice(0, 1024);
+      const pdResponse = await fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: process.env.PAGERDUTY_ROUTING_KEY,
+          event_action: "trigger",
+          dedup_key: dedupKey,
+          payload: {
+            summary,
+            source: event.project?.name ?? "logbrew",
+            severity: SEVERITY_MAP[event.type] ?? "error",
+            timestamp: event.occurred_at,
+            component: event.project?.id,
+            custom_details: {
+              event_type: event.type,
+              delivery_id: event.id,
+              issue_id: event.issue?.id ?? null,
+              rule_id: event.rule?.id ?? null
+            }
+          },
+          links: event.url ? [{ href: event.url, text: "Open in LogBrew" }] : []
+        })
+      });
+
+      if (!pdResponse.ok) {
+        return new Response("pagerduty enqueue failed", { status: 502 });
+      }
+      return new Response("accepted", { status: 202 });
+    }
+
+    export async function resolvePagerDutyIncident(dedupKey: string): Promise<Response> {
+      return fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: process.env.PAGERDUTY_ROUTING_KEY,
+          event_action: "resolve",
+          dedup_key: dedupKey
+        })
+      });
+    }
+    ```
+
+    ```ts src/pagerduty-v3-audit.ts (Inbound v3 audit logs)
+    import { createHmac, timingSafeEqual } from "node:crypto";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    const logbrew = createLogBrewNodeClient();
+
+    function verifyPagerDutyV3(secret: string, header: string, rawBody: Buffer): boolean {
+      const digest = createHmac("sha256", secret).update(rawBody).digest("hex");
+      const expected = Buffer.from(digest, "utf8");
+      return header
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.startsWith("v1="))
+        .some((part) => {
+          const actual = Buffer.from(part.slice(3), "utf8");
+          return actual.length === expected.length && timingSafeEqual(actual, expected);
+        });
+    }
+
+    export async function handlePagerDutyV3Webhook(
+      rawBody: Buffer,
+      signatureHeader: string
+    ): Promise<Response> {
+      const secret = process.env.PAGERDUTY_WEBHOOK_SECRET ?? "";
+      if (!verifyPagerDutyV3(secret, signatureHeader, rawBody)) {
+        return new Response("invalid signature", { status: 401 });
+      }
+
+      const body = JSON.parse(rawBody.toString("utf8")) as {
+        event?: {
+          id?: string;
+          event_type?: string;
+          occurred_at?: string;
+          data?: { id?: string; title?: string; urgency?: string; service?: { summary?: string } };
+        };
+      };
+      const ev = body.event;
+      if (!ev?.event_type) return new Response("ignored", { status: 200 });
+
+      logbrew.log({
+        level: ev.event_type === "incident.triggered" || ev.event_type === "incident.escalated" ? "warning" : "info",
+        message: `PagerDuty ${ev.event_type}`,
+        metadata: {
+          "pagerduty.event.id": ev.id ?? "unknown",
+          "pagerduty.event.type": ev.event_type,
+          "pagerduty.incident.id": ev.data?.id ?? "unknown",
+          "pagerduty.incident.title": ev.data?.title ?? "",
+          "pagerduty.incident.urgency": ev.data?.urgency ?? "high",
+          "pagerduty.service.name": ev.data?.service?.summary ?? "unknown"
+        }
+      });
+
+      await logbrew.flush();
+      return new Response("ok", { status: 200 });
+    }
+    ```
+
+    ```yaml alertmanager.yml (Alertmanager dual route)
+    route:
+      receiver: pagerduty-and-logbrew
+      group_by: ["alertname", "cluster", "service"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+
+    receivers:
+      - name: pagerduty-and-logbrew
+        pagerduty_configs:
+          - routing_key_file: /etc/alertmanager/pagerduty-routing-key
+            send_resolved: true
+            severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}error{{ end }}'
+            description: '{{ .CommonAnnotations.summary }}'
+        webhook_configs:
+          - url: http://127.0.0.1:8088/alertmanager
+            send_resolved: true
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/webhook-secret
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="发送测试投递并确认受理">
+    发送一次不影响失败计数的即时测试投递，随后查询 `/deliveries` 确认状态为
+    `delivered`：
+
+    ```bash
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks/$LOGBREW_WEBHOOK_ID/test"
+
+    curl -sS \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks/$LOGBREW_WEBHOOK_ID/deliveries?limit=5"
+    ```
+
+    **检查点：** `/deliveries` 中 `test` 事件显示 `delivered`（HTTP `200`），
+    且实际的 `new_issue` 或 `alert_rule` 事件从
+    `https://events.pagerduty.com/v2/enqueue` 获得带匹配 `dedup_key` 的 HTTP
+    `202`。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 排查 PagerDuty 告警</h2>
+
+<Steps>
+  <Step title="使用 CLI 查看被呼叫的问题、日志与链路追踪">
+    收到 PagerDuty 值班呼叫后，通过 [LogBrew CLI](/zh-Hans/guides/cli)
+    （`v0.1.102`）按 `issue_id` 或服务名直接定位分组堆栈、日志与请求链路：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read issues --project "$LOGBREW_PROJECT_ID" --status unresolved --since 1h --json
+    logbrew read logs --project "$LOGBREW_PROJECT_ID" --service checkout-api --since 30m --json
+    logbrew read traces --project "$LOGBREW_PROJECT_ID" --service checkout-api --since 30m --json
+    ```
+
+    **检查点：** `logbrew doctor` 全部七项检查通过，`logbrew read issues` 返回
+    与 PagerDuty `dedup_key` 对应的分组问题，`logbrew read logs` 同时列出服务
+    日志与入站 `PagerDuty incident.*` 审计日志。
+  </Step>
+
+  <Step title="使用托管 MCP 定位根本原因">
+    将任意 AI 编程代理连接至 `https://logbrew.co/mcp`，即可调用全部 40 个托管
+    MCP 工具（28 只读、9 写入、3 破坏性），包括 `issues_list`、
+    `issues_investigate`、`logs_list` 和 `traces_list`：
+
+    ```text
+    In my production LogBrew project, investigate the unresolved issue matching PagerDuty dedup_key logbrew:issue:<issue_id>. Summarize the failing release, affected service, correlated error logs, slow traces, and any recent PagerDuty incident audit logs from the last 60 minutes. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参阅 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+    如需在到达 PagerDuty 之前优化触发规则或收敛噪声阈值，请查阅
+    [告警](/zh-Hans/guides/alerting) 与 [Webhook](/zh-Hans/reference/webhooks)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>故障排除</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 签名校验失败并返回 HTTP `401` | 中继服务重新序列化了 JSON，或未去掉 `whsec_` 前缀并进行 base64 解码。 | 在 300 秒内对 `{webhook-id}.{webhook-timestamp}.{raw_body}` 的精确 UTF-8 原始字节计算 HMAC-SHA256。 |
+| PagerDuty 为同一缺陷打开多个重复事件 | `dedup_key` 使用了单次投递 `id` 而非稳定的资源标识。 | 基于 `issue.id`、`rule.id` 或 `usage.meter` 生成 `dedup_key`，将重复告警合并到同一事件。 |
+| Events API v2 返回 HTTP `400` 或 `403` | `routing_key` 误填为 REST API 密钥而非 Events API v2 Integration Key，或 `severity` 无效。 | 使用 32 位 Events API v2 Integration Key，并将 `severity` 设为 `critical`、`error`、`warning` 或 `info`。 |
+| 投递出错后 LogBrew 禁用了 Webhook | 连续五次失败或超过 10 秒超时会将状态置为 `disabled`。 | 入队到 PagerDuty 后及时返回 `2xx`，查看 `/deliveries`，再通过 `PATCH` 发送 `{"enabled": true}` 重新启用。 |
+| Alertmanager 通知了 PagerDuty 但 LogBrew 未收到日志 | 接收器缺少 `webhook_configs`，或 Collector 的 OTLP/HTTP 认证失败。 | 在接收器同时保留 `pagerduty_configs` 与 `webhook_configs`，并核对 `x-logbrew-key` 与 `compression: gzip`。 |
+| 入站 PagerDuty v3 Webhook 的 HMAC 校验不通过 | 密钥轮换时请求头包含逗号分隔的多个签名，或未剥离 `v1=` 前缀。 | 按逗号拆分 `X-PagerDuty-Signature`，对每个 `v1=` 十六进制摘要与原始字节 HMAC 执行 `timingSafeEqual` 比较。 |
+
+相关文档：[告警](/zh-Hans/guides/alerting)、
+[Webhook](/zh-Hans/reference/webhooks)、
+[Alertmanager](/zh-Hans/guides/alertmanager)、
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[管理问题](/zh-Hans/guides/issue-workflow)、
+[排查问题](/zh-Hans/guides/investigate-an-issue)、
+[Node.js 日志](/zh-Hans/guides/node-logging)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli)、
+[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[告警指南](https://logbrew.co/en/guides/alerting)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[如何修复生产环境错误](https://logbrew.co/en/how-to-fix-errors)、
+[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>

@@ -1,0 +1,375 @@
+---
+title: "PagerDuty alerting, webhooks, and on-call triage"
+sidebarTitle: "PagerDuty"
+description: "Route signed LogBrew alert webhooks to PagerDuty Events API v2, capture PagerDuty v3 audit logs, and triage active pages with LogBrew CLI and hosted MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a
+generous free tier and no card needed.
+
+Connect LogBrew alerting to PagerDuty so grouped production issues and alert
+rules page on-call responders through PagerDuty Events API v2
+(`POST https://events.pagerduty.com/v2/enqueue`) without flooding phones on
+every duplicate error. You can also forward PagerDuty v3 incident lifecycle
+webhooks (`incident.triggered`, `incident.acknowledged`, `incident.escalated`,
+and `incident.resolved`) back to LogBrew via `@logbrew/node` (`0.1.40`) or
+OTLP/HTTP (`https://api.logbrew.co/v1/logs`), and dual-route Prometheus
+Alertmanager (`v0.35.1`) alerts so every page shares one timeline with
+application logs, traces, and deploys.
+
+| Integration path | Direction | What it captures |
+| --- | --- | --- |
+| LogBrew `generic` webhook to Events API v2 | Outbound | Maps `new_issue`, `regressed_issue`, `reopened_issue`, `alert_rule`, `usage_warning`, and `usage_limit` to PagerDuty incidents |
+| Deterministic `dedup_key` (`issue.id`, `rule.id`, `usage.meter`) | Outbound | Collapses repeat occurrences into one open PagerDuty incident instead of paging twice for the same failure |
+| PagerDuty Webhooks v3 (`incident.*`) | Inbound | Verifies `X-PagerDuty-Signature` and records trigger, acknowledge, escalation, and resolve audit logs in LogBrew |
+| Alertmanager `pagerduty_configs` and `webhook_configs` | Dual route | Pages PagerDuty while forwarding alert events and metrics through OpenTelemetry Collector to LogBrew |
+| LogBrew CLI (`v0.1.102`) and hosted MCP (`https://logbrew.co/mcp`) | Triage | Pulls grouped stack traces, correlated logs, and request traces directly from a paged `issue.id` or service |
+
+- **Verify raw bytes before forwarding:** validate `webhook-signature` (`v1,`) over `{webhook-id}.{webhook-timestamp}.{raw_body}` using your `whsec_` secret within 300 seconds, and verify `X-PagerDuty-Signature` on inbound PagerDuty v3 deliveries.
+- **Keep sensitive payloads out of pages:** LogBrew webhooks send alert metadata and links only, never raw stack traces, user records, or secrets; responders inspect full evidence after authenticating in LogBrew CLI, MCP, or the dashboard.
+- **Resolve cleanly on recovery:** send `"event_action": "resolve"` with the matching `dedup_key` when a health check or operator closes the incident so PagerDuty marks the page resolved.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- In PagerDuty, add an **Events API v2** integration to the target service and copy its 32-character Integration Key (`PAGERDUTY_ROUTING_KEY`). If you also ingest PagerDuty v3 incident webhooks into LogBrew, copy the webhook signing secret (`PAGERDUTY_WEBHOOK_SECRET`).
+- Create a LogBrew project with a `server` ingest key using the [LogBrew CLI](/guides/cli) (`v0.1.102`), and keep an API token with `project_access_manage` permission to create the project webhook. Store keys in owner-only files or a secret manager. Never commit secrets to source control. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Deploy an HTTPS relay endpoint on port `443` with a public IP address and no redirects so LogBrew `generic` webhooks return `2xx` within 10 seconds.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-api --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-api.ingest" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-api.ingest")"
+export LOGBREW_TOKEN="<api_token_with_project_access_manage>"
+export PAGERDUTY_ROUTING_KEY="<32_char_events_v2_integration_key>"
+
+curl -sS -X POST "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks" \
+  -H "Authorization: Bearer $LOGBREW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "PagerDuty relay",
+    "format": "generic",
+    "url": "https://alerts.example.com/webhooks/logbrew-pagerduty",
+    "events": ["new_issue", "regressed_issue", "reopened_issue", "alert_rule"]
+  }'
+```
+
+Save the one-time `signing_secret` (`whsec_...`) returned in the creation
+response as `LOGBREW_WEBHOOK_SECRET` and note the returned `id` as
+`LOGBREW_WEBHOOK_ID`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Route LogBrew webhooks, PagerDuty v3 logs, and Alertmanager</h2>
+
+<Steps>
+  <Step title="Verify LogBrew webhooks and forward to PagerDuty Events API v2">
+    Validate every `generic` LogBrew webhook with Standard Webhooks HMAC-SHA256
+    over the exact raw request bytes, map the alert payload to PagerDuty Events
+    API v2 with a deterministic `dedup_key`, and return `2xx` once PagerDuty
+    accepts the event (`HTTP 202`). Switch tabs to ingest inbound PagerDuty v3
+    incident webhooks as structured LogBrew audit logs or to dual-route
+    Prometheus Alertmanager alerts.
+
+    <CodeGroup>
+
+    ```ts src/pagerduty-relay.ts (Events API v2)
+    import { createHmac, timingSafeEqual } from "node:crypto";
+
+    interface LogBrewWebhookPayload {
+      id: string;
+      type: string;
+      occurred_at?: string;
+      text?: string;
+      url?: string;
+      project?: { id?: string; name?: string };
+      issue?: { id?: string; title?: string } | null;
+      rule?: { id?: string; name?: string; kind?: string } | null;
+      usage?: { meter?: string } | null;
+    }
+
+    const SEVERITY_MAP: Record<string, "critical" | "error" | "warning" | "info"> = {
+      usage_limit: "critical",
+      usage_warning: "warning",
+      new_issue: "error",
+      regressed_issue: "error",
+      reopened_issue: "error",
+      alert_rule: "error",
+      assigned_issue: "info",
+      test: "info"
+    };
+
+    export function verifyLogBrewSignature(
+      secret: string,
+      headers: { id: string; timestamp: string; signature: string },
+      rawBody: Buffer,
+      nowSeconds = Math.floor(Date.now() / 1000)
+    ): boolean {
+      const ts = Number(headers.timestamp);
+      if (!Number.isInteger(ts) || Math.abs(nowSeconds - ts) > 300) return false;
+      if (!secret.startsWith("whsec_")) return false;
+      const key = Buffer.from(secret.slice("whsec_".length), "base64");
+      const digest = createHmac("sha256", key)
+        .update(`${headers.id}.${headers.timestamp}.`)
+        .update(rawBody)
+        .digest("base64");
+      const expected = Buffer.from(`v1,${digest}`);
+      const actual = Buffer.from(headers.signature);
+      return expected.length === actual.length && timingSafeEqual(expected, actual);
+    }
+
+    export function buildDedupKey(payload: LogBrewWebhookPayload): string {
+      if (payload.issue?.id) return `logbrew:issue:${payload.issue.id}`.slice(0, 255);
+      if (payload.rule?.id) return `logbrew:rule:${payload.rule.id}`.slice(0, 255);
+      if (payload.usage?.meter) {
+        return `logbrew:usage:${payload.type}:${payload.usage.meter}`.slice(0, 255);
+      }
+      return `logbrew:delivery:${payload.id}`.slice(0, 255);
+    }
+
+    export async function forwardLogBrewToPagerDuty(
+      rawBody: Buffer,
+      headers: { id: string; timestamp: string; signature: string }
+    ): Promise<Response> {
+      const secret = process.env.LOGBREW_WEBHOOK_SECRET ?? "";
+      if (!verifyLogBrewSignature(secret, headers, rawBody)) {
+        return new Response("invalid signature", { status: 401 });
+      }
+
+      const event = JSON.parse(rawBody.toString("utf8")) as LogBrewWebhookPayload;
+      if (event.type === "test") {
+        return new Response("ok", { status: 200 });
+      }
+
+      const dedupKey = buildDedupKey(event);
+      const summary = (event.text ?? event.issue?.title ?? event.rule?.name ?? "LogBrew alert").slice(0, 1024);
+      const pdResponse = await fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: process.env.PAGERDUTY_ROUTING_KEY,
+          event_action: "trigger",
+          dedup_key: dedupKey,
+          payload: {
+            summary,
+            source: event.project?.name ?? "logbrew",
+            severity: SEVERITY_MAP[event.type] ?? "error",
+            timestamp: event.occurred_at,
+            component: event.project?.id,
+            custom_details: {
+              event_type: event.type,
+              delivery_id: event.id,
+              issue_id: event.issue?.id ?? null,
+              rule_id: event.rule?.id ?? null
+            }
+          },
+          links: event.url ? [{ href: event.url, text: "Open in LogBrew" }] : []
+        })
+      });
+
+      if (!pdResponse.ok) {
+        return new Response("pagerduty enqueue failed", { status: 502 });
+      }
+      return new Response("accepted", { status: 202 });
+    }
+
+    export async function resolvePagerDutyIncident(dedupKey: string): Promise<Response> {
+      return fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: process.env.PAGERDUTY_ROUTING_KEY,
+          event_action: "resolve",
+          dedup_key: dedupKey
+        })
+      });
+    }
+    ```
+
+    ```ts src/pagerduty-v3-audit.ts (Inbound v3 audit logs)
+    import { createHmac, timingSafeEqual } from "node:crypto";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    const logbrew = createLogBrewNodeClient();
+
+    function verifyPagerDutyV3(secret: string, header: string, rawBody: Buffer): boolean {
+      const digest = createHmac("sha256", secret).update(rawBody).digest("hex");
+      const expected = Buffer.from(digest, "utf8");
+      return header
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.startsWith("v1="))
+        .some((part) => {
+          const actual = Buffer.from(part.slice(3), "utf8");
+          return actual.length === expected.length && timingSafeEqual(actual, expected);
+        });
+    }
+
+    export async function handlePagerDutyV3Webhook(
+      rawBody: Buffer,
+      signatureHeader: string
+    ): Promise<Response> {
+      const secret = process.env.PAGERDUTY_WEBHOOK_SECRET ?? "";
+      if (!verifyPagerDutyV3(secret, signatureHeader, rawBody)) {
+        return new Response("invalid signature", { status: 401 });
+      }
+
+      const body = JSON.parse(rawBody.toString("utf8")) as {
+        event?: {
+          id?: string;
+          event_type?: string;
+          occurred_at?: string;
+          data?: { id?: string; title?: string; urgency?: string; service?: { summary?: string } };
+        };
+      };
+      const ev = body.event;
+      if (!ev?.event_type) return new Response("ignored", { status: 200 });
+
+      logbrew.log({
+        level: ev.event_type === "incident.triggered" || ev.event_type === "incident.escalated" ? "warning" : "info",
+        message: `PagerDuty ${ev.event_type}`,
+        metadata: {
+          "pagerduty.event.id": ev.id ?? "unknown",
+          "pagerduty.event.type": ev.event_type,
+          "pagerduty.incident.id": ev.data?.id ?? "unknown",
+          "pagerduty.incident.title": ev.data?.title ?? "",
+          "pagerduty.incident.urgency": ev.data?.urgency ?? "high",
+          "pagerduty.service.name": ev.data?.service?.summary ?? "unknown"
+        }
+      });
+
+      await logbrew.flush();
+      return new Response("ok", { status: 200 });
+    }
+    ```
+
+    ```yaml alertmanager.yml (Alertmanager dual route)
+    route:
+      receiver: pagerduty-and-logbrew
+      group_by: ["alertname", "cluster", "service"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+
+    receivers:
+      - name: pagerduty-and-logbrew
+        pagerduty_configs:
+          - routing_key_file: /etc/alertmanager/pagerduty-routing-key
+            send_resolved: true
+            severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}error{{ end }}'
+            description: '{{ .CommonAnnotations.summary }}'
+        webhook_configs:
+          - url: http://127.0.0.1:8088/alertmanager
+            send_resolved: true
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/webhook-secret
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Send a test delivery and confirm acceptance">
+    Send an immediate test delivery without incrementing failure counters, then
+    inspect `/deliveries` to confirm status `delivered`:
+
+    ```bash
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks/$LOGBREW_WEBHOOK_ID/test"
+
+    curl -sS \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks/$LOGBREW_WEBHOOK_ID/deliveries?limit=5"
+    ```
+
+    **Checkpoint:** `/deliveries` shows status `delivered` with HTTP `200` for
+    the `test` event, and a live `new_issue` or `alert_rule` event returns HTTP
+    `202` from `https://events.pagerduty.com/v2/enqueue` with a matching
+    `dedup_key`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Triage PagerDuty pages with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Inspect the paged issue, logs, and traces with the CLI">
+    When PagerDuty pages an on-call engineer, jump straight from the incident
+    `issue_id` or service name to grouped stack traces, logs, and request
+    traces with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read issues --project "$LOGBREW_PROJECT_ID" --status unresolved --since 1h --json
+    logbrew read logs --project "$LOGBREW_PROJECT_ID" --service checkout-api --since 30m --json
+    logbrew read traces --project "$LOGBREW_PROJECT_ID" --service checkout-api --since 30m --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven checks,
+    `logbrew read issues` returns the exact grouped issue matching the
+    PagerDuty `dedup_key`, and `logbrew read logs` shows correlated service
+    logs alongside inbound `PagerDuty incident.*` audit records.
+  </Step>
+
+  <Step title="Investigate root cause with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40
+    hosted MCP tools (28 read, 9 write, 3 destructive), including `issues_list`,
+    `issues_investigate`, `logs_list`, and `traces_list`:
+
+    ```text
+    In my production LogBrew project, investigate the unresolved issue matching PagerDuty dedup_key logbrew:issue:<issue_id>. Summarize the failing release, affected service, correlated error logs, slow traces, and any recent PagerDuty incident audit logs from the last 60 minutes. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and
+    read-only URL scoping. To fine-tune which rules trigger pages or quiet
+    noisy thresholds before they reach PagerDuty, review
+    [Alerting](/guides/alerting) and [Webhooks](/reference/webhooks).
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Signature check fails with HTTP `401` | Relay re-serialized JSON before signing or skipped stripping `whsec_` and base64-decoding the secret. | Sign exact raw UTF-8 body bytes over `{webhook-id}.{webhook-timestamp}.{raw_body}` within 300 seconds. |
+| PagerDuty opens duplicate incidents for one bug | `dedup_key` used the per-delivery `id` instead of a stable resource identifier. | Compute `dedup_key` from `issue.id`, `rule.id`, or `usage.meter` so repeated alerts collapse into one incident. |
+| Events API v2 returns HTTP `400` or `403` | `routing_key` is a REST API key instead of an Events API v2 Integration Key, or `severity` is invalid. | Use the 32-character Events API v2 Integration Key and set `severity` to `critical`, `error`, `warning`, or `info`. |
+| LogBrew disables the webhook after errors | Five consecutive failures or timeouts over 10 seconds set status to `disabled`. | Return `2xx` promptly after enqueueing to PagerDuty, inspect `/deliveries`, and `PATCH` with `{"enabled": true}`. |
+| Alertmanager pages PagerDuty but misses LogBrew | `webhook_configs` was omitted on the receiver or Collector OTLP/HTTP export failed auth. | Keep both `pagerduty_configs` and `webhook_configs` on the receiver and verify `x-logbrew-key` with `compression: gzip`. |
+| Inbound PagerDuty v3 webhooks fail HMAC verification | Header contains multiple rotated signatures or keeps the `v1=` prefix. | Split `X-PagerDuty-Signature` on commas and compare each `v1=` hex digest with `timingSafeEqual` over raw body bytes. |
+
+Related docs: [Alerting](/guides/alerting),
+[Webhooks](/reference/webhooks),
+[Alertmanager](/guides/alertmanager),
+[OpenTelemetry Collector](/guides/opentelemetry-collector),
+[Manage issues](/guides/issue-workflow),
+[Investigate an issue](/guides/investigate-an-issue),
+[Node.js logging](/guides/node-logging),
+[Verify your setup](/guides/verify-setup),
+[Use the CLI](/guides/cli), and
+[Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Alerting guide](https://logbrew.co/en/guides/alerting),
+[OpenTelemetry Collector guide](https://logbrew.co/en/guides/otel-collector),
+[How to fix production errors](https://logbrew.co/en/how-to-fix-errors),
+and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>

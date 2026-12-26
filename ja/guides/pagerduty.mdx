@@ -1,0 +1,366 @@
+---
+title: "PagerDuty アラート連携、Webhook、オンコール対応"
+sidebarTitle: "PagerDuty"
+description: "署名付き LogBrew アラート Webhook を PagerDuty Events API v2 へ転送し、重複通知を dedup_key で抑制、PagerDuty v3 監査ログ記録と CLI・ホスト型 MCP による迅速な原因調査まで構築する手順です。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティプラットフォームであり、クレジットカード不要の充実した無料枠を備えています。
+
+LogBrew のアラートを PagerDuty に連携すると、本番環境でグルーピングされた課題やアラートルールから PagerDuty Events API v2（`POST https://events.pagerduty.com/v2/enqueue`）経由でオンコール担当者へ通知でき、同じエラーの再発ごとに重複通知が鳴り続ける事態を防げます。さらに、PagerDuty v3 のインシデント状態 Webhook（`incident.triggered`、`incident.acknowledged`、`incident.escalated`、`incident.resolved`）を `@logbrew/node`（`0.1.40`）または OTLP/HTTP（`https://api.logbrew.co/v1/logs`）で LogBrew に監査ログとして取り込み、Prometheus Alertmanager（`v0.35.1`）の二重ルーティングと組み合わせることで、通知・ログ・トレース・リリースを同じタイムラインで追えます。
+
+| 連携パス | 方向 | 取得内容 |
+| --- | --- | --- |
+| LogBrew `generic` Webhook から Events API v2 へ | 送信 | `new_issue`、`regressed_issue`、`reopened_issue`、`alert_rule`、`usage_warning`、`usage_limit` を PagerDuty インシデントへ変換 |
+| 決定的な `dedup_key`（`issue.id`、`rule.id`、`usage.meter`） | 送信 | 同一障害の再発を 1 件のオープン中インシデントに集約し、重複ページングを防止 |
+| PagerDuty Webhooks v3（`incident.*`） | 受信 | `X-PagerDuty-Signature` を検証し、発火・確認・エスカレーション・解決の監査ログを LogBrew に記録 |
+| Alertmanager の `pagerduty_configs` と `webhook_configs` | 二重ルート | PagerDuty へ通知しつつ、OpenTelemetry Collector 経由でアラートイベントとメトリクスを LogBrew へ転送 |
+| LogBrew CLI（`v0.1.102`）とホスト型 MCP（`https://logbrew.co/mcp`） | 調査 | 通知元の `issue.id` やサービス名からスタックトレース・関連ログ・リクエストトレースを直接取得 |
+
+- **転送前に生バイトを検証する:** `whsec_` シークレットを使い、300 秒以内のタイムスタンプで `{webhook-id}.{webhook-timestamp}.{raw_body}` に対する `webhook-signature`（`v1,`）を検証します。受信する PagerDuty v3 Webhook でも `X-PagerDuty-Signature` を検証してください。
+- **機密情報を通知ペイロードに載せない:** LogBrew の Webhook はアラートのメタデータとリンクのみを送り、生スタックトレースやユーザーデータ、シークレットは含めません。担当者は CLI・MCP・ダッシュボードで認証後に詳細を確認します。
+- **復旧時に自動解決する:** ヘルスチェック回復や手動対応で障害が収束したら、同じ `dedup_key` で `"event_action": "resolve"` を送り、PagerDuty 側のインシデントを確実に閉じます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>事前準備</h2>
+
+- PagerDuty で対象サービスに **Events API v2** インテグレーションを追加し、32 文字の Integration Key（`PAGERDUTY_ROUTING_KEY`）を取得します。PagerDuty v3 Webhook を LogBrew へ取り込む場合は、署名シークレット（`PAGERDUTY_WEBHOOK_SECRET`）も控えてください。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）で `server` 種別のインジェストキー付きプロジェクトを作成し、Webhook 登録用に `project_access_manage` 権限を持つ API トークンを用意します。キーは所有者専用ファイルやシークレット管理基盤に保管し、リポジトリへコミットしないでください。[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds)を参照してください。
+- リダイレクトのないパブリック IP の HTTPS ポート `443` にリレーエンドポイントを配置し、LogBrew `generic` Webhook へ 10 秒以内に `2xx` を返す構成にします。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-api --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-api.ingest" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-api.ingest")"
+export LOGBREW_TOKEN="<api_token_with_project_access_manage>"
+export PAGERDUTY_ROUTING_KEY="<32_char_events_v2_integration_key>"
+
+curl -sS -X POST "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks" \
+  -H "Authorization: Bearer $LOGBREW_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "PagerDuty relay",
+    "format": "generic",
+    "url": "https://alerts.example.com/webhooks/logbrew-pagerduty",
+    "events": ["new_issue", "regressed_issue", "reopened_issue", "alert_rule"]
+  }'
+```
+
+作成レスポンスで 1 度だけ返る `signing_secret`（`whsec_...`）を
+`LOGBREW_WEBHOOK_SECRET` に保存し、返却された `id` を `LOGBREW_WEBHOOK_ID`
+として控えます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>LogBrew Webhook、PagerDuty v3 ログ、Alertmanager を接続する</h2>
+
+<Steps>
+  <Step title="LogBrew Webhook を検証し PagerDuty Events API v2 へ転送する">
+    受信したすべての LogBrew `generic` Webhook をリクエスト生バイトのまま
+    Standard Webhooks HMAC-SHA256 で検証し、決定的な `dedup_key` を付けた
+    ペイロードを PagerDuty Events API v2 へ送信します。PagerDuty が受け付け
+    （`HTTP 202`）たら `2xx` を返します。タブを切り替えると、PagerDuty v3
+    監査ログの取り込みや Prometheus Alertmanager の二重ルート設定を確認できます。
+
+    <CodeGroup>
+
+    ```ts src/pagerduty-relay.ts (Events API v2)
+    import { createHmac, timingSafeEqual } from "node:crypto";
+
+    interface LogBrewWebhookPayload {
+      id: string;
+      type: string;
+      occurred_at?: string;
+      text?: string;
+      url?: string;
+      project?: { id?: string; name?: string };
+      issue?: { id?: string; title?: string } | null;
+      rule?: { id?: string; name?: string; kind?: string } | null;
+      usage?: { meter?: string } | null;
+    }
+
+    const SEVERITY_MAP: Record<string, "critical" | "error" | "warning" | "info"> = {
+      usage_limit: "critical",
+      usage_warning: "warning",
+      new_issue: "error",
+      regressed_issue: "error",
+      reopened_issue: "error",
+      alert_rule: "error",
+      assigned_issue: "info",
+      test: "info"
+    };
+
+    export function verifyLogBrewSignature(
+      secret: string,
+      headers: { id: string; timestamp: string; signature: string },
+      rawBody: Buffer,
+      nowSeconds = Math.floor(Date.now() / 1000)
+    ): boolean {
+      const ts = Number(headers.timestamp);
+      if (!Number.isInteger(ts) || Math.abs(nowSeconds - ts) > 300) return false;
+      if (!secret.startsWith("whsec_")) return false;
+      const key = Buffer.from(secret.slice("whsec_".length), "base64");
+      const digest = createHmac("sha256", key)
+        .update(`${headers.id}.${headers.timestamp}.`)
+        .update(rawBody)
+        .digest("base64");
+      const expected = Buffer.from(`v1,${digest}`);
+      const actual = Buffer.from(headers.signature);
+      return expected.length === actual.length && timingSafeEqual(expected, actual);
+    }
+
+    export function buildDedupKey(payload: LogBrewWebhookPayload): string {
+      if (payload.issue?.id) return `logbrew:issue:${payload.issue.id}`.slice(0, 255);
+      if (payload.rule?.id) return `logbrew:rule:${payload.rule.id}`.slice(0, 255);
+      if (payload.usage?.meter) {
+        return `logbrew:usage:${payload.type}:${payload.usage.meter}`.slice(0, 255);
+      }
+      return `logbrew:delivery:${payload.id}`.slice(0, 255);
+    }
+
+    export async function forwardLogBrewToPagerDuty(
+      rawBody: Buffer,
+      headers: { id: string; timestamp: string; signature: string }
+    ): Promise<Response> {
+      const secret = process.env.LOGBREW_WEBHOOK_SECRET ?? "";
+      if (!verifyLogBrewSignature(secret, headers, rawBody)) {
+        return new Response("invalid signature", { status: 401 });
+      }
+
+      const event = JSON.parse(rawBody.toString("utf8")) as LogBrewWebhookPayload;
+      if (event.type === "test") {
+        return new Response("ok", { status: 200 });
+      }
+
+      const dedupKey = buildDedupKey(event);
+      const summary = (event.text ?? event.issue?.title ?? event.rule?.name ?? "LogBrew alert").slice(0, 1024);
+      const pdResponse = await fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: process.env.PAGERDUTY_ROUTING_KEY,
+          event_action: "trigger",
+          dedup_key: dedupKey,
+          payload: {
+            summary,
+            source: event.project?.name ?? "logbrew",
+            severity: SEVERITY_MAP[event.type] ?? "error",
+            timestamp: event.occurred_at,
+            component: event.project?.id,
+            custom_details: {
+              event_type: event.type,
+              delivery_id: event.id,
+              issue_id: event.issue?.id ?? null,
+              rule_id: event.rule?.id ?? null
+            }
+          },
+          links: event.url ? [{ href: event.url, text: "Open in LogBrew" }] : []
+        })
+      });
+
+      if (!pdResponse.ok) {
+        return new Response("pagerduty enqueue failed", { status: 502 });
+      }
+      return new Response("accepted", { status: 202 });
+    }
+
+    export async function resolvePagerDutyIncident(dedupKey: string): Promise<Response> {
+      return fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: process.env.PAGERDUTY_ROUTING_KEY,
+          event_action: "resolve",
+          dedup_key: dedupKey
+        })
+      });
+    }
+    ```
+
+    ```ts src/pagerduty-v3-audit.ts (Inbound v3 audit logs)
+    import { createHmac, timingSafeEqual } from "node:crypto";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+
+    const logbrew = createLogBrewNodeClient();
+
+    function verifyPagerDutyV3(secret: string, header: string, rawBody: Buffer): boolean {
+      const digest = createHmac("sha256", secret).update(rawBody).digest("hex");
+      const expected = Buffer.from(digest, "utf8");
+      return header
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.startsWith("v1="))
+        .some((part) => {
+          const actual = Buffer.from(part.slice(3), "utf8");
+          return actual.length === expected.length && timingSafeEqual(actual, expected);
+        });
+    }
+
+    export async function handlePagerDutyV3Webhook(
+      rawBody: Buffer,
+      signatureHeader: string
+    ): Promise<Response> {
+      const secret = process.env.PAGERDUTY_WEBHOOK_SECRET ?? "";
+      if (!verifyPagerDutyV3(secret, signatureHeader, rawBody)) {
+        return new Response("invalid signature", { status: 401 });
+      }
+
+      const body = JSON.parse(rawBody.toString("utf8")) as {
+        event?: {
+          id?: string;
+          event_type?: string;
+          occurred_at?: string;
+          data?: { id?: string; title?: string; urgency?: string; service?: { summary?: string } };
+        };
+      };
+      const ev = body.event;
+      if (!ev?.event_type) return new Response("ignored", { status: 200 });
+
+      logbrew.log({
+        level: ev.event_type === "incident.triggered" || ev.event_type === "incident.escalated" ? "warning" : "info",
+        message: `PagerDuty ${ev.event_type}`,
+        metadata: {
+          "pagerduty.event.id": ev.id ?? "unknown",
+          "pagerduty.event.type": ev.event_type,
+          "pagerduty.incident.id": ev.data?.id ?? "unknown",
+          "pagerduty.incident.title": ev.data?.title ?? "",
+          "pagerduty.incident.urgency": ev.data?.urgency ?? "high",
+          "pagerduty.service.name": ev.data?.service?.summary ?? "unknown"
+        }
+      });
+
+      await logbrew.flush();
+      return new Response("ok", { status: 200 });
+    }
+    ```
+
+    ```yaml alertmanager.yml (Alertmanager dual route)
+    route:
+      receiver: pagerduty-and-logbrew
+      group_by: ["alertname", "cluster", "service"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+
+    receivers:
+      - name: pagerduty-and-logbrew
+        pagerduty_configs:
+          - routing_key_file: /etc/alertmanager/pagerduty-routing-key
+            send_resolved: true
+            severity: '{{ if eq .CommonLabels.severity "critical" }}critical{{ else }}error{{ end }}'
+            description: '{{ .CommonAnnotations.summary }}'
+        webhook_configs:
+          - url: http://127.0.0.1:8088/alertmanager
+            send_resolved: true
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/webhook-secret
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="テスト配信を送信して受理を確認する">
+    失敗カウントに影響しない即時テスト配信を送り、`/deliveries` で状態が
+    `delivered` になることを確認します。
+
+    ```bash
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks/$LOGBREW_WEBHOOK_ID/test"
+
+    curl -sS \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/webhooks/$LOGBREW_WEBHOOK_ID/deliveries?limit=5"
+    ```
+
+    **チェックポイント:** `/deliveries` に `test` イベントの `delivered`
+    （HTTP `200`）が表示され、本番の `new_issue` や `alert_rule` イベントでは
+    `https://events.pagerduty.com/v2/enqueue` から該当 `dedup_key` 付きの
+    HTTP `202` が返ります。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI と MCP で PagerDuty 通知を調査する</h2>
+
+<Steps>
+  <Step title="CLI で通知対象の課題・ログ・トレースを確認する">
+    PagerDuty からオンコール通知を受けたら、[LogBrew CLI](/ja/guides/cli)
+    （`v0.1.102`）を使って `issue_id` やサービス名からスタックトレース・ログ・
+    リクエストトレースへ直行します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read issues --project "$LOGBREW_PROJECT_ID" --status unresolved --since 1h --json
+    logbrew read logs --project "$LOGBREW_PROJECT_ID" --service checkout-api --since 30m --json
+    logbrew read traces --project "$LOGBREW_PROJECT_ID" --service checkout-api --since 30m --json
+    ```
+
+    **チェックポイント:** `logbrew doctor` が 7 項目すべてを通過し、
+    `logbrew read issues` が PagerDuty の `dedup_key` に対応する課題を返し、
+    `logbrew read logs` にサービスログと `PagerDuty incident.*` 監査ログが
+    並んで表示されます。
+  </Step>
+
+  <Step title="ホスト型 MCP で根本原因を特定する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` に接続する
+    と、`issues_list`、`issues_investigate`、`logs_list`、`traces_list` を含む
+    40 個のホスト型 MCP ツール（読み取り 28、書き込み 9、破壊的操作 3）を
+    実行できます。
+
+    ```text
+    In my production LogBrew project, investigate the unresolved issue matching PagerDuty dedup_key logbrew:issue:<issue_id>. Summarize the failing release, affected service, correlated error logs, slow traces, and any recent PagerDuty incident audit logs from the last 60 minutes. Do not change code yet.
+    ```
+
+    OAuth 設定や読み取り専用 URL スコープは
+    [MCP で AI エージェントを接続](/ja/guides/mcp)を参照してください。通知発火
+    条件やしきい値の調整には [アラート](/ja/guides/alerting) と
+    [Webhook](/ja/reference/webhooks) を確認してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| 署名検証が HTTP `401` で失敗する | リレー側で JSON を再シリアライズしたか、`whsec_` を除いて base64 デコードしていない。 | 300 秒以内のタイムスタンプで `{webhook-id}.{webhook-timestamp}.{raw_body}` の正確な UTF-8 生バイトに HMAC-SHA256 を適用します。 |
+| 同じ障害で PagerDuty に重複インシデントが開く | 安定したリソース識別子ではなく配信ごとの `id` を `dedup_key` に使っている。 | `issue.id`、`rule.id`、`usage.meter` から `dedup_key` を生成し、再通知を 1 件に統合します。 |
+| Events API v2 が HTTP `400` または `403` を返す | `routing_key` に Events API v2 Integration Key ではなく REST API キーを指定したか、`severity` が不正。 | 32 文字の Events API v2 Integration Key を指定し、`severity` は `critical`、`error`、`warning`、`info` のいずれかにします。 |
+| 配信エラー後に LogBrew が Webhook を無効化する | 5 回連続の失敗または 10 秒超のタイムアウトで状態が `disabled` になる。 | PagerDuty への登録後に素早く `2xx` を返し、`/deliveries` を確認して `{"enabled": true}` で `PATCH` します。 |
+| Alertmanager は PagerDuty に通知するが LogBrew にログが届かない | レシーバーに `webhook_configs` が抜けているか、Collector の OTLP/HTTP 認証が失敗している。 | レシーバーに `pagerduty_configs` と `webhook_configs` の両方を記述し、`x-logbrew-key` と `compression: gzip` を確認します。 |
+| 受信する PagerDuty v3 Webhook の HMAC 検証が通らない | ローテーション中の複数署名がカンマ区切りで届くか、`v1=` 接頭辞が残っている。 | `X-PagerDuty-Signature` をカンマ分割し、各 `v1=` 16 進ダイジェストを生バイトの HMAC と `timingSafeEqual` で照合します。 |
+
+関連ドキュメント: [アラート](/ja/guides/alerting)、
+[Webhook](/ja/reference/webhooks)、
+[Alertmanager](/ja/guides/alertmanager)、
+[OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、
+[課題の管理](/ja/guides/issue-workflow)、
+[課題の調査](/ja/guides/investigate-an-issue)、
+[Node.js のログ](/ja/guides/node-logging)、
+[セットアップの検証](/ja/guides/verify-setup)、
+[CLI の使い方](/ja/guides/cli)、
+[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+logbrew.co の関連ガイド: [アラート設定ガイド](https://logbrew.co/en/guides/alerting)、
+[OpenTelemetry Collector ガイド](https://logbrew.co/en/guides/otel-collector)、
+[本番エラーの修正ガイド](https://logbrew.co/en/how-to-fix-errors)、
+[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>
