@@ -1,0 +1,556 @@
+---
+title: "Go pgx PostgreSQL: metrik pool, kueri lambat, dan galat"
+sidebarTitle: "Go pgx"
+description: "Lacak kueri Go jackc/pgx/v5 dan kondisi pgxpool dengan LogBrew, klasifikasikan SQLSTATE pgconn.PgError tanpa PII parameter, dan analisis lewat CLI/MCP."
+---
+
+<section>
+
+LogBrew adalah platform observabilitas untuk pengembang dan agen pengkodean,
+dengan paket gratis yang dermawan tanpa perlu kartu.
+
+Layanan Go memakai `github.com/jackc/pgx/v5` (`v5.14.0`) dan `pgxpool` untuk
+akses [PostgreSQL](/id/guides/postgresql) langsung tanpa beban `database/sql`.
+Di produksi, kejenuhan pool, deadlock, batas waktu kunci, dan kueri lambat
+sering tersembunyi sampai permintaan gagal, sedangkan pencatatan kueri mentah
+menyalin `data.Args` atau nilai `pgconn.PgError.Detail` ke log. Panduan ini
+menghubungkan `pgx.QueryTracer`, `pgxpool.Stat`, klasifikasi SQLSTATE
+`pgconn.PgError`, dan `logbrew.DatabaseOperationWithLogBrewSpan()` dengan
+`github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) agar template lambat, kueri
+gagal, dan metrik pool sampai ke LogBrew tanpa nilai parameter mentah.
+
+| Sinyal pgx | Pola yang disarankan | Tujuan | Yang ditangkap |
+| --- | --- | --- | --- |
+| Kueri SQL lambat dan gagal | `pgx.QueryTracer` khusus yang memanggil `client.LogContext()` dan `client.IssueContext()` | `logs`, `issues` | SQL berparameter `$1`, `duration_ms`, `param_count`, `sqlstate`, dan `traceId` aktif tanpa nilai parameter |
+| Span DB lingkup permintaan | `logbrew.DatabaseOperationWithLogBrewSpan()` di sekitar pemanggilan repositori | `traces` | Span anak `postgresql` yang terhubung ke trace `net/http`, [Go Gin](/id/guides/gin), atau Asynq |
+| Telemetri kejenuhan pool | Ticker terbatas yang membaca `pool.Stat()` dan memanggil `client.MetricContext()` | `metrics` | `AcquiredConns()`, `IdleConns()`, `EmptyAcquireCount()`, `EmptyAcquireWaitTime()`, dan `CanceledAcquireCount()` |
+| Verifikasi nol PII di pengujian | `logbrew.NewClient()` dengan `client.PreviewJSON()` di `go test` | Uji lokal | Membuktikan nilai sintetis `data.Args` dan `pgErr.Detail` tidak pernah masuk ke batch |
+
+- **Catat template SQL dan jumlahnya, jangan pernah `data.Args`.** Rekam hanya
+  `data.SQL` yang dibersihkan dan `len(data.Args)` agar email, token, dan data
+  pelanggan tetap keluar dari telemetri.
+- **Klasifikasikan `pgconn.PgError` dengan `SQLState()`, bukan `Detail`.** Teks
+  `DETAIL` PostgreSQL dapat menampilkan nilai kolom yang bentrok pada operasi
+  tulis yang gagal. Catat `pgErr.SQLState()`, `pgErr.TableName`, dan
+  `pgErr.ConstraintName` sebagai gantinya.
+- **Tutup `pgxpool.Pool` dan kuras `*logbrew.Client` saat `SIGTERM`.** Go tidak
+  menjalankan `defer` pada `SIGTERM`, jadi tutup pool lalu panggil
+  `client.Shutdown(nil)` sebelum proses keluar.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sebelum mulai</h2>
+
+- Gunakan Go `1.26.0` atau lebih baru (`github.com/LogBrewCo/sdk/go/logbrew`
+  `v0.2.7` memerlukan `go 1.26.0` di `go.mod`) dan `github.com/jackc/pgx/v5`
+  (`v5.14.0`).
+- Buat proyek dan kunci ingesti `server` (`lbw_ingest_...`) dengan
+  [LogBrew CLI](/id/guides/cli) (`v0.1.102`). Kunci `sdk` juga bekerja untuk
+  pengiriman SDK, sedangkan kunci `read` hanya membaca telemetri. Lihat
+  [Jenis kunci proyek](/id/guides/verify-setup#project-key-kinds).
+- Simpan `LOGBREW_SERVER_API_KEY` dan `DATABASE_URL` di pengelola rahasia atau
+  berkas `0600`, jangan pernah di kontrol versi.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+```
+
+Pasang Go SDK dan `pgx/v5`:
+
+```bash
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/jackc/pgx/v5/pgxpool@v5.14.0
+```
+
+Saat `logbrew.Config.APIKey` kosong, `NewClient`, `NewAutomaticClient`, dan
+`NewPersistentAutomaticClient` otomatis membaca `LOGBREW_SERVER_API_KEY`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Instrumentasikan pgx.QueryTracer dan pgxpool</h2>
+
+Pasang `pgx.QueryTracer` khusus pada `pgxpool.Config.ConnConfig.Tracer` agar
+setiap panggilan `Query`, `QueryRow`, dan `Exec` otomatis merekam durasi dan
+klasifikasi galat PostgreSQL. Karena `client.LogContext()` dan
+`client.IssueContext()` membaca trace aktif dari `ctx`, kueri di dalam
+`NewHTTPHandlerWithOptions()`, [Go Gin](/id/guides/gin), atau
+`DatabaseOperationWithLogBrewSpan()` mewarisi `traceId` dan `spanId`.
+
+<Steps>
+  <Step title="Tambahkan QueryTracer aman PII dengan klasifikasi SQLSTATE">
+    Simpan `pgx_tracer.go` dan `pool.go`. `TraceQueryStart` hanya menyimpan
+    template SQL ringkas dan jumlah parameter. `TraceQueryEnd` melewati
+    `pgx.ErrNoRows`, mengirim peringatan `pgx.query.slow` di atas ambang, dan
+    mengirim log `pgx.query.failed` serta masalah terkelompok untuk galat basis
+    data.
+
+    <CodeGroup>
+
+    ```go pgx_tracer.go
+    package db
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5"
+    	"github.com/jackc/pgx/v5/pgconn"
+    )
+
+    type queryTraceKey struct{}
+
+    type queryTraceState struct {
+    	sql       string
+    	argCount  int
+    	startedAt time.Time
+    }
+
+    type LogBrewQueryTracer struct {
+    	Client             *logbrew.Client
+    	SlowQueryThreshold time.Duration
+    	DatabaseName       string
+    	seq                atomic.Uint64
+    }
+
+    func sanitizeSQLTemplate(raw string) string {
+    	collapsed := strings.Join(strings.Fields(raw), " ")
+    	if len(collapsed) > 300 {
+    		return collapsed[:300]
+    	}
+    	return collapsed
+    }
+
+    func classifySQLState(err error) (code, category, table, constraint string) {
+    	var pgErr *pgconn.PgError
+    	if !errors.As(err, &pgErr) {
+    		switch {
+    		case errors.Is(err, context.DeadlineExceeded):
+    			return "TIMEOUT", "client_timeout", "", ""
+    		case errors.Is(err, context.Canceled):
+    			return "CANCELED", "client_canceled", "", ""
+    		default:
+    			return "UNKNOWN", "driver_error", "", ""
+    		}
+    	}
+    	code = pgErr.SQLState()
+    	switch code {
+    	case "23505":
+    		category = "unique_violation"
+    	case "23503":
+    		category = "foreign_key_violation"
+    	case "40P01":
+    		category = "deadlock_detected"
+    	case "40001":
+    		category = "serialization_failure"
+    	case "57014":
+    		category = "query_canceled"
+    	case "53300":
+    		category = "too_many_connections"
+    	default:
+    		category = "postgres_error"
+    	}
+    	// Never read pgErr.Detail because it can echo conflicting column values.
+    	return code, category, pgErr.TableName, pgErr.ConstraintName
+    }
+
+    func (t *LogBrewQueryTracer) TraceQueryStart(
+    	ctx context.Context,
+    	_ *pgx.Conn,
+    	data pgx.TraceQueryStartData,
+    ) context.Context {
+    	state := queryTraceState{
+    		sql:       sanitizeSQLTemplate(data.SQL),
+    		argCount:  len(data.Args),
+    		startedAt: time.Now(),
+    	}
+    	return context.WithValue(ctx, queryTraceKey{}, state)
+    }
+
+    func (t *LogBrewQueryTracer) TraceQueryEnd(
+    	ctx context.Context,
+    	_ *pgx.Conn,
+    	data pgx.TraceQueryEndData,
+    ) {
+    	if t.Client == nil {
+    		return
+    	}
+    	state, ok := ctx.Value(queryTraceKey{}).(queryTraceState)
+    	if !ok {
+    		return
+    	}
+    	elapsed := time.Since(state.startedAt)
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+    	if data.Err != nil {
+    		if errors.Is(data.Err, pgx.ErrNoRows) {
+    			return
+    		}
+    		sqlState, category, table, constraint := classifySQLState(data.Err)
+    		meta := map[string]any{
+    			"db_system":   "postgresql",
+    			"db_name":     t.DatabaseName,
+    			"sql":         state.sql,
+    			"duration_ms": elapsed.Milliseconds(),
+    			"param_count": state.argCount,
+    			"sqlstate":    sqlState,
+    			"category":    category,
+    		}
+    		if table != "" {
+    			meta["table_name"] = table
+    		}
+    		if constraint != "" {
+    			meta["constraint_name"] = constraint
+    		}
+    		_ = t.Client.LogContext(ctx, fmt.Sprintf("pgx_log_%d", t.seq.Add(1)), now, logbrew.LogAttributes{
+    			Message:  "pgx.query.failed",
+    			Level:    "error",
+    			Logger:   "pgx",
+    			Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			data.Err,
+    			"pgx query failed: "+category,
+    			"pgx.query",
+    			true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = t.Client.IssueContext(ctx, fmt.Sprintf("pgx_iss_%d", t.seq.Add(1)), now, attrs)
+    		}
+    		return
+    	}
+
+    	threshold := t.SlowQueryThreshold
+    	if threshold <= 0 {
+    		threshold = 200 * time.Millisecond
+    	}
+    	if elapsed < threshold {
+    		return
+    	}
+    	_ = t.Client.LogContext(ctx, fmt.Sprintf("pgx_slow_%d", t.seq.Add(1)), now, logbrew.LogAttributes{
+    		Message: "pgx.query.slow",
+    		Level:   "warn",
+    		Logger:  "pgx",
+    		Metadata: map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       t.DatabaseName,
+    			"sql":           state.sql,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"param_count":   state.argCount,
+    			"command_tag":   data.CommandTag.String(),
+    			"rows_affected": data.CommandTag.RowsAffected(),
+    		},
+    	})
+    }
+    ```
+
+    ```go pool.go
+    package db
+
+    import (
+    	"context"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5/pgxpool"
+    )
+
+    func OpenPool(ctx context.Context, connString string, client *logbrew.Client) (*pgxpool.Pool, error) {
+    	cfg, err := pgxpool.ParseConfig(connString)
+    	if err != nil {
+    		return nil, err
+    	}
+    	cfg.MaxConns = 25
+    	cfg.MinConns = 5
+    	cfg.MaxConnLifetime = time.Hour
+    	cfg.MaxConnLifetimeJitter = 5 * time.Minute
+    	cfg.MaxConnIdleTime = 30 * time.Minute
+    	cfg.ConnConfig.Tracer = &LogBrewQueryTracer{
+    		Client:             client,
+    		SlowQueryThreshold: 200 * time.Millisecond,
+    		DatabaseName:       cfg.ConnConfig.Database,
+    	}
+    	return pgxpool.NewWithConfig(ctx, cfg)
+    }
+
+    func FindOrderStatus(ctx context.Context, pool *pgxpool.Pool, client *logbrew.Client, orderID string) (string, error) {
+    	const query = "SELECT status FROM orders WHERE id = $1"
+    	return logbrew.DatabaseOperationWithLogBrewSpan(
+    		ctx,
+    		client,
+    		"find order status",
+    		func(spanCtx context.Context) (string, error) {
+    			var status string
+    			err := pool.QueryRow(spanCtx, query, orderID).Scan(&status)
+    			return status, err
+    		},
+    		logbrew.DatabaseOperationConfig{
+    			System:            "postgresql",
+    			OperationKind:     "select",
+    			DatabaseName:      "orders",
+    			StatementTemplate: query,
+    		},
+    	)
+    }
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Tutup pool dan kuras LogBrew saat SIGTERM">
+    Di `main.go`, tangkap `os.Interrupt` dan `syscall.SIGTERM` memakai
+    `signal.NotifyContext`, hentikan server HTTP, panggil `pool.Close()`, lalu
+    panggil `client.Shutdown(nil)` agar log, masalah, dan metrik pool terkirim
+    sebelum keluar. Lihat [Go SDK](/id/guides/go) untuk bootstrap penuh
+    `net/http` dan `log/slog`.
+
+    **Titik periksa:** jalankan kueri di atas `200` ms atau picu galat batasan
+    di staging. LogBrew menerima `pgx.query.slow` atau `pgx.query.failed` dengan
+    SQL berparameter `$1`, `duration_ms`, `param_count`, dan `sqlstate`,
+    terhubung ke span `postgresql` tanpa nilai parameter mentah.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Ekspor metrik pgxpool dan verifikasi nol PII</h2>
+
+Kejenuhan pool terlihat sebelum batas waktu tercapai: `EmptyAcquireCount()` dan
+`EmptyAcquireWaitTime()` naik ketika pemanggil menunggu koneksi kosong,
+sedangkan `CanceledAcquireCount()` meningkat saat batas waktu permintaan habis
+di antrean. Ekspor snapshot `pool.Stat()` pada ticker terbatas lewat
+`client.MetricContext()` dan uji secara luring dengan `client.PreviewJSON()`
+bahwa tidak ada parameter yang bocor.
+
+<CodeGroup>
+
+```go pool_metrics.go
+package db
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func StartPoolMetrics(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	client *logbrew.Client,
+	dbName string,
+	interval time.Duration,
+) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	var seq atomic.Uint64
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stat := pool.Stat()
+				now := time.Now().UTC().Format(time.RFC3339Nano)
+				meta := map[string]any{"db_system": "postgresql", "db_name": dbName}
+				emit := func(name, kind, unit, temporality string, value float64) {
+					_ = client.MetricContext(ctx, fmt.Sprintf("pgx_met_%d", seq.Add(1)), now, logbrew.MetricAttributes{
+						Name:        name,
+						Kind:        kind,
+						Value:       value,
+						Unit:        unit,
+						Temporality: temporality,
+						Metadata:    meta,
+					})
+				}
+				emit("pgxpool.connections.acquired", "gauge", "connections", "instant", float64(stat.AcquiredConns()))
+				emit("pgxpool.connections.idle", "gauge", "connections", "instant", float64(stat.IdleConns()))
+				emit("pgxpool.connections.max", "gauge", "connections", "instant", float64(stat.MaxConns()))
+				emit("pgxpool.empty_acquire.count", "counter", "1", "cumulative", float64(stat.EmptyAcquireCount()))
+				emit("pgxpool.empty_acquire.wait_ms", "counter", "ms", "cumulative", float64(stat.EmptyAcquireWaitTime().Milliseconds()))
+				emit("pgxpool.canceled_acquire.count", "counter", "1", "cumulative", float64(stat.CanceledAcquireCount()))
+			}
+		}
+	}()
+}
+```
+
+```go pgx_tracer_test.go
+package db
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func TestLogBrewQueryTracerRedactsBindAndDetailValues(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	tracer := &LogBrewQueryTracer{
+		Client:             client,
+		SlowQueryThreshold: time.Millisecond,
+		DatabaseName:       "orders",
+	}
+
+	const secretBind = "SYNTHETIC_SECRET_BIND_VALUE"
+	const secretDetail = "SYNTHETIC_DETAIL_EMAIL"
+
+	ctx := tracer.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+		SQL:  "INSERT INTO orders (email, total_cents) VALUES ($1, $2)",
+		Args: []any{secretBind, 4200},
+	})
+	tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{
+		Err: &pgconn.PgError{
+			Severity:       "ERROR",
+			Code:           "23505",
+			Message:        "duplicate key value violates unique constraint",
+			Detail:         "Key (email)=(" + secretDetail + ") already exists.",
+			TableName:      "orders",
+			ConstraintName: "orders_email_key",
+		},
+	})
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	if !strings.Contains(preview, "pgx.query.failed") || !strings.Contains(preview, "23505") {
+		t.Fatalf("expected pgx.query.failed with sqlstate 23505 in batch: %s", preview)
+	}
+	if strings.Contains(preview, secretBind) || strings.Contains(preview, secretDetail) {
+		t.Fatalf("sensitive bind or detail value leaked into telemetry batch")
+	}
+}
+```
+
+</CodeGroup>
+
+| Kontrol | Pengaturan atau pola | Mengapa penting |
+| --- | --- | --- |
+| Hanya SQL berparameter | Catat `data.SQL` yang dibersihkan dan `len(data.Args)` | Menjaga email, kunci API, dan nilai parameter keluar dari log LogBrew. |
+| SQLSTATE daripada `Detail` mentah | Baca `pgErr.SQLState()`, `TableName`, dan `ConstraintName` | Mengelompokkan duplikat, deadlock, dan batas waktu tanpa menyalin nilai baris dari `pgErr.Detail`. |
+| Filter baris kosong wajar | Lewati `errors.Is(data.Err, pgx.ErrNoRows)` di `TraceQueryEnd` | Mencegah pencarian `404` normal membuat masalah galat yang berisik. |
+| Metrik pool terbatas | Ambil sampel `pool.Stat()` tiap 30 detik dan hentikan pada `ctx.Done()` | Mendeteksi habisnya koneksi lebih awal tanpa membanjiri peristiwa kardinalitas tinggi. |
+| Uji redaksi luring | Pastikan `client.PreviewJSON()` tidak memuat penanda sintetis | Menangkap kebocoran PII tak disengaja di CI sebelum rilis. |
+
+LogBrew juga meredaksi kunci metadata `authorization`, `cookie`, `password`,
+`secret`, `api_key`, dan `*token` di sisi server. Lihat
+[Penangkapan aman](/id/guides/safe-capture) dan
+[Logging terstruktur](/id/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifikasi pengiriman dengan CLI, live tail, dan MCP</h2>
+
+<Steps>
+  <Step title="Jalankan logbrew doctor">
+    Pastikan konektivitas API, autentikasi, akses proyek, dan kesiapan ingesti:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Titik periksa:** `logbrew doctor` melaporkan pemeriksaan `api`, `auth`,
+    `project`, `ingest_key`, `setup`, `telemetry`, dan `logs` berhasil.
+  </Step>
+
+  <Step title="Baca log pgx, metrik pool, trace, dan masalah">
+    Kueri log `pgx.query.slow` dan `pgx.query.failed`, periksa metrik `pgxpool`,
+    baca trace tertaut, atau pantau galat langsung dengan
+    [Live tail](/id/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "pgx.query" --since 15m --json
+    logbrew read metrics --name pgxpool.connections.acquired --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Titik periksa:** `logbrew read logs` mengembalikan entri `pgx.query.slow`
+    dan `pgx.query.failed` dengan SQL berparameter dan `sqlstate`,
+    `logbrew read metrics` mengembalikan `pgxpool.connections.acquired`, dan
+    `logbrew read traces` menampilkan span `postgresql` pada permintaan HTTP.
+  </Step>
+
+  <Step title="Selidiki kueri lambat dan kehabisan pool dengan MCP">
+    Hubungkan agen pengkodean AI apa pun ke server MCP terkelola LogBrew di
+    `https://logbrew.co/mcp` untuk memakai semua 40 alat MCP terkelola (28 baca,
+    9 tulis, dan 3 destruktif). Alat awal (`projects_list`, `issues_list`, dan
+    `issues_investigate`) langsung dimuat, sedangkan `logs_list`, `traces_list`,
+    dan `metrics_list` dimuat saat dibutuhkan:
+
+    ```text
+    In my orders-api LogBrew project, group pgx.query.slow and pgx.query.failed logs from the last 24 hours by sql template and sqlstate, compare timestamps against pgxpool.empty_acquire.count and pgxpool.canceled_acquire.count spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    Lihat [Hubungkan agen AI dengan MCP](/id/guides/mcp) untuk pengaturan OAuth
+    dan cakupan URL baca saja.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Pemecahan masalah</h2>
+
+| Gejala | Penyebab | Perbaikan |
+| --- | --- | --- |
+| `pgx.QueryTracer` tidak pernah berjalan di kueri pool | `cfg.ConnConfig.Tracer` diatur setelah `pgxpool.NewWithConfig()` atau memakai `pgxpool.New()`. | Urai dengan `pgxpool.ParseConfig()`, atur `cfg.ConnConfig.Tracer`, lalu buka pool dengan `pgxpool.NewWithConfig()`. |
+| Email atau rahasia mentah muncul di log galat kueri | Kode mencatat `data.Args` atau menyalin `pgErr.Detail` ke metadata. | Catat hanya `data.SQL` yang dibersihkan, `len(data.Args)`, `pgErr.SQLState()`, `TableName`, dan `ConstraintName`, lalu uji dengan `client.PreviewJSON()`. |
+| Pencarian data tidak ditemukan membuat masalah galat | `TraceQueryEnd` menganggap `pgx.ErrNoRows` sebagai kegagalan basis data. | Kembalikan lebih awal saat `errors.Is(data.Err, pgx.ErrNoRows)` bernilai benar. |
+| Log `pgx.query.slow` tidak memiliki `traceId` dan `spanId` | Kueri dijalankan dengan `context.Background()` alih-alih konteks permintaan atau span. | Teruskan `r.Context()` atau `spanCtx` dari `DatabaseOperationWithLogBrewSpan()` ke setiap `pool.Query` dan `pool.QueryRow`. |
+| `pgxpool.empty_acquire.count` naik saat trafik tinggi | `MaxConns` jenuh oleh kueri lambat atau `pgx.Rows` yang belum ditutup. | Selalu panggil `defer rows.Close()`, optimalkan kueri lambat dengan indeks, dan sesuaikan `cfg.MaxConns` dengan batas PostgreSQL. |
+| Log atau metrik terakhir hilang saat kontainer berhenti | Go tidak menjalankan `defer` pada `SIGTERM`. | Tangkap `SIGTERM` dengan `signal.NotifyContext`, tutup server HTTP dan `pool.Close()`, lalu panggil `client.Shutdown(nil)`. |
+
+Dokumentasi terkait: [Go SDK](/id/guides/go), [Go Gin](/id/guides/gin),
+[Go slog](/id/guides/slog), [PostgreSQL](/id/guides/postgresql),
+[Penangkapan aman](/id/guides/safe-capture), [Logging terstruktur](/id/concepts/structured-logging),
+[Peringatan](/id/guides/alerting), [Live tail](/id/guides/live-tail),
+[OpenTelemetry (OTLP)](/id/guides/opentelemetry), [Kysely](/id/guides/kysely),
+[Prisma](/id/guides/prisma), [Drizzle ORM](/id/guides/drizzle),
+[SQLAlchemy](/id/guides/sqlalchemy), [Integrasi SDK](/id/guides/sdk-ingestion),
+[Verifikasi pengaturan](/id/guides/verify-setup), [Gunakan CLI](/id/guides/cli),
+dan [Hubungkan agen AI dengan MCP](/id/guides/mcp).
+
+Selengkapnya di logbrew.co: [Contoh format log terstruktur](https://logbrew.co/en/guides/log-format),
+[Panduan propagasi Trace ID](https://logbrew.co/en/guides/trace-id),
+[Manajemen log di LogBrew](https://logbrew.co/en/logs),
+dan [Harga LogBrew](https://logbrew.co/en/pricing).
+
+</section>
