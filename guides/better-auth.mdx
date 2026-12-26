@@ -1,0 +1,311 @@
+---
+title: "Better Auth logging and security traces"
+sidebarTitle: "Better Auth"
+description: "Monitor Better Auth sign-in failures, OAuth callback errors, and session traces with @logbrew/node, then triage auth issues via CLI and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+TypeScript teams adopt open-source `better-auth` (`1.7.32`, MIT-licensed) to keep user, session, and OAuth account tables inside their own database across Next.js and Node.js services without per-MAU SaaS fees. Unlike managed enterprise SSO services such as WorkOS, self-hosted authentication puts redirect mismatches, CSRF rejections, expired session cookies, database adapter timeouts, and credential-stuffing bursts directly on your application servers. This guide instruments Better Auth's custom `logger`, `hooks.before` and `hooks.after` middleware (`createAuthMiddleware`), `databaseHooks`, and `onAPIError` callback with `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`) so every auth failure, latency spike, and rate-limit hit streams into LogBrew with zero passwords, cookies, or tokens exposed.
+
+| Auth signal | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Sign-in and OAuth outcomes | `hooks.before` and `hooks.after` with `createAuthMiddleware()` and `captureLogBrewLog()` | `logs` and `traces` | Failing `auth_path`, OAuth `provider`, HTTP status, error code, and request latency without raw payloads |
+| Unhandled API and callback errors | `onAPIError.onError` with `createIssueAttributesFromError()` and `client.issue()` | `issues` and `logs` | Database adapter outages, broken provider secrets, and unexpected `5xx` auth crashes grouped by root cause |
+| Session and account lifecycle | `databaseHooks.session.create.after` and `databaseHooks.user.create.after` | `logs` and `metrics` | Opaque `session_id` creation counts, signup velocity, and silent session-write stalls |
+| Rate-limit and brute-force spikes | Better Auth `rateLimit` denials tagged with `better_auth.rate_limited` and `client.metric()` | `logs` and `metrics` | Credential-stuffing bursts, repeated `429` lockouts, and abusive OAuth callback retries |
+
+- **Correlate auth hooks with request traces:** keep one shared `@logbrew/node` client across Next.js Route Handlers and Better Auth hooks so auth logs and spans inherit the active request trace.
+- **Keep secrets, cookies, and emails out of auth logs:** record only route paths, provider names, status codes, Better Auth error codes, and opaque IDs, and verify zero leakage locally with `client.previewJson()`.
+- **Separate security warnings from server crashes:** emit `warn` logs and counters for expected `401` and `429` denials, and reserve `client.issue()` for `5xx` or unexpected provider and adapter failures.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js 20 or newer with TypeScript and `better-auth` (`1.7.32`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or secret manager. Never commit ingest keys or `BETTER_AUTH_SECRET` to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create auth-api --kind server --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/auth-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/auth-api.server")"
+export LOGBREW_SERVICE_NAME="auth-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="auth-api@1.0.0"
+```
+
+When you call `createLogBrewNodeClient()`, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Instrument Better Auth hooks, logger, and onAPIError</h2>
+
+Wire Better Auth's built-in `logger`, `hooks.before`, `hooks.after`, `databaseHooks`, and `onAPIError` callbacks to one shared `@logbrew/node` client so internal warnings, OAuth failures, session writes, and uncaught errors share one schema.
+
+<Steps>
+  <Step title="Install the packages">
+    ```bash
+    npm install better-auth @logbrew/node @logbrew/sdk
+    ```
+
+    In a Bun project, install the same packages with `bun add`.
+  </Step>
+
+  <Step title="Add Better Auth hooks, Next.js handler, and redaction test">
+    Save the Better Auth configuration, Next.js App Router handler, and dry-run redaction test below. `sanitizeAuthMessage()` strips query parameters, bearer tokens, cookies, and email addresses before any message leaves your server.
+
+    <CodeGroup>
+
+    ```ts lib/auth.ts
+    import { betterAuth } from "better-auth";
+    import { createAuthMiddleware, isAPIError } from "better-auth/api";
+    import { captureLogBrewLog, createLogBrewNodeClient } from "@logbrew/node";
+    import { createIssueAttributesFromError } from "@logbrew/sdk";
+
+    export const logbrew = createLogBrewNodeClient();
+
+    const SENSITIVE_PATTERN =
+      /(authorization|cookie|set-cookie|password|secret|token|code_verifier|code|state)\s*[:=]\s*[^\s,;]+/giu;
+    const EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu;
+
+    export function sanitizeAuthMessage(raw: string): string {
+      return raw
+        .split("?")[0]
+        .replace(SENSITIVE_PATTERN, "$1=[redacted]")
+        .replace(EMAIL_PATTERN, "[redacted-email]")
+        .slice(0, 300);
+    }
+
+    const TRACKED_PREFIXES = ["/sign-in", "/sign-up", "/callback", "/sign-out"];
+    const requestStartMs = new WeakMap<object, number>();
+
+    export const auth = betterAuth({
+      rateLimit: {
+        enabled: true,
+        window: 60,
+        max: 100
+      },
+      logger: {
+        level: "warn",
+        log: (level, message) => {
+          const mapped = level === "error" ? "error" : level === "warn" ? "warn" : "info";
+          captureLogBrewLog(logbrew, {
+            message: "better_auth.internal",
+            level: mapped,
+            logger: "better-auth",
+            metadata: { detail: sanitizeAuthMessage(message) }
+          });
+        }
+      },
+      hooks: {
+        before: createAuthMiddleware(async (ctx) => {
+          requestStartMs.set(ctx.context, Date.now());
+        }),
+        after: createAuthMiddleware(async (ctx) => {
+          if (!TRACKED_PREFIXES.some((prefix) => ctx.path.startsWith(prefix))) return;
+
+          const startMs = requestStartMs.get(ctx.context) ?? Date.now();
+          const durationMs = Math.max(0, Date.now() - startMs);
+          const returned = ctx.context.returned;
+          const provider = typeof ctx.params?.id === "string" ? ctx.params.id : "credentials";
+
+          if (isAPIError(returned)) {
+            const status = returned.statusCode ?? 500;
+            const code = typeof returned.body?.code === "string" ? returned.body.code : "AUTH_ERROR";
+            const isRateLimited = status === 429;
+
+            captureLogBrewLog(logbrew, {
+              message: isRateLimited ? "better_auth.rate_limited" : "better_auth.request.failed",
+              level: status >= 500 ? "error" : "warn",
+              logger: "better-auth",
+              metadata: { auth_path: ctx.path, provider, status, error_code: code, duration_ms: durationMs }
+            });
+
+            logbrew.metric({
+              name: isRateLimited ? "better_auth.rate_limited.count" : "better_auth.auth.failures",
+              kind: "counter",
+              value: 1,
+              unit: "1",
+              temporality: "delta",
+              metadata: { auth_path: ctx.path, provider, status: String(status), error_code: code }
+            });
+            return;
+          }
+
+          captureLogBrewLog(logbrew, {
+            message: "better_auth.request.ok",
+            level: "info",
+            logger: "better-auth",
+            metadata: { auth_path: ctx.path, provider, duration_ms: durationMs }
+          });
+        })
+      },
+      databaseHooks: {
+        session: {
+          create: {
+            after: async (session) => {
+              captureLogBrewLog(logbrew, {
+                message: "better_auth.session.created",
+                level: "info",
+                logger: "better-auth",
+                metadata: { session_id: session.id, user_id: session.userId }
+              });
+            }
+          }
+        }
+      },
+      onAPIError: {
+        onError: (error, ctx) => {
+          const status = isAPIError(error) ? (error.statusCode ?? 500) : 500;
+          if (status < 500) return;
+
+          const summary = sanitizeAuthMessage(error instanceof Error ? error.message : "Better Auth API error");
+          logbrew.issue(
+            createIssueAttributesFromError(new Error(summary), {
+              mechanism: "better_auth.on_api_error",
+              handled: true,
+              metadata: { base_url: sanitizeAuthMessage(ctx.baseURL), status }
+            })
+          );
+        }
+      }
+    });
+    ```
+
+    ```ts app/api/auth/[...all]/route.ts
+    import { toNextJsHandler } from "better-auth/next-js";
+    import { auth, logbrew } from "@/lib/auth";
+
+    export const { GET, POST } = toNextJsHandler(auth);
+
+    // For standalone Node.js servers, flush buffered auth events on shutdown.
+    process.once("SIGTERM", async () => {
+      await logbrew.shutdown();
+    });
+    ```
+
+    ```ts tests/auth-redaction.test.ts
+    import { describe, expect, it } from "vitest";
+    import { captureLogBrewLog, createLogBrewNodeClient } from "@logbrew/node";
+    import { sanitizeAuthMessage } from "../lib/auth";
+
+    describe("Better Auth telemetry redaction", () => {
+      it("strips OAuth query params, cookies, tokens, and emails before capture", () => {
+        const cleaned = sanitizeAuthMessage(
+          "OAuth callback failed for alice@example.com cookie=session_example_value /callback/github?code=abc&state=xyz"
+        );
+        expect(cleaned).not.toContain("alice@example.com");
+        expect(cleaned).not.toContain("session_example_value");
+        expect(cleaned).not.toContain("code=abc");
+
+        const client = createLogBrewNodeClient({
+          serverApiKey: "lbw_ingest_example",
+          automaticDelivery: false
+        });
+        captureLogBrewLog(client, {
+          message: "better_auth.request.failed",
+          level: "warn",
+          logger: "better-auth",
+          metadata: { auth_path: "/callback/github", error_summary: cleaned }
+        });
+
+        const preview = client.previewJson();
+        expect(preview).not.toContain("alice@example.com");
+        expect(preview).not.toContain("session_example_value");
+      });
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Alert on OAuth failures and brute-force spikes">
+    Pair Better Auth's `rateLimit` option with LogBrew alert rules on `better_auth.request.failed` and `better_auth.rate_limited` so you catch broken OAuth callbacks or credential-stuffing spikes within minutes.
+
+    - Create an `event_count` alert on `better_auth.request.failed` filtered to `/callback/*` so redirect URI or client secret drift pages immediately after a deploy.
+    - Create a separate `event_count` alert on `better_auth.rate_limited` to surface `429` bursts without mixing expected client lockouts into `5xx` crash issues.
+    - See [Alerting](/guides/alerting) for rule thresholds, cooldowns, and webhook routing.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Safe capture and PII redaction for auth telemetry</h2>
+
+Authentication paths handle passwords, OAuth authorization codes, PKCE verifiers, CSRF tokens, and session cookies on every request. Keep raw request payloads out of telemetry while preserving the fields needed to diagnose broken sign-ins. See [Log redaction](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Sanitized error text | `sanitizeAuthMessage()` strips query strings, credential pairs, and email addresses and caps text at 300 characters | Stops OAuth `code`, `state`, `Cookie`, and user emails from leaking through internal error messages. |
+| Opaque IDs only | Log `session.id`, `session.userId`, `auth_path`, `provider`, `status`, and `error_code` | Lets you correlate repeat failures for one account without storing plaintext email or password fields. |
+| Expected vs fatal split | Emit `warn` logs and delta counters for `401` and `429`, and send only `5xx` errors to `client.issue()` | Keeps grouped issues focused on real server and adapter failures instead of noisy user typos. |
+| Local dry-run check | `createLogBrewNodeClient({ automaticDelivery: false })` with `client.previewJson()` | Proves in CI that synthetic cookies, emails, and OAuth codes never enter serialized LogBrew batches. |
+
+- **Skip `...args` in custom `logger.log`:** Better Auth's `logger.log(level, message, ...args)` may pass raw provider responses or request objects in `args`. Log only the sanitized `message` string unless you explicitly pick safe scalar fields.
+- **Pair auth hooks with database and E2E traces:** combine Better Auth telemetry with [Prisma](/guides/prisma) or [Drizzle ORM](/guides/drizzle) query spans to spot slow `session` lookups, and run [Playwright](/guides/playwright) login flows to catch redirect regressions before production.
+- **Keep Next.js and Node.js runtimes aligned:** use [Next.js logging](/guides/nextjs) for `instrumentation.ts` request spans and [Zod](/guides/zod) for sanitized signup payload validation alongside your Better Auth routes.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and query auth telemetry">
+    Verify project readiness, failed sign-ins, rate-limit warnings, traces, and `5xx` auth issues with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service auth-api --search "better_auth.request.failed" --since 2h --json
+    logbrew read logs --service auth-api --search "better_auth.rate_limited" --since 2h --json
+    logbrew read traces --service auth-api --since 2h --json
+    logbrew read issues --service auth-api --since 2h --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` returns `better_auth.request.failed` and `better_auth.session.created` records with `metadata.auth_path`, `metadata.provider`, and `metadata.error_code`, and zero raw emails, passwords, or session cookies appear in log metadata.
+  </Step>
+
+  <Step title="Triage auth regressions with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, `issues_list`, and `issues_investigate`:
+
+    ```text
+    In my auth-api LogBrew project, group better_auth.request.failed and better_auth.rate_limited logs from the last 24 hours by auth_path, provider, status, and error_code, correlate any 5xx issues with recent releases, and confirm whether OAuth callbacks or database session writes regressed. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| OAuth callbacks fail with `STATE_MISMATCH` or redirect errors | `BETTER_AUTH_URL` or `trustedOrigins` does not match the public callback origin, or a reverse proxy stripped forwarded headers. | Match `BETTER_AUTH_URL` and provider redirect URIs to the exact HTTPS origin and verify forwarded host headers. |
+| Raw emails, cookies, or OAuth `code` values appear in logs | Code serialized `ctx.body`, `ctx.headers`, `ctx.request.url`, or raw `...args` from `logger.log`. | Log only `ctx.path`, `provider`, `status`, `error_code`, and `sanitizeAuthMessage()` output, and test with `client.previewJson()`. |
+| Wrong-password `401` attempts flood grouped issues | The error hook called `client.issue()` for client errors instead of `5xx` failures. | Guard `onAPIError.onError` with `if (status < 500) return;` and record `401` and `429` outcomes as `warn` logs and counters. |
+| Brute-force `429` spikes go unnoticed | Rate-limit rejections were not separated from ordinary validation errors or lacked an alert rule. | Emit `better_auth.rate_limited` logs and `better_auth.rate_limited.count` metrics when `status === 429` and attach an `event_count` alert. |
+| Better Auth logs arrive without `trace_id` | Auth hooks executed outside the active HTTP request trace in Next.js or standalone Node.js. | Register `@logbrew/next` `instrumentation.ts` or `@logbrew/node` HTTP middleware ahead of your Better Auth handler. |
+| Final auth logs vanish during deploys or CI runs | The process exited on `SIGTERM` before the buffered `@logbrew/node` queue flushed. | Call `await logbrew.shutdown()` in your `SIGTERM` handler or test teardown before exiting. |
+
+Related docs: [Next.js logging](/guides/nextjs), [Node.js logging](/guides/node-logging), [Zod](/guides/zod), [Log redaction](/guides/safe-capture), [Alerting](/guides/alerting), [Playwright](/guides/playwright), [Vitest](/guides/vitest), [Prisma](/guides/prisma), [Drizzle ORM](/guides/drizzle), [Structured logging](/concepts/structured-logging), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Alerting guide](https://logbrew.co/en/guides/alerting), [Structured log format examples](https://logbrew.co/en/guides/log-format), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>

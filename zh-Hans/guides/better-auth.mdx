@@ -1,0 +1,311 @@
+---
+title: "Better Auth 日志与安全链路追踪"
+sidebarTitle: "Better Auth"
+description: "使用 @logbrew/node 监控 Better Auth 登录失败、OAuth 回调错误、速率限制与会话链路，利用 hooks.after、databaseHooks 与 onAPIError 实现零凭证泄露脱敏，并通过 CLI 与托管 MCP 快速排查认证回归。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供无需绑卡的慷慨免费额度。
+
+TypeScript 团队在 Next.js 与 Node.js 服务中采用开源的 `better-auth`（`1.7.32`，MIT 许可），将用户、会话与 OAuth 账户表保留在自有数据库中，避免按月活计费的 SaaS 成本。与 WorkOS 等托管企业 SSO 服务不同，自托管认证会让重定向不匹配、CSRF 拒绝、会话 Cookie 过期、数据库适配器超时和撞库高峰直接落在应用服务器上。本指南使用 `@logbrew/node`（`0.1.40`）与 `@logbrew/sdk`（`0.1.60`）接入 Better Auth 的自定义 `logger`、`hooks.before` 与 `hooks.after` 中间件（`createAuthMiddleware`）、`databaseHooks` 以及 `onAPIError` 回调，在零密码、零 Cookie、零令牌泄露的前提下将认证失败、延迟飙升与限流命中实时发送到 LogBrew。
+
+| 认证信号 | 推荐模式 | LogBrew 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 登录与 OAuth 结果 | 使用 `createAuthMiddleware()` 与 `captureLogBrewLog()` 的 `hooks.before` 和 `hooks.after` | `logs` 与 `traces` | 不含原始载荷的失败 `auth_path`、OAuth `provider`、HTTP 状态码、错误码与耗时 |
+| 未处理的 API 与回调错误 | 使用 `createIssueAttributesFromError()` 与 `client.issue()` 的 `onAPIError.onError` | `issues` 与 `logs` | 数据库适配器中断、第三方密钥错误及按根因聚合的意外 `5xx` 认证崩溃 |
+| 会话与账户生命周期 | `databaseHooks.session.create.after` 与 `databaseHooks.user.create.after` | `logs` 与 `metrics` | 非敏感 `session_id` 创建次数、注册速率以及静默会话写入停滞 |
+| 限流与暴力破解高峰 | 标记为 `better_auth.rate_limited` 并配合 `client.metric()` 的 Better Auth `rateLimit` 拒绝 | `logs` 与 `metrics` | 撞库流量突增、重复 `429` 拦截与异常 OAuth 回调重试 |
+
+- **将认证钩子与请求链路关联：** 在 Next.js Route Handler 与 Better Auth 钩子之间复用同一个 `@logbrew/node` 客户端，让认证日志与 span 自动继承当前请求链路。
+- **严防密钥、Cookie 与邮箱进入认证日志：** 仅记录路由路径、提供方名称、状态码、Better Auth 错误码与不透明 ID，并在本地使用 `client.previewJson()` 验证零泄露。
+- **区分安全告警与服务崩溃：** 对预期的 `401` 与 `429` 拒绝输出 `warn` 日志与计数器，仅对 `5xx` 或意外的提供方及适配器故障调用 `client.issue()`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Node.js 20 或更高版本、TypeScript 与 `better-auth`（`1.7.32`）。
+- 通过 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目与 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 密钥也可用于上报，而 `read` 密钥仅用于查询遥测数据。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 存储在用户专属的 `0600` 文件或密钥管理器中，切勿将接入密钥或 `BETTER_AUTH_SECRET` 提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create auth-api --kind server --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/auth-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/auth-api.server")"
+export LOGBREW_SERVICE_NAME="auth-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="auth-api@1.0.0"
+```
+
+调用 `createLogBrewNodeClient()` 时，`@logbrew/node` 会自动读取 `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT` 与 `LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Better Auth 钩子、logger 与 onAPIError</h2>
+
+将 Better Auth 内置的 `logger`、`hooks.before`、`hooks.after`、`databaseHooks` 与 `onAPIError` 回调接入同一个共享 `@logbrew/node` 客户端，让内部告警、OAuth 失败、会话写入与未捕获错误采用统一字段结构。
+
+<Steps>
+  <Step title="安装依赖包">
+    ```bash
+    npm install better-auth @logbrew/node @logbrew/sdk
+    ```
+
+    在 Bun 项目中使用 `bun add` 安装相同依赖包。
+  </Step>
+
+  <Step title="添加 Better Auth 钩子、Next.js 路由处理器与脱敏测试">
+    保存下方的 Better Auth 配置、Next.js App Router 处理器与本地脱敏测试。`sanitizeAuthMessage()` 会在任何消息离开服务器前剔除查询参数、Bearer 令牌、Cookie 与邮箱地址。
+
+    <CodeGroup>
+
+    ```ts lib/auth.ts
+    import { betterAuth } from "better-auth";
+    import { createAuthMiddleware, isAPIError } from "better-auth/api";
+    import { captureLogBrewLog, createLogBrewNodeClient } from "@logbrew/node";
+    import { createIssueAttributesFromError } from "@logbrew/sdk";
+
+    export const logbrew = createLogBrewNodeClient();
+
+    const SENSITIVE_PATTERN =
+      /(authorization|cookie|set-cookie|password|secret|token|code_verifier|code|state)\s*[:=]\s*[^\s,;]+/giu;
+    const EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu;
+
+    export function sanitizeAuthMessage(raw: string): string {
+      return raw
+        .split("?")[0]
+        .replace(SENSITIVE_PATTERN, "$1=[redacted]")
+        .replace(EMAIL_PATTERN, "[redacted-email]")
+        .slice(0, 300);
+    }
+
+    const TRACKED_PREFIXES = ["/sign-in", "/sign-up", "/callback", "/sign-out"];
+    const requestStartMs = new WeakMap<object, number>();
+
+    export const auth = betterAuth({
+      rateLimit: {
+        enabled: true,
+        window: 60,
+        max: 100
+      },
+      logger: {
+        level: "warn",
+        log: (level, message) => {
+          const mapped = level === "error" ? "error" : level === "warn" ? "warn" : "info";
+          captureLogBrewLog(logbrew, {
+            message: "better_auth.internal",
+            level: mapped,
+            logger: "better-auth",
+            metadata: { detail: sanitizeAuthMessage(message) }
+          });
+        }
+      },
+      hooks: {
+        before: createAuthMiddleware(async (ctx) => {
+          requestStartMs.set(ctx.context, Date.now());
+        }),
+        after: createAuthMiddleware(async (ctx) => {
+          if (!TRACKED_PREFIXES.some((prefix) => ctx.path.startsWith(prefix))) return;
+
+          const startMs = requestStartMs.get(ctx.context) ?? Date.now();
+          const durationMs = Math.max(0, Date.now() - startMs);
+          const returned = ctx.context.returned;
+          const provider = typeof ctx.params?.id === "string" ? ctx.params.id : "credentials";
+
+          if (isAPIError(returned)) {
+            const status = returned.statusCode ?? 500;
+            const code = typeof returned.body?.code === "string" ? returned.body.code : "AUTH_ERROR";
+            const isRateLimited = status === 429;
+
+            captureLogBrewLog(logbrew, {
+              message: isRateLimited ? "better_auth.rate_limited" : "better_auth.request.failed",
+              level: status >= 500 ? "error" : "warn",
+              logger: "better-auth",
+              metadata: { auth_path: ctx.path, provider, status, error_code: code, duration_ms: durationMs }
+            });
+
+            logbrew.metric({
+              name: isRateLimited ? "better_auth.rate_limited.count" : "better_auth.auth.failures",
+              kind: "counter",
+              value: 1,
+              unit: "1",
+              temporality: "delta",
+              metadata: { auth_path: ctx.path, provider, status: String(status), error_code: code }
+            });
+            return;
+          }
+
+          captureLogBrewLog(logbrew, {
+            message: "better_auth.request.ok",
+            level: "info",
+            logger: "better-auth",
+            metadata: { auth_path: ctx.path, provider, duration_ms: durationMs }
+          });
+        })
+      },
+      databaseHooks: {
+        session: {
+          create: {
+            after: async (session) => {
+              captureLogBrewLog(logbrew, {
+                message: "better_auth.session.created",
+                level: "info",
+                logger: "better-auth",
+                metadata: { session_id: session.id, user_id: session.userId }
+              });
+            }
+          }
+        }
+      },
+      onAPIError: {
+        onError: (error, ctx) => {
+          const status = isAPIError(error) ? (error.statusCode ?? 500) : 500;
+          if (status < 500) return;
+
+          const summary = sanitizeAuthMessage(error instanceof Error ? error.message : "Better Auth API error");
+          logbrew.issue(
+            createIssueAttributesFromError(new Error(summary), {
+              mechanism: "better_auth.on_api_error",
+              handled: true,
+              metadata: { base_url: sanitizeAuthMessage(ctx.baseURL), status }
+            })
+          );
+        }
+      }
+    });
+    ```
+
+    ```ts app/api/auth/[...all]/route.ts
+    import { toNextJsHandler } from "better-auth/next-js";
+    import { auth, logbrew } from "@/lib/auth";
+
+    export const { GET, POST } = toNextJsHandler(auth);
+
+    // For standalone Node.js servers, flush buffered auth events on shutdown.
+    process.once("SIGTERM", async () => {
+      await logbrew.shutdown();
+    });
+    ```
+
+    ```ts tests/auth-redaction.test.ts
+    import { describe, expect, it } from "vitest";
+    import { captureLogBrewLog, createLogBrewNodeClient } from "@logbrew/node";
+    import { sanitizeAuthMessage } from "../lib/auth";
+
+    describe("Better Auth telemetry redaction", () => {
+      it("strips OAuth query params, cookies, tokens, and emails before capture", () => {
+        const cleaned = sanitizeAuthMessage(
+          "OAuth callback failed for alice@example.com cookie=session_example_value /callback/github?code=abc&state=xyz"
+        );
+        expect(cleaned).not.toContain("alice@example.com");
+        expect(cleaned).not.toContain("session_example_value");
+        expect(cleaned).not.toContain("code=abc");
+
+        const client = createLogBrewNodeClient({
+          serverApiKey: "lbw_ingest_example",
+          automaticDelivery: false
+        });
+        captureLogBrewLog(client, {
+          message: "better_auth.request.failed",
+          level: "warn",
+          logger: "better-auth",
+          metadata: { auth_path: "/callback/github", error_summary: cleaned }
+        });
+
+        const preview = client.previewJson();
+        expect(preview).not.toContain("alice@example.com");
+        expect(preview).not.toContain("session_example_value");
+      });
+    });
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="为 OAuth 失败与暴力破解高峰配置告警">
+    将 Better Auth 的 `rateLimit` 选项与 LogBrew 针对 `better_auth.request.failed` 和 `better_auth.rate_limited` 的告警规则结合，在数分钟内发现失效的 OAuth 回调或撞库攻击。
+
+    - 为过滤至 `/callback/*` 的 `better_auth.request.failed` 创建 `event_count` 告警，一旦发布后出现重定向 URI 或客户端密钥偏差即刻通知。
+    - 为 `better_auth.rate_limited` 单独创建 `event_count` 告警，单独捕获 `429` 高峰，避免把预期拦截混入 `5xx` 故障。
+    - 阈值、冷却时间与 Webhook 路由请参见[告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>认证遥测的安全捕获与 PII 脱敏</h2>
+
+认证路由在每次请求中都会处理密码、OAuth 授权码、PKCE 校验值、CSRF 令牌与会话 Cookie。请将原始请求载荷隔离在遥测之外，仅保留排查登录失败所需字段。参见[日志脱敏](/zh-Hans/guides/safe-capture)与[结构化日志](/zh-Hans/concepts/structured-logging)。
+
+| 控制项 | 设置或模式 | 作用 |
+| --- | --- | --- |
+| 清理后的错误文本 | `sanitizeAuthMessage()` 移除查询字符串、凭证键值对与邮箱地址并截断至 300 字符 | 防止 OAuth `code`、`state`、`Cookie` 与用户邮箱通过内部错误消息泄露。 |
+| 仅记录不透明 ID | 仅输出 `session.id`、`session.userId`、`auth_path`、`provider`、`status` 与 `error_code` | 在不保存明文邮箱或密码的前提下关联同一账户的重复失败。 |
+| 区分预期拒绝与严重故障 | 对 `401` 和 `429` 发送 `warn` 日志与增量计数器，仅将 `5xx` 错误送入 `client.issue()` | 让聚合问题聚焦于真实的服务器与适配器故障，而非用户输入错误。 |
+| 本地演练校验 | `createLogBrewNodeClient({ automaticDelivery: false })` 搭配 `client.previewJson()` | 在 CI 中验证合成 Cookie、邮箱和 OAuth 授权码永远不会进入序列化批次。 |
+
+- **在自定义 `logger.log` 中跳过 `...args`：** Better Auth 的 `logger.log(level, message, ...args)` 可能在 `args` 中传入原始提供方响应或请求对象。除非显式挑选安全标量字段，否则仅记录脱敏后的 `message` 字符串。
+- **将认证钩子与数据库及 E2E 链路联动：** 结合 [Prisma](/zh-Hans/guides/prisma) 或 [Drizzle ORM](/zh-Hans/guides/drizzle) 查询 span 定位缓慢的 `session` 查询，并在上线前用 [Playwright](/zh-Hans/guides/playwright) 回归登录重定向流程。
+- **保持 Next.js 与 Node.js 运行时一致：** 在 Better Auth 路由旁配合 [Next.js 日志](/zh-Hans/guides/nextjs) 的 `instrumentation.ts` 请求 span 与 [Zod](/zh-Hans/guides/zod) 脱敏注册参数校验。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 验证送达</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor 并查询认证遥测">
+    使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）检查项目就绪度、登录失败、限流告警、链路与 `5xx` 认证问题：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service auth-api --search "better_auth.request.failed" --since 2h --json
+    logbrew read logs --service auth-api --search "better_auth.rate_limited" --since 2h --json
+    logbrew read traces --service auth-api --since 2h --json
+    logbrew read issues --service auth-api --since 2h --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部 7 项就绪检查（api、auth、project、ingest_key、setup、telemetry、logs），`logbrew read logs` 返回包含 `metadata.auth_path`、`metadata.provider` 与 `metadata.error_code` 的 `better_auth.request.failed` 和 `better_auth.session.created` 记录，且元数据中不存在原始邮箱、密码或会话 Cookie。
+  </Step>
+
+  <Step title="通过托管 MCP 排查认证回归">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp`，即可使用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个删除），包括 `logs_list`、`traces_list`、`metrics_list`、`issues_list` 与 `issues_investigate`：
+
+    ```text
+    In my auth-api LogBrew project, group better_auth.request.failed and better_auth.rate_limited logs from the last 24 hours by auth_path, provider, status, and error_code, correlate any 5xx issues with recent releases, and confirm whether OAuth callbacks or database session writes regressed. Do not change code yet.
+    ```
+
+    有关 OAuth 配置与只读 URL 范围限制，请参见[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 修复方法 |
+| --- | --- | --- |
+| OAuth 回调报 `STATE_MISMATCH` 或重定向循环 | `BETTER_AUTH_URL` 或 `trustedOrigins` 与公网回调来源不一致，或反向代理移除了转发请求头。 | 将 `BETTER_AUTH_URL` 与提供方重定向 URI 对齐到准确的 HTTPS 来源并检查转发主机头。 |
+| 日志中出现明文邮箱、Cookie 或 OAuth `code` 值 | 代码直接序列化了 `ctx.body`、`ctx.headers`、`ctx.request.url` 或 `logger.log` 的原始 `...args`。 | 仅记录 `ctx.path`、`provider`、`status`、`error_code` 与 `sanitizeAuthMessage()` 输出，并用 `client.previewJson()` 验证。 |
+| 密码错误导致的 `401` 淹没聚合问题列表 | 错误钩子对客户端错误也调用了 `client.issue()`，而非仅针对 `5xx` 故障。 | 在 `onAPIError.onError` 中加上 `if (status < 500) return;`，将 `401` 与 `429` 记录为 `warn` 日志和计数器。 |
+| 暴力破解引发的 `429` 激增未被察觉 | 限流拒绝未与普通校验错误分离，或未配置告警规则。 | 当 `status === 429` 时输出 `better_auth.rate_limited` 日志与 `better_auth.rate_limited.count` 指标并关联 `event_count` 告警。 |
+| Better Auth 日志缺少 `trace_id` | 认证钩子在 Next.js 或独立 Node.js 的活跃 HTTP 请求链路之外执行。 | 在 Better Auth 处理器之前注册 `@logbrew/next` 的 `instrumentation.ts` 或 `@logbrew/node` HTTP 中间件。 |
+| 发布或 CI 结束时最后一批认证日志丢失 | 进程在 `SIGTERM` 时退出，尚未刷新 `@logbrew/node` 缓冲队列。 | 在退出前的 `SIGTERM` 处理器或测试清理阶段等待 `await logbrew.shutdown()` 完成。 |
+
+相关文档：[Next.js 日志](/zh-Hans/guides/nextjs)、[Node.js 日志](/zh-Hans/guides/node-logging)、[Zod](/zh-Hans/guides/zod)、[日志脱敏](/zh-Hans/guides/safe-capture)、[告警](/zh-Hans/guides/alerting)、[Playwright](/zh-Hans/guides/playwright)、[Vitest](/zh-Hans/guides/vitest)、[Prisma](/zh-Hans/guides/prisma)、[Drizzle ORM](/zh-Hans/guides/drizzle)、[结构化日志](/zh-Hans/concepts/structured-logging)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[告警指南](https://logbrew.co/en/guides/alerting)、[结构化日志格式示例](https://logbrew.co/en/guides/log-format) 与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
