@@ -1,0 +1,428 @@
+---
+title: "Python uv CI build, Docker, and runtime logging"
+sidebarTitle: "uv"
+description: "Configure Python uv lockfiles, Docker builds, and CI runs while streaming build failures, runtime logs, and release traces with logbrew-sdk, CLI, and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Python teams use `uv` (`0.14.0`) to manage `pyproject.toml`, PEP 735 dependency groups, virtual environments, and `uv.lock` builds across local machines, Docker containers, and CI runners. When `uv lock --check` fails on lockfile drift, `uv sync --locked` breaks on a missing wheel, or a dependency upgrade triggers a runtime import failure, ephemeral CI output disappears before engineers can correlate the regression with the deployed release. This guide pairs `uv` (`uv add`, `uv lock --check`, `uv sync --locked`, `uv run --no-sync`, and multi-stage Docker builds) with `logbrew-sdk` (`0.1.38`) so build failures, runtime startup logs, unhandled exceptions, and step traces stream to LogBrew with zero PyPI credentials exposed.
+
+| uv signal | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Lockfile and CI build failures | `uv lock --check` and `uv sync --locked` wrapper emitting `uv.ci.build_failed` | `logs` and `issues` | Lockfile drift, broken wheel builds, missing Python constraints, `lock_sha256`, and `commit_sha` |
+| Multi-stage Docker builds | `UV_COMPILE_BYTECODE=1`, `UV_LINK_MODE=copy`, and `uv sync --locked --no-dev --no-install-project` | `logs` and `releases` | Missing wheels, stale layers, and runtime environment mismatches between build and production |
+| Runtime startup and exceptions | `LogBrewLoggingHandler` and `install_process_error_capture(client)` under `uv run --no-sync` | `logs` and `issues` | Structured Python logs and post-upgrade `ImportError` or dependency crashes grouped by release |
+| CI step traces and durations | `client.span()` and `client.metric()` (`uv.ci.step_duration_ms`) | `traces` and `metrics` | Slow dependency resolution, cold cache installs, and `uv run --no-sync pytest` regressions |
+
+- **Enforce `uv.lock` strictly in CI and Docker.** Run `uv lock --check` and `uv sync --locked` so stale lockfiles fail fast instead of resolving different package versions during a deploy.
+- **Correlate runtime telemetry with `uv.lock`.** Tag `LOGBREW_RELEASE` with `uv version --short` and attach a short SHA-256 prefix of `uv.lock` so developers and coding agents trace post-upgrade errors to one lockfile change.
+- **Keep private index tokens out of build logs.** Redact `UV_PUBLISH_TOKEN`, `UV_PUBLISH_PASSWORD`, `UV_INDEX_*_PASSWORD`, `pypi-*` tokens, and basic-auth URLs before sending CI failure output, and verify zero leakage offline with `RecordingTransport.always_accept()` and `client.preview_json()`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Python 3.11 or newer with `uv` (`0.14.0`) and `logbrew-sdk` (`0.1.38`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or CI secret manager. Never commit ingest keys or private index tokens (`UV_PUBLISH_TOKEN`, `UV_PUBLISH_PASSWORD`, `UV_INDEX_*_PASSWORD`) to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-uv --kind server --runtime python --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-uv.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-uv.server")"
+export LOGBREW_SERVICE_NAME="billing-uv"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-uv@$(uv version --short)"
+```
+
+When you omit `api_key` in `LogBrewClient.create(...)`, `logbrew-sdk` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Configure uv, runtime telemetry, and Docker or CI builds</h2>
+
+Add `logbrew-sdk` to `pyproject.toml`, wire `LogBrewLoggingHandler` and `install_process_error_capture()` into your Python entrypoint, and wrap `uv` CI commands so lockfile checks, installs, and test runs emit duration metrics and sanitized failure issues.
+
+<Steps>
+  <Step title="Add logbrew-sdk and lock uv.lock">
+    ```bash
+    uv add "logbrew-sdk>=0.1.38"
+    uv add --dev "pytest>=9.2.0" "ruff==0.17.8"
+    uv lock --check
+    ```
+
+    For FastAPI apps managed by `uv`, add `logbrew-fastapi` (`0.1.22`) with `uv add "logbrew-fastapi>=0.1.22"`. Keep runtime dependencies in `[project]` and test or lint tools in PEP 735 `[dependency-groups]`:
+
+    ```toml pyproject.toml
+    [project]
+    name = "billing-uv"
+    version = "1.4.0"
+    description = "Billing worker instrumented with LogBrew"
+    requires-python = ">=3.11"
+    dependencies = [
+      "logbrew-sdk>=0.1.38",
+    ]
+
+    [dependency-groups]
+    dev = [
+      "pytest>=9.2.0",
+      "ruff==0.17.8",
+    ]
+
+    [build-system]
+    requires = ["uv_build>=0.14.0,<0.15.0"]
+    build-backend = "uv_build"
+    ```
+  </Step>
+
+  <Step title="Add runtime startup capture, CI build wrapper, and redaction test">
+    Save the runtime telemetry bootstrap, CI command wrapper, and unit test below. `uv_ci_telemetry.py` measures each `uv` step, strips PyPI and private index credentials, and flushes buffered events in `finally:` even when a command exits non-zero.
+
+    <CodeGroup>
+
+    ```python app/telemetry.py
+    from __future__ import annotations
+
+    import hashlib
+    import logging
+    import os
+    import sys
+    from pathlib import Path
+
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        install_process_error_capture,
+    )
+
+
+    def lockfile_prefix(path: Path = Path("uv.lock")) -> str:
+        if not path.is_file():
+            return "missing"
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+    def init_telemetry() -> tuple[LogBrewClient | None, logging.Logger]:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+        logger = logging.getLogger("billing.worker")
+        api_key = os.environ.get("LOGBREW_SERVER_API_KEY", "").strip()
+        if not api_key:
+            return None, logger
+
+        client = LogBrewClient.create(api_key=api_key, transport=HttpTransport())
+        install_process_error_capture(client)
+        logger.addHandler(LogBrewLoggingHandler(client))
+        logger.info(
+            "worker.started",
+            extra={
+                "manager": "uv",
+                "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                "lock_sha256": lockfile_prefix(),
+                "release": os.environ.get("LOGBREW_RELEASE", "local"),
+            },
+        )
+        return client, logger
+
+
+    if __name__ == "__main__":
+        client, logger = init_telemetry()
+        try:
+            logger.info("worker.ready", extra={"manager": "uv"})
+        finally:
+            if client is not None:
+                client.shutdown()
+    ```
+
+    ```python scripts/uv_ci_telemetry.py
+    from __future__ import annotations
+
+    import hashlib
+    import logging
+    import os
+    import re
+    import subprocess
+    import sys
+    import time
+    import uuid
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler
+
+    CREDENTIAL_LINE = re.compile(
+        r"(?i)(uv_publish_token|uv_publish_password|uv_index_[a-z0-9_]+_password|authorization|api[_-]?key|password|secret|token)\s*[:=].*"
+    )
+    BASIC_URL = re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")
+    PYPI_TOKEN = re.compile(r"pypi-[A-Za-z0-9_-]{8,}")
+
+
+    def sanitize_output(raw: str) -> str:
+        cleaned: list[str] = []
+        for line in raw.splitlines()[-15:]:
+            line = BASIC_URL.sub("https://[redacted]@", line)
+            line = PYPI_TOKEN.sub("[redacted-pypi-token]", line)
+            cleaned.append("[redacted]" if CREDENTIAL_LINE.search(line) else line)
+        return "\n".join(cleaned)[:400]
+
+
+    def lockfile_prefix() -> str:
+        lock = Path("uv.lock")
+        return hashlib.sha256(lock.read_bytes()).hexdigest()[:12] if lock.is_file() else "missing"
+
+
+    def run_step(step_name: str, command: list[str]) -> int:
+        start = time.monotonic()
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+        duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+
+        api_key = os.environ.get("LOGBREW_SERVER_API_KEY", "").strip()
+        if not api_key:
+            return proc.returncode
+
+        client = LogBrewClient.create(api_key=api_key, transport=HttpTransport())
+        logger = logging.getLogger("uv.ci")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        logger.addHandler(LogBrewLoggingHandler(client))
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        meta = {
+            "step": step_name,
+            "exit_code": proc.returncode,
+            "duration_ms": duration_ms,
+            "lock_sha256": lockfile_prefix(),
+            "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+            "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+        }
+
+        try:
+            client.span(
+                f"evt_span_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "name": f"uv {step_name}",
+                    "traceId": uuid.uuid4().hex,
+                    "spanId": uuid.uuid4().hex[:16],
+                    "status": "ok" if proc.returncode == 0 else "error",
+                    "durationMs": duration_ms,
+                    "metadata": meta,
+                },
+            )
+            client.metric(
+                f"evt_metric_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "name": "uv.ci.step_duration_ms",
+                    "kind": "gauge",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "instant",
+                    "metadata": meta,
+                },
+            )
+            if proc.returncode != 0:
+                summary = sanitize_output(f"{proc.stdout}\n{proc.stderr}")
+                logger.error("uv.ci.build_failed", extra={**meta, "failure_summary": summary})
+                client.issue(
+                    f"evt_issue_{uuid.uuid4().hex[:12]}",
+                    now,
+                    {
+                        "title": f"uv {step_name} failed (exit {proc.returncode})",
+                        "level": "error",
+                        "message": summary,
+                        "metadata": meta,
+                    },
+                )
+        finally:
+            client.shutdown()
+        return proc.returncode
+
+
+    if __name__ == "__main__":
+        sys.exit(run_step(sys.argv[1], sys.argv[2:]))
+    ```
+
+    ```python tests/test_uv_telemetry.py
+    from __future__ import annotations
+
+    import logging
+    from logbrew_sdk import LogBrewClient, LogBrewLoggingHandler, RecordingTransport
+    from scripts.uv_ci_telemetry import sanitize_output
+
+
+    def test_sanitize_output_strips_uv_and_basic_auth_tokens() -> None:
+        raw = (
+            "UV_PUBLISH_TOKEN=pypi-placeholder\n"
+            "Fetching https://ci-user:synthetic-pass@pypi.example.invalid/simple/\n"
+            "error: The lockfile at `uv.lock` needs to be updated"
+        )
+        summary = sanitize_output(raw)
+
+        transport = RecordingTransport.always_accept()
+        client = LogBrewClient.create(
+            api_key="lbw_ingest_test_placeholder",
+            transport=transport,
+            automatic_delivery=False,
+        )
+        logger = logging.getLogger("uv.ci.test")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = LogBrewLoggingHandler(client)
+        logger.addHandler(handler)
+
+        logger.error("uv.ci.build_failed", extra={"failure_summary": summary})
+        preview = client.preview_json()
+
+        assert "pypi-placeholder" not in preview
+        assert "synthetic-pass" not in preview
+        assert "needs to be updated" in preview
+        logger.removeHandler(handler)
+        handler.close()
+        client.shutdown()
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Run deterministic uv builds in Docker and GitHub Actions">
+    Install dependencies before copying source code in Docker so layer caching survives code edits, and pin `uv` (`0.14.0`) in GitHub Actions so every CI run uses the same resolver.
+
+    <CodeGroup>
+
+    ```dockerfile Dockerfile
+    FROM python:3.13-slim AS builder
+    COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
+    WORKDIR /app
+    ENV UV_COMPILE_BYTECODE=1
+    ENV UV_LINK_MODE=copy
+
+    COPY pyproject.toml uv.lock ./
+    RUN --mount=type=cache,target=/root/.cache/uv \
+      uv sync --locked --no-dev --no-install-project
+
+    COPY app ./app
+    RUN --mount=type=cache,target=/root/.cache/uv \
+      uv sync --locked --no-dev --no-editable
+
+    FROM python:3.13-slim
+    WORKDIR /app
+    COPY --from=builder /app/.venv /app/.venv
+    COPY --from=builder /app/app /app/app
+    COPY --from=builder /app/uv.lock /app/uv.lock
+    ENV PATH="/app/.venv/bin:$PATH"
+    CMD ["python", "-m", "app.telemetry"]
+    ```
+
+    ```yaml .github/workflows/uv-ci.yml
+    name: uv CI
+    on: [push, pull_request]
+    jobs:
+      build-and-test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: astral-sh/setup-uv@v10
+            with:
+              version: "0.14.0"
+              python-version: "3.13"
+              enable-cache: true
+          - name: Sync locked environment and run checks with LogBrew telemetry
+            env:
+              LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+              LOGBREW_SERVICE_NAME: billing-uv
+              LOGBREW_ENVIRONMENT: ci
+              LOGBREW_RELEASE: billing-uv@${{ github.sha }}
+            run: |
+              uv sync --locked
+              uv run --no-sync python scripts/uv_ci_telemetry.py lock-check uv lock --check
+              uv run --no-sync python scripts/uv_ci_telemetry.py ruff uv run --no-sync ruff check .
+              uv run --no-sync python scripts/uv_ci_telemetry.py pytest uv run --no-sync pytest -v --tb=short
+    ```
+
+    </CodeGroup>
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Safe capture, index token redaction, and release tagging</h2>
+
+Build and publish logs can expose private package index passwords, `UV_PUBLISH_TOKEN`, or authenticated index URLs. Strip every credential before shipping build output and tag runtime events with the package version and `uv.lock` hash prefix. See [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), and [Alerting](/guides/alerting).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Index and publish redaction | `sanitize_output()` strips `UV_PUBLISH_TOKEN`, `UV_PUBLISH_PASSWORD`, `UV_INDEX_*_PASSWORD`, `pypi-*`, and `https://user:pass@` URLs | Prevents private registry passwords and PyPI upload tokens from leaking inside failed `uv sync` or `uv publish` logs. |
+| Locked CI and container sync | Run `uv lock --check` and `uv sync --locked` with `--no-dev` in production images | Stops stale `uv.lock` files from silently resolving unverified package versions in CI or Docker. |
+| Release and lockfile tagging | Set `LOGBREW_RELEASE="billing-uv@$(uv version --short)"` and record `lock_sha256` | Links post-upgrade runtime errors directly to the release and exact `uv.lock` revision that shipped. |
+| Offline redaction check | `RecordingTransport.always_accept()` with `client.preview_json()` | Confirms serialized batches hold zero secret strings before enabling CI or production delivery. |
+
+- **Skip telemetry cleanly on fork pull requests.** Returning early when `LOGBREW_SERVER_API_KEY` is empty lets external fork PRs run `uv lock --check`, `ruff`, and `pytest` without failing on missing CI secrets.
+- **Keep runtime images slim and fast.** Copy only `/app/.venv` and `/app/app` into the final Docker stage with `UV_COMPILE_BYTECODE=1` and `UV_LINK_MODE=copy`, then execute `/app/.venv/bin/python` directly so containers skip `uv` overhead at startup.
+- **Audit locked dependencies in CI.** Run `uv audit --locked --no-dev --output-format json` through `uv_ci_telemetry.py` when you want dependency vulnerability checks tracked alongside build spans.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and query uv build and runtime telemetry">
+    Verify project readiness, CI build failure logs, step spans, and grouped issues with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service billing-uv --search "uv.ci.build_failed" --since 24h --json
+    logbrew read traces --service billing-uv --since 24h --json
+    logbrew read issues --service billing-uv --since 24h --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (`api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, `logs`), `logbrew read logs` returns `worker.started` or `uv.ci.build_failed` entries with `metadata.lock_sha256` and `metadata.commit_sha`, `logbrew read traces` lists each `uv` CI step span, and `logbrew read issues` shows grouped issues.
+  </Step>
+
+  <Step title="Triage dependency-upgrade regressions with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, `issues_list`, and `issues_investigate`:
+
+    ```text
+    In my billing-uv LogBrew project, compare issues and uv.ci.build_failed logs across the last two releases and lock_sha256 values, highlight new exceptions introduced after the latest uv lock update, and list the slowest uv.ci.step_duration_ms steps. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `uv sync --locked` fails with `The lockfile at uv.lock needs to be updated` | `pyproject.toml` changed without updating `uv.lock`. | Run `uv lock` locally, verify tests with `uv run --locked pytest`, and commit `uv.lock`. |
+| `uv run` triggers an unexpected network sync inside CI or containers | `uv run` checks and syncs the environment unless told to reuse it. | Pass `--no-sync` after `uv sync --locked`, or run `.venv/bin/python` directly in production containers. |
+| Docker builds log hardlink warnings across `/root/.cache/uv` | Cache mounts sit on a different filesystem from `/app/.venv`. | Set `ENV UV_LINK_MODE=copy` in the builder stage so `uv` copies wheel files cleanly. |
+| `ModuleNotFoundError: No module named 'logbrew_sdk'` in Docker | The runtime image ran system Python instead of `/app/.venv/bin/python`. | Copy `/app/.venv` from the builder stage and put `/app/.venv/bin` first on `PATH`. |
+| Final CI failure logs disappear on a non-zero exit code | The Python process exited before buffered `HttpTransport` batches flushed. | Call `client.shutdown()` inside `finally:` before returning the subprocess exit code. |
+| `401` (`ingest_key_invalid`) or missing logs on fork PRs | `LOGBREW_SERVER_API_KEY` is absent on fork PRs or holds a `read` key instead of a `server` or `sdk` key. | Guard client startup when the key is empty and store an active `server` key in trusted CI secrets. |
+
+Related docs: [Python logging](/guides/python-logging), [Send Python logs](/guides/send-python-logs), [Poetry](/guides/poetry), [Ruff](/guides/ruff), [pytest](/guides/pytest), [FastAPI](/guides/fastapi), [Django](/guides/django), [Flask logging](/guides/flask), [Docker](/guides/docker), [GitHub Action](/guides/github-action), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Python logging guide](https://logbrew.co/en/guides/python-logging), [FastAPI logging guide](https://logbrew.co/en/guides/fastapi-logging), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
