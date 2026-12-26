@@ -1,0 +1,400 @@
+---
+title: "Python Poetry CI build and runtime logging"
+sidebarTitle: "Poetry"
+description: "Configure Python Poetry 2.x lockfiles and CI builds while capturing build failures, runtime logs, and release traces with logbrew-sdk, CLI, and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Python teams rely on `poetry` (`2.5.3`) to manage PEP 621 `pyproject.toml` metadata, dependency groups, and deterministic `poetry.lock` builds across local machines, containers, and CI runners. When `poetry check --lock` fails on lockfile drift, `poetry install --no-interaction` breaks on a missing wheel, or a `poetry update` introduces a runtime import error, ephemeral build output disappears and hides which release and lockfile revision caused the regression. This guide pairs Poetry 2.x (`pyproject.toml`, `[tool.poetry.group.dev.dependencies]`, `poetry check --lock`, `poetry install --no-interaction --only main`, and `poetry run`) with `logbrew-sdk` (`0.1.38`) so build failures, runtime startup logs, unhandled exceptions, and release traces stream to LogBrew with zero PyPI credentials exposed.
+
+| Poetry signal | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Lockfile and CI build failures | `poetry check --lock` and `poetry install --no-interaction` wrapper sending `poetry.ci.build_failed` | `logs` and `issues` | Lockfile drift, broken wheel builds, missing Python constraints, `lock_sha256`, and `commit_sha` |
+| Runtime startup and app logs | `LogBrewLoggingHandler` inside `poetry run` services | `logs` | Structured Python logs tagged with `LOGBREW_RELEASE` (`service@version`), Python version, and lockfile hash |
+| Unhandled exceptions and regressions | `install_process_error_capture(client)` and `client.issue()` | `issues` and `logs` | Post-upgrade `ImportError`, `AttributeError`, or dependency regressions grouped by release |
+| CI step durations and health | `client.span()` and `client.metric()` (`poetry.ci.step_duration_ms`) | `traces` and `metrics` | Slow dependency resolution, cold cache installs, and `poetry run pytest` regressions |
+
+- **Migrate cleanly to Poetry 2.x dependency groups:** move legacy `[tool.poetry.dev-dependencies]` into `[tool.poetry.group.dev.dependencies]` so production containers install only runtime packages with `poetry install --no-interaction --no-ansi --only main`.
+- **Correlate runtime telemetry with `poetry.lock`:** tag `LOGBREW_RELEASE` with `poetry version -s` and record a short SHA-256 prefix of `poetry.lock` so developers and coding agents trace post-upgrade regressions to the exact lockfile change.
+- **Keep PyPI tokens and credentials out of build logs:** redact `POETRY_PYPI_TOKEN_*`, `POETRY_HTTP_BASIC_*`, and bearer headers before shipping CI failure output, and verify zero leakage locally with `RecordingTransport.always_accept()` and `client.preview_json()`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Python 3.10 or newer with `poetry` (`2.5.3`) and `logbrew-sdk` (`0.1.38`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or CI secret manager. Never commit ingest keys or private registry tokens (`POETRY_PYPI_TOKEN_*`, `POETRY_HTTP_BASIC_*`) to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-poetry --kind server --runtime python --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-poetry.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-poetry.server")"
+export LOGBREW_SERVICE_NAME="billing-poetry"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-poetry@$(poetry version -s)"
+```
+
+When you omit `api_key` in `LogBrewClient.create(...)`, `logbrew-sdk` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Configure Poetry 2.x, runtime telemetry, and CI build logging</h2>
+
+Use Poetry 2.x dependency groups in `pyproject.toml`, wire `LogBrewLoggingHandler` and `install_process_error_capture()` inside your Python entrypoint, and wrap CI build steps so `poetry check --lock`, `poetry install`, and `poetry run pytest` emit duration metrics and sanitized failure issues.
+
+<Steps>
+  <Step title="Configure pyproject.toml and install logbrew-sdk">
+    ```bash
+    poetry config virtualenvs.in-project true
+    poetry add "logbrew-sdk>=0.1.38"
+    poetry add --group dev "pytest>=9.2.0"
+    poetry check --lock
+    ```
+
+    For FastAPI apps managed by Poetry, add `logbrew-fastapi` (`0.1.22`) with `poetry add "logbrew-fastapi>=0.1.22"`. Keep PEP 621 metadata in `[project]` and development packages in `[tool.poetry.group.dev.dependencies]`:
+
+    ```toml pyproject.toml
+    [project]
+    name = "billing-poetry"
+    version = "1.4.0"
+    description = "Billing worker instrumented with LogBrew"
+    requires-python = ">=3.10,<4.0"
+    dependencies = [
+      "logbrew-sdk (>=0.1.38,<1.0.0)"
+    ]
+
+    [tool.poetry.group.dev.dependencies]
+    pytest = ">=9.2.0"
+
+    [build-system]
+    requires = ["poetry-core>=2.0.0,<3.0.0"]
+    build-backend = "poetry.core.masonry.api"
+    ```
+  </Step>
+
+  <Step title="Add runtime startup capture, CI build wrapper, and redaction test">
+    Save the runtime telemetry bootstrap, CI command wrapper, and unit test below. `poetry_ci_telemetry.py` measures every Poetry step, redacts PyPI and registry credentials, and flushes buffered events in `finally:` even when the command exits non-zero.
+
+    <CodeGroup>
+
+    ```python app/telemetry.py
+    from __future__ import annotations
+
+    import hashlib
+    import logging
+    import os
+    import sys
+    from pathlib import Path
+
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        install_process_error_capture,
+    )
+
+
+    def lockfile_prefix(path: Path = Path("poetry.lock")) -> str:
+        if not path.is_file():
+            return "missing"
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+    def init_telemetry() -> tuple[LogBrewClient | None, logging.Logger]:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+        logger = logging.getLogger("billing.worker")
+        api_key = os.environ.get("LOGBREW_SERVER_API_KEY", "").strip()
+        if not api_key:
+            return None, logger
+
+        client = LogBrewClient.create(api_key=api_key, transport=HttpTransport())
+        install_process_error_capture(client)
+        logger.addHandler(LogBrewLoggingHandler(client))
+        logger.info(
+            "worker.started",
+            extra={
+                "manager": "poetry",
+                "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                "lock_sha256": lockfile_prefix(),
+                "release": os.environ.get("LOGBREW_RELEASE", "local"),
+            },
+        )
+        return client, logger
+
+
+    if __name__ == "__main__":
+        client, logger = init_telemetry()
+        try:
+            logger.info("worker.ready", extra={"manager": "poetry"})
+        finally:
+            if client is not None:
+                client.shutdown()
+    ```
+
+    ```python scripts/poetry_ci_telemetry.py
+    from __future__ import annotations
+
+    import hashlib
+    import logging
+    import os
+    import re
+    import subprocess
+    import sys
+    import time
+    import uuid
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler
+
+    CREDENTIAL_LINE = re.compile(
+        r"(?i)(poetry_pypi_token_[a-z0-9_]+|poetry_http_basic_[a-z0-9_]+|authorization|api[_-]?key|password|secret|token)\s*[:=].*"
+    )
+    BASIC_URL = re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")
+    PYPI_TOKEN = re.compile(r"pypi-[A-Za-z0-9_-]{8,}")
+
+
+    def sanitize_output(raw: str) -> str:
+        cleaned: list[str] = []
+        for line in raw.splitlines()[-15:]:
+            line = BASIC_URL.sub("https://[redacted]@", line)
+            line = PYPI_TOKEN.sub("[redacted-pypi-token]", line)
+            cleaned.append("[redacted]" if CREDENTIAL_LINE.search(line) else line)
+        return "\n".join(cleaned)[:400]
+
+
+    def lockfile_prefix() -> str:
+        lock = Path("poetry.lock")
+        return hashlib.sha256(lock.read_bytes()).hexdigest()[:12] if lock.is_file() else "missing"
+
+
+    def run_step(step_name: str, command: list[str]) -> int:
+        start = time.monotonic()
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+        duration_ms = round((time.monotonic() - start) * 1000.0, 2)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+
+        api_key = os.environ.get("LOGBREW_SERVER_API_KEY", "").strip()
+        if not api_key:
+            return proc.returncode
+
+        client = LogBrewClient.create(api_key=api_key, transport=HttpTransport())
+        logger = logging.getLogger("poetry.ci")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        logger.addHandler(LogBrewLoggingHandler(client))
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        meta = {
+            "step": step_name,
+            "exit_code": proc.returncode,
+            "duration_ms": duration_ms,
+            "lock_sha256": lockfile_prefix(),
+            "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+            "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+        }
+
+        try:
+            client.span(
+                f"evt_span_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "name": f"poetry {step_name}",
+                    "traceId": uuid.uuid4().hex,
+                    "spanId": uuid.uuid4().hex[:16],
+                    "status": "ok" if proc.returncode == 0 else "error",
+                    "durationMs": duration_ms,
+                    "metadata": meta,
+                },
+            )
+            client.metric(
+                f"evt_metric_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "name": "poetry.ci.step_duration_ms",
+                    "kind": "gauge",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "instant",
+                    "metadata": meta,
+                },
+            )
+            if proc.returncode != 0:
+                summary = sanitize_output(f"{proc.stdout}\n{proc.stderr}")
+                logger.error("poetry.ci.build_failed", extra={**meta, "failure_summary": summary})
+                client.issue(
+                    f"evt_issue_{uuid.uuid4().hex[:12]}",
+                    now,
+                    {
+                        "title": f"poetry {step_name} failed (exit {proc.returncode})",
+                        "level": "error",
+                        "message": summary,
+                        "metadata": meta,
+                    },
+                )
+        finally:
+            client.shutdown()
+        return proc.returncode
+
+
+    if __name__ == "__main__":
+        sys.exit(run_step(sys.argv[1], sys.argv[2:]))
+    ```
+
+    ```python tests/test_poetry_telemetry.py
+    from __future__ import annotations
+
+    import logging
+    from logbrew_sdk import LogBrewClient, LogBrewLoggingHandler, RecordingTransport
+    from scripts.poetry_ci_telemetry import sanitize_output
+
+
+    def test_sanitize_output_strips_pypi_and_basic_auth_tokens() -> None:
+        raw = (
+            "POETRY_PYPI_TOKEN_PYPI=pypi-placeholder\n"
+            "Fetching https://ci-user:synthetic-pass@pypi.example.invalid/simple/\n"
+            "SolverProblemError: package version mismatch"
+        )
+        summary = sanitize_output(raw)
+
+        transport = RecordingTransport.always_accept()
+        client = LogBrewClient.create(
+            api_key="lbw_ingest_test_placeholder",
+            transport=transport,
+            automatic_delivery=False,
+        )
+        logger = logging.getLogger("poetry.ci.test")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = LogBrewLoggingHandler(client)
+        logger.addHandler(handler)
+
+        logger.error("poetry.ci.build_failed", extra={"failure_summary": summary})
+        preview = client.preview_json()
+
+        assert "pypi-placeholder" not in preview
+        assert "synthetic-pass" not in preview
+        assert "SolverProblemError" in preview
+        logger.removeHandler(handler)
+        handler.close()
+        client.shutdown()
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Run deterministic Poetry checks and tests in GitHub Actions">
+    Run `poetry check --lock` before installing dependencies so lockfile drift fails immediately. In production Docker stages, add `--only main` so dev packages stay out of runtime images.
+
+    ```yaml .github/workflows/poetry-ci.yml
+    name: Poetry CI
+    on: [push, pull_request]
+    jobs:
+      build-and-test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-python@v5
+            with:
+              python-version: "3.13"
+          - name: Install Poetry 2.x
+            run: python3 -m pip install "poetry==2.5.3"
+          - name: Verify lockfile, install, and run pytest with LogBrew telemetry
+            env:
+              LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+              LOGBREW_SERVICE_NAME: billing-poetry
+              LOGBREW_ENVIRONMENT: ci
+              LOGBREW_RELEASE: billing-poetry@${{ github.sha }}
+            run: |
+              poetry config virtualenvs.in-project true
+              poetry install --no-interaction --no-ansi
+              poetry run python scripts/poetry_ci_telemetry.py check-lock poetry check --lock
+              poetry run python scripts/poetry_ci_telemetry.py pytest poetry run pytest -v --tb=short
+    ```
+
+    For container builds, run `poetry install --no-interaction --no-ansi --only main --no-root` before copying application source so Docker caches the `.venv` layer across code edits.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Safe capture, PyPI token redaction, and release tagging</h2>
+
+Build and publish logs frequently reference private index credentials, `POETRY_PYPI_TOKEN_*` values, or authenticated package URLs. Strip every secret before shipping build output and tag runtime telemetry with the exact package version and lockfile prefix. See [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), and [Alerting](/guides/alerting).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| PyPI and registry redaction | `sanitize_output()` strips `POETRY_PYPI_TOKEN_*`, `POETRY_HTTP_BASIC_*`, `Authorization`, and `https://user:pass@` URLs | Stops private index passwords and PyPI upload tokens from leaking inside failed `poetry install` or `poetry publish` logs. |
+| Deterministic lockfile gate | Run `poetry check --lock` before `poetry install --no-interaction` | Catches stale `poetry.lock` files immediately instead of resolving unexpected package versions in CI. |
+| Release and lockfile tagging | Set `LOGBREW_RELEASE="billing-poetry@$(poetry version -s)"` and attach `lock_sha256` | Links post-upgrade runtime exceptions directly to the package version and `poetry.lock` revision that deployed. |
+| Local dry-run verification | `RecordingTransport.always_accept()` with `client.preview_json()` | Confirms serialized batches contain zero secret values before enabling CI or production delivery. |
+
+- **Keep CI secrets off fork pull requests:** returning early when `LOGBREW_SERVER_API_KEY` is empty lets external fork PRs execute `poetry check --lock` and `poetry run pytest` without failing on missing secrets.
+- **Keep Poetry, `pip`, and `uv` telemetry consistent:** Poetry manages PEP 621 metadata, dependency groups, and `poetry.lock`; once packages are installed, `logbrew-sdk` emits the same structured logs, issues, spans, and metrics whether the service runs under `poetry run`, `uv`, or an activated `.venv`.
+- **Pin virtualenvs inside the workspace for containers:** `poetry config virtualenvs.in-project true` places dependencies in `.venv`, avoiding broken global cache paths when copying into slim runtime images.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and query Poetry build and runtime telemetry">
+    Verify project readiness, CI build failure logs, step spans, and grouped issues with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service billing-poetry --search "poetry.ci.build_failed" --since 24h --json
+    logbrew read traces --service billing-poetry --since 24h --json
+    logbrew read issues --service billing-poetry --since 24h --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` returns `worker.started` or `poetry.ci.build_failed` records with `metadata.lock_sha256` and `metadata.commit_sha`, and `logbrew read traces` lists each `poetry` CI step span.
+  </Step>
+
+  <Step title="Triage dependency-upgrade regressions with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, `issues_list`, and `issues_investigate`:
+
+    ```text
+    In my billing-poetry LogBrew project, compare issues and poetry.ci.build_failed logs across the last two releases and lock_sha256 values, highlight new exceptions introduced after the latest poetry update, and list the slowest poetry.ci.step_duration_ms steps. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `poetry check --lock` fails in CI with `pyproject.toml changed significantly` | `pyproject.toml` was edited without regenerating `poetry.lock`. | Run `poetry lock` locally, verify tests with `poetry run pytest`, and commit `poetry.lock`. |
+| Poetry 2.x warns about `[tool.poetry.dev-dependencies]` | Legacy dev dependency syntax is deprecated in Poetry 2.x. | Move dev packages to `[tool.poetry.group.dev.dependencies]` using `poetry add --group dev <package>`. |
+| `ModuleNotFoundError: No module named 'logbrew_sdk'` in Docker or CI | System Python ran outside the Poetry virtual environment. | Run `poetry run python ...`, or enable `poetry config virtualenvs.in-project true` and add `.venv/bin` to `PATH`. |
+| `poetry install` hangs in CI waiting for a keyring or prompt | Headless runner hit an interactive credential or confirmation prompt. | Pass `--no-interaction --no-ansi` and provide private index auth via `POETRY_HTTP_BASIC_<SOURCE>_*` environment variables. |
+| Final CI build failure logs vanish when a step exits non-zero | Process exited before buffered `HttpTransport` batches flushed. | Call `client.shutdown()` inside a `finally:` block before exiting with the subprocess return code. |
+| `401` (`ingest_key_invalid`) or skipped telemetry on fork PRs | `LOGBREW_SERVER_API_KEY` is missing on fork PRs or uses a `read` key instead of a `server` or `sdk` key. | Guard client creation when the key is empty and store an active `server` key in trusted CI secrets. |
+
+Related docs: [Python logging](/guides/python-logging), [Send Python logs](/guides/send-python-logs), [pytest](/guides/pytest), [FastAPI](/guides/fastapi), [Django](/guides/django), [Flask logging](/guides/flask), [GitHub Action](/guides/github-action), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Python logging guide](https://logbrew.co/en/guides/python-logging), [FastAPI logging guide](https://logbrew.co/en/guides/fastapi-logging), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
