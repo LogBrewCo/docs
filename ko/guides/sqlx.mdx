@@ -1,0 +1,423 @@
+---
+title: "Rust SQLx 슬로우 쿼리, 오류 분류 및 풀 메트릭"
+sidebarTitle: "Rust SQLx"
+description: "Rust SQLx 슬로우 쿼리 로그 설정, disable_statement_logging으로 원문 SQL 유출 차단, SQLSTATE 기반 sqlx::Error 분류, PgPool::size와 num_idle 풀 메트릭을 LogBrew에 연동해 CLI와 MCP로 분석합니다."
+---
+
+<section>
+
+LogBrew는 개발자와 코딩 에이전트를 위한 관측성 플랫폼이며, 신용카드 없이 넉넉한 무료 등급을 제공합니다.
+
+Rust 서비스는 [PostgreSQL](/ko/guides/postgresql), [MySQL](/ko/guides/mysql), SQLite 대상의 컴파일 타임 검증 비동기 쿼리에 `sqlx`(`0.9.1`)를 사용합니다. 프로덕션에서는 슬로우 쿼리, 제약 조건 위반, `sqlx::Error::PoolTimedOut` 풀 고갈이 요청 실패 뒤에야 드러나는 경우가 많고, 과도한 구문 로깅이나 원문 `PgDatabaseError::detail()` 문자열은 바인드 값과 충돌 행 데이터를 로그로 유출할 수 있습니다. `sqlx`를 `logbrew` 크레이트(`0.2.8`, `--features http,tracing`)와 결합하면 행 데이터를 노출하지 않고 슬로우 쿼리 경고, 허용 목록 기반 SQLSTATE 분류, `PgPool` 포화 게이지를 수집할 수 있습니다.
+
+| SQLx 신호 | 권장 패턴 | LogBrew 대상 | 포착 내용 |
+| --- | --- | --- | --- |
+| 슬로우 SQL 경고 | `ConnectOptions::log_slow_statements()`에 `log::LevelFilter::Warn` 지정 | `logs` | 지연 임곗값을 넘긴 쿼리의 파라미터화 SQL과 실행 시간 |
+| SQL 텍스트 완전 차단 모드 | `ConnectOptions::disable_statement_logging()`과 허용 작업 로그 병행 | `logs` | `sqlx` 원문 SQL 문자열 없이 작업 이름, 소요 시간, 결과만 기록 |
+| 안전한 오류 분류 | `sqlx::Error::Database`, `PoolTimedOut`, `RowNotFound` 분기 처리 | `logs` 및 `issues` | `detail()` 개인정보 없이 `DatabaseError::code()` SQLSTATE, `table()`, `constraint()`, `kind()` 추출 |
+| 풀 포화 텔레메트리 | `PgPool::size()`와 `PgPool::num_idle()` 주기적 샘플링 | `metrics` | 풀 고갈 전에 `get_max_connections()` 대비 활성·유휴 연결 수 추적 |
+| 오프라인 페이로드 검증 | `LogBrewClient::builder()`, `preview_json()`, `RecordingTransport` | 로컬 `cargo test` | 가짜 이메일과 `DETAIL` 문자열이 대기 배치에 들어가지 않음을 증명 |
+
+- **일반 구문 로그를 끄고 슬로우 쿼리 출력만 제어하세요.** `PgConnectOptions`에서 `.log_statements(log::LevelFilter::Off)`와 `.log_slow_statements(log::LevelFilter::Warn, Duration::from_millis(200))`를 호출하거나, 엄격한 규정으로 어떤 SQL 텍스트도 로그에 남길 수 없다면 `.disable_statement_logging()`을 호출합니다.
+- **허용된 `DatabaseError` 메타데이터만 기록하고 `PgDatabaseError::detail()`은 절대 기록하지 마세요.** PostgreSQL `DETAIL` 문자열은 쓰기 실패 시 충돌한 컬럼 값을 그대로 포함할 수 있습니다. `db_err.code()`, `db_err.table()`, `db_err.constraint()`, `db_err.kind()`만 기록합니다.
+- **종료 시 `PgPool`과 `LogBrewClient`를 모두 비우세요.** `LogBrewClient`를 드롭하면 워커에 중지 신호만 보냅니다. 프로세스가 끝나기 전에 `pool.close().await`와 `client.shutdown_owned()?`를 호출하세요.
+
+</section>
+
+<section>
+
+<h2 noAnchor>시작하기 전에</h2>
+
+- Rust `1.88` 이상(`logbrew` `0.2.8`이 요구하는 Edition `2024`)과 `sqlx`(`0.9.1`), Tokio를 준비합니다.
+- [LogBrew CLI](/ko/guides/cli)(`v0.1.102`)로 프로젝트와 `server` 수집 키(`lbw_ingest_...`)를 만듭니다. SDK 수집에는 `sdk` 키도 사용할 수 있으며 `read` 키는 텔레메트리 조회 전용입니다. [프로젝트 키 종류](/ko/guides/verify-setup#project-key-kinds)를 참고하세요.
+- `LOGBREW_SERVER_API_KEY`와 `DATABASE_URL`은 시크릿 관리자나 소유자 전용 `0600` 파일에 저장합니다. 수집 키와 데이터베이스 자격 증명은 소스 저장소에 커밋하지 마세요.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime rust \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+```
+
+`logbrew`(`--features http,tracing`), `sqlx`, Tokio, 로깅 의존성을 추가합니다.
+
+```bash
+cargo add logbrew --features http,tracing
+cargo add sqlx --features runtime-tokio,postgres,tls-rustls
+cargo add tokio --features macros,rt-multi-thread,time,signal
+cargo add log serde_json tracing tracing-subscriber
+```
+
+`LogBrewClient::builder(...)`에서 `.api_key(...)`를 생략하면 `build()`와 `build_with_owned_transport(...)` 모두 `LOGBREW_SERVER_API_KEY` 환경 변수를 자동으로 읽습니다.
+
+</section>
+
+<section>
+
+<h2 noAnchor>SQLx 로깅, 오류 분류 및 풀 메트릭 설정</h2>
+
+임곗값을 넘긴 슬로우 쿼리만 출력하도록(또는 엄격 모드에서 SQL 문자열을 전혀 출력하지 않도록) `PgConnectOptions`를 구성하고, `sqlx::Error`를 허용 필드로 분류하며, `PoolTimedOut`이 발생하기 전에 `PgPool` 포화 게이지를 샘플링합니다.
+
+<Steps>
+  <Step title="PgConnectOptions, 오류 분류, 풀 메트릭 및 tracing 구성 추가">
+    `src/db.rs`, `src/telemetry.rs`, `src/main.rs`를 저장합니다. 일반 구문 로그를 끄면 평상시 쿼리가 로그에 쌓이지 않으며, `log_slow_statements`가 보내는 `warn` 레코드는 `tracing-subscriber`의 `tracing-log` 브리지를 거쳐 `LogBrewTracingLayer`에 자동 수집됩니다. `record_sqlx_error`는 `sqlx::Error::RowNotFound`를 건너뛰고 `DatabaseError`의 구조 필드(`code`, `table`, `constraint`, `kind`)만 추출하며 `PgDatabaseError::detail()`이나 `err.to_string()`을 읽지 않습니다. `record_pool_metrics`는 `"instant"` 시간성으로 활성·유휴 연결 게이지를 전송합니다. Axum `TowerRequestTelemetryLayer` 라우팅과 `with_telemetry_context_async` 태스크 격리는 [Rust](/ko/guides/rust) 가이드를 참고하세요.
+
+    <CodeGroup>
+    ```rust src/db.rs
+    use log::LevelFilter;
+    use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+    use sqlx::ConnectOptions;
+    use std::str::FromStr;
+    use std::time::Duration;
+
+    pub async fn connect_pool(
+        database_url: &str,
+        strict_no_sql_logs: bool,
+    ) -> Result<PgPool, sqlx::Error> {
+        let base = PgConnectOptions::from_str(database_url)?
+            .application_name("orders-api");
+
+        let options = if strict_no_sql_logs {
+            // Suppress both regular and slow SQL text from sqlx logs.
+            base.disable_statement_logging()
+        } else {
+            base.log_statements(LevelFilter::Off)
+                .log_slow_statements(LevelFilter::Warn, Duration::from_millis(200))
+        };
+
+        PgPoolOptions::new()
+            .max_connections(20)
+            .acquire_timeout(Duration::from_secs(3))
+            .acquire_slow_threshold(Duration::from_millis(250))
+            .connect_with(options)
+            .await
+    }
+    ```
+
+    ```rust src/telemetry.rs
+    use logbrew::{IssueEvent, LogBrewClient, LogEvent, MetricEvent, SdkError};
+    use serde_json::{Map, Value};
+    use sqlx::error::ErrorKind;
+    use sqlx::postgres::PgPool;
+
+    pub fn classify_sqlx_error(err: &sqlx::Error) -> Option<Map<String, Value>> {
+        let mut meta = Map::new();
+        match err {
+            sqlx::Error::RowNotFound => return None,
+            sqlx::Error::Database(db_err) => {
+                meta.insert("error_class".into(), Value::String("database".into()));
+                if let Some(code) = db_err.code() {
+                    meta.insert("sqlstate".into(), Value::String(code.into_owned()));
+                }
+                if let Some(table) = db_err.table() {
+                    meta.insert("table".into(), Value::String(table.to_owned()));
+                }
+                if let Some(constraint) = db_err.constraint() {
+                    meta.insert("constraint".into(), Value::String(constraint.to_owned()));
+                }
+                let kind = match db_err.kind() {
+                    ErrorKind::UniqueViolation => "unique_violation",
+                    ErrorKind::ForeignKeyViolation => "foreign_key_violation",
+                    ErrorKind::NotNullViolation => "not_null_violation",
+                    ErrorKind::CheckViolation => "check_violation",
+                    ErrorKind::ExclusionViolation => "exclusion_violation",
+                    _ => "other",
+                };
+                meta.insert("error_kind".into(), Value::String(kind.into()));
+            }
+            sqlx::Error::PoolTimedOut => {
+                meta.insert("error_class".into(), Value::String("pool_timed_out".into()));
+            }
+            sqlx::Error::PoolClosed => {
+                meta.insert("error_class".into(), Value::String("pool_closed".into()));
+            }
+            sqlx::Error::Io(_) => {
+                meta.insert("error_class".into(), Value::String("io_error".into()));
+            }
+            sqlx::Error::Tls(_) => {
+                meta.insert("error_class".into(), Value::String("tls_error".into()));
+            }
+            sqlx::Error::Protocol(_) => {
+                meta.insert("error_class".into(), Value::String("protocol_error".into()));
+            }
+            _ => {
+                meta.insert("error_class".into(), Value::String("sqlx_error".into()));
+            }
+        }
+        Some(meta)
+    }
+
+    pub fn record_sqlx_error(
+        client: &mut LogBrewClient,
+        operation: &str,
+        err: &sqlx::Error,
+        event_prefix: &str,
+        timestamp: &str,
+    ) -> Result<(), SdkError> {
+        let Some(mut meta) = classify_sqlx_error(err) else {
+            return Ok(());
+        };
+        meta.insert("db_system".into(), Value::String("postgresql".into()));
+        meta.insert("db_operation".into(), Value::String(operation.to_owned()));
+
+        let sqlstate = meta
+            .get("sqlstate")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_owned();
+
+        client.log(
+            format!("{event_prefix}_log"),
+            timestamp,
+            LogEvent::new("sqlx.query.failed", "error")
+                .with_logger("orders-api")
+                .with_metadata(meta.clone()),
+        )?;
+
+        let issue = IssueEvent::new("SQLx query failed", "error")
+            .with_message(format!("{operation} failed (sqlstate {sqlstate})"))
+            .with_metadata(meta)
+            .with_stack_frame(
+                logbrew::issue_stack_frame!().with_function("record_sqlx_error"),
+            );
+
+        client.issue(format!("{event_prefix}_issue"), timestamp, issue)?;
+        Ok(())
+    }
+
+    pub fn record_pool_metrics(
+        client: &mut LogBrewClient,
+        pool: &PgPool,
+        event_prefix: &str,
+        timestamp: &str,
+    ) -> Result<(), SdkError> {
+        let total = usize::try_from(pool.size()).unwrap_or(0);
+        let idle = pool.num_idle();
+        let active = total.saturating_sub(idle);
+        let max_conns = pool.options().get_max_connections();
+
+        let mut meta = Map::new();
+        meta.insert("db_system".into(), Value::String("postgresql".into()));
+        meta.insert("pool_max".into(), Value::from(max_conns));
+
+        client.metric(
+            format!("{event_prefix}_active"),
+            timestamp,
+            MetricEvent::new("sqlx.pool.connections.active", "gauge", active as f64, "1", "instant")
+                .with_description("Checked-out SQLx pool connections")
+                .with_metadata(meta.clone()),
+        )?;
+        client.metric(
+            format!("{event_prefix}_idle"),
+            timestamp,
+            MetricEvent::new("sqlx.pool.connections.idle", "gauge", idle as f64, "1", "instant")
+                .with_description("Idle SQLx pool connections")
+                .with_metadata(meta),
+        )?;
+        Ok(())
+    }
+    ```
+
+    ```rust src/main.rs
+    mod db;
+    mod telemetry;
+
+    use logbrew::{
+        AutomaticDeliveryConfig, HttpTransport, HttpTransportConfig, LogBrewClient,
+        LogBrewTracingLayer, TelemetryContext, TelemetryDeployment, TelemetryNamedVersion,
+        TelemetryResource,
+    };
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::prelude::*;
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let transport = HttpTransport::new(HttpTransportConfig::default())?;
+        let context = TelemetryContext::new().with_resource(
+            TelemetryResource::new()
+                .with_service(
+                    TelemetryNamedVersion::new("orders-api").with_version("1.2.3"),
+                )
+                .with_deployment(
+                    TelemetryDeployment::new()
+                        .with_environment("production")
+                        .with_release("orders-api@1.2.3"),
+                ),
+        );
+
+        let client = Arc::new(Mutex::new(
+            LogBrewClient::builder("orders-api", "1.2.3")
+                .context(context)
+                .build_with_owned_transport(transport, AutomaticDeliveryConfig::default())?,
+        ));
+
+        let layer = LogBrewTracingLayer::new(Arc::clone(&client), || {
+            "2026-06-02T10:00:00Z".to_string()
+        })
+        .with_span_events()
+        .with_error_issues()
+        .with_allowed_fields([
+            "db_operation",
+            "db_system",
+            "sqlstate",
+            "table",
+            "constraint",
+            "error_kind",
+            "duration_ms",
+        ])
+        .with_logger("orders-api");
+
+        tracing_subscriber::registry().with(layer).init();
+
+        let database_url = std::env::var("DATABASE_URL")?;
+        let pool = db::connect_pool(&database_url, false).await?;
+
+        {
+            let mut guard = client.lock().expect("logbrew client lock");
+            telemetry::record_pool_metrics(&mut guard, &pool, "evt_pool_001", "2026-06-02T10:00:01Z")?;
+        }
+
+        // Run queries here, then drain pool and telemetry worker cleanly.
+        pool.close().await;
+        client.lock().expect("logbrew client lock").shutdown_owned()?;
+        Ok(())
+    }
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="주기적 인터벌로 풀 메트릭을 샘플링하고 종료 시 비우기">
+    프로덕션에서는 고정 타임스탬프 클로저를 RFC 3339 시계로 바꾸고, `SIGTERM` 수신 시 종료되는 유한한 `tokio::time::interval`(예: 15초마다)에서 `record_pool_metrics`를 호출합니다. 진행 중인 쿼리가 끝나도록 `PgPool`을 먼저 닫은 뒤 `shutdown_owned()`를 호출해 남은 로그, 이슈, 풀 메트릭을 전송하고 프로세스를 종료합니다.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>행 데이터 유출 없이 오프라인에서 페이로드 검증</h2>
+
+실제 트래픽을 보내기 전에 `cargo test`에서 `preview_json()`과 `RecordingTransport::always_accept()`로 `sqlx` 텔레메트리 헬퍼를 테스트하세요. 가짜 이메일과 데이터베이스 `DETAIL` 값이 LogBrew 대기 배치에 포함되지 않음을 확인할 수 있습니다.
+
+<CodeGroup>
+```rust tests/sqlx_telemetry.rs
+use logbrew::{IssueEvent, LogBrewClient, LogEvent, MetricEvent, RecordingTransport};
+use serde_json::{Map, Value};
+
+#[test]
+fn sqlx_payload_keeps_sqlstate_and_drops_pii() -> Result<(), logbrew::SdkError> {
+    let mut client = LogBrewClient::builder("orders-api", "1.2.3")
+        .api_key("lbw_ingest_test_key")
+        .build()?;
+
+    let mut meta = Map::new();
+    meta.insert("db_system".into(), Value::String("postgresql".into()));
+    meta.insert("db_operation".into(), Value::String("orders.insert".into()));
+    meta.insert("sqlstate".into(), Value::String("23505".into()));
+    meta.insert("table".into(), Value::String("orders".into()));
+    meta.insert("constraint".into(), Value::String("orders_email_key".into()));
+
+    client.log(
+        "evt_sqlx_log_001",
+        "2026-06-02T10:00:00Z",
+        LogEvent::new("sqlx.query.failed", "error")
+            .with_logger("orders-api")
+            .with_metadata(meta.clone()),
+    )?;
+    client.issue(
+        "evt_sqlx_issue_001",
+        "2026-06-02T10:00:00Z",
+        IssueEvent::new("SQLx query failed", "error")
+            .with_message("orders.insert failed (sqlstate 23505)")
+            .with_metadata(meta),
+    )?;
+    client.metric(
+        "evt_sqlx_metric_001",
+        "2026-06-02T10:00:01Z",
+        MetricEvent::new("sqlx.pool.connections.active", "gauge", 14.0, "1", "instant"),
+    )?;
+
+    let preview = client.preview_json()?;
+    assert!(preview.contains("\"sqlstate\": \"23505\""));
+    assert!(preview.contains("\"constraint\": \"orders_email_key\""));
+    assert!(preview.contains("\"sqlx.pool.connections.active\""));
+    assert!(!preview.contains("alice@example.com"));
+    assert!(!preview.contains("DETAIL:"));
+
+    let mut transport = RecordingTransport::always_accept();
+    let response = client.shutdown(&mut transport)?;
+    assert_eq!(response.accepted_events, 3);
+    Ok(())
+}
+```
+</CodeGroup>
+
+LogBrew는 서버 측에서도 일반 시크릿 키와 Bearer 토큰을 마스킹합니다. [안전한 수집](/ko/guides/safe-capture)과 [구조화 로깅](/ko/concepts/structured-logging)을 참고하세요.
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI, 라이브 테일, MCP로 전송 확인</h2>
+
+<Steps>
+  <Step title="logbrew doctor 실행">
+    [LogBrew CLI](/ko/guides/cli)(`v0.1.102`)로 API 연결, 인증, 프로젝트 접근, 수집 준비 상태를 확인합니다.
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **체크포인트:** `logbrew doctor`가 `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, `logs` 7개 항목을 모두 통과로 보고합니다.
+  </Step>
+
+  <Step title="SQLx 로그, 풀 메트릭, 트레이스, 이슈 조회">
+    `sqlx.query.failed` 로그를 조회하고 `PgPool` 포화 게이지와 연결 트레이스를 확인하거나 [라이브 테일](/ko/guides/live-tail)로 오류를 실시간 스트리밍합니다.
+
+    ```bash
+    logbrew read logs --service orders-api --search "sqlx.query" --since 15m --json
+    logbrew read metrics --name sqlx.pool.connections.active --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **체크포인트:** `logbrew read logs`가 `sqlstate`, `table`, `constraint` 메타데이터를 포함한 `sqlx.query.failed` 항목을 반환하고, `logbrew read metrics`가 `sqlx.pool.connections.active`와 `sqlx.pool.connections.idle`을 반환하며, 원문 바인드 값이나 `DETAIL` 문자열은 나타나지 않습니다.
+  </Step>
+
+  <Step title="호스팅 MCP로 슬로우 쿼리와 풀 고갈 분석">
+    모든 AI 코딩 에이전트를 호스팅 LogBrew MCP 서버 `https://logbrew.co/mcp`에 연결하면 40개 호스팅 MCP 도구(읽기 28, 쓰기 9, 삭제 3)를 모두 사용할 수 있습니다. 진입 도구(`projects_list`, `issues_list`, `issues_investigate`)는 즉시 로드되며 `logs_list`, `traces_list`, `metrics_list`는 필요 시 로드됩니다.
+
+    ```text
+    In my orders-api LogBrew project, group sqlx.query.failed logs from the last 24 hours by db_operation, sqlstate, and constraint, compare timestamps against sqlx.pool.connections.active spikes, and inspect linked traces for PoolTimedOut errors. Do not change code yet.
+    ```
+
+    OAuth 설정과 읽기 전용 URL 범위는 [MCP로 AI 에이전트 연결](/ko/guides/mcp)을 참고하세요.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>문제 해결</h2>
+
+| 증상 | 원인 | 해결 방법 |
+| --- | --- | --- |
+| 슬로우 SQL 경고가 LogBrew에 도착하지 않음 | `log_slow_statements`에 `LevelFilter::Debug`를 전달해 기본값이 `Level::INFO`인 `LogBrewTracingLayer`에서 걸러졌거나 `tracing-subscriber`에서 `tracing-log`를 껐습니다. | `log_slow_statements`에 `log::LevelFilter::Warn`을 전달하고 `tracing-subscriber` 기본 기능을 유지하세요. |
+| 엄격한 규정 환경에서 원문 SQL 텍스트가 계속 보임 | 임곗값을 초과하면 `log_slow_statements`가 파라미터화 쿼리 문자열을 기록합니다. | `PgConnectOptions`에서 `.disable_statement_logging()`을 호출하고 허용된 `db_operation` 이름과 소요 시간만 기록하세요. |
+| 오류 로그에 고객 이메일이나 행 값이 노출됨 | 코드가 `PgDatabaseError::detail()` 또는 원문 `sqlx::Error::to_string()`을 기록했습니다. | `db_err.code()`, `db_err.table()`, `db_err.constraint()`, `db_err.kind()`만 추출하고 `preview_json()`으로 검증하세요. |
+| 정상적인 빈 조회가 LogBrew 이슈를 채움 | 오류 핸들러가 `sqlx::Error::RowNotFound`를 장애로 기록했습니다. | 로그나 이슈를 기록하기 전에 `sqlx::Error::RowNotFound`에서 조기 반환하세요. |
+| 부하 시 `sqlx::Error::PoolTimedOut`이 잦음 | 느린 쿼리나 외부 호출을 감싼 긴 트랜잭션 때문에 `sqlx.pool.connections.active`가 `max_connections`에 도달했습니다. | 인덱스를 추가하고 트랜잭션을 짧게 유지하며 데이터베이스 한도에 맞게 `max_connections`와 `acquire_timeout`을 조정하세요. |
+| 종료 시 마지막 로그나 풀 메트릭이 누락됨 | `LogBrewClient` 드롭만으로는 대기 이벤트를 비우지 않고 워커를 중지합니다. | 종료 경로에서 프로세스 종료 전에 `pool.close().await`와 `client.shutdown_owned()?`를 호출하세요. |
+
+관련 문서: [Rust](/ko/guides/rust), [PostgreSQL](/ko/guides/postgresql), [MySQL](/ko/guides/mysql), [Go pgx](/ko/guides/pgx), [SQLAlchemy](/ko/guides/sqlalchemy), [Prisma](/ko/guides/prisma), [Drizzle ORM](/ko/guides/drizzle), [Kysely](/ko/guides/kysely), [안전한 수집](/ko/guides/safe-capture), [구조화 로깅](/ko/concepts/structured-logging), [알림](/ko/guides/alerting), [라이브 테일](/ko/guides/live-tail), [OpenTelemetry (OTLP)](/ko/guides/opentelemetry), [설정 확인](/ko/guides/verify-setup), [CLI 사용](/ko/guides/cli), [MCP로 AI 에이전트 연결](/ko/guides/mcp).
+
+logbrew.co에서 더 보기: [구조화 로그 형식 예제](https://logbrew.co/en/guides/log-format), [트레이스 ID 전파 가이드](https://logbrew.co/en/guides/trace-id), [LogBrew 요금제](https://logbrew.co/en/pricing).
+
+</section>
