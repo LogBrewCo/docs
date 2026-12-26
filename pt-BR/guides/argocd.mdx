@@ -1,0 +1,359 @@
+---
+title: "Observabilidade GitOps do Argo CD com LogBrew"
+sidebarTitle: "Argo CD"
+description: "Monitore o status de sincronização do Argo CD, latência de reconciliação, repo-server e deploys GitOps no LogBrew via OTLP/HTTP com CLI e MCP."
+---
+
+<section>
+
+O LogBrew é uma plataforma de observabilidade para desenvolvedores e agentes de
+código, com um plano gratuito generoso e sem cartão.
+
+O Argo CD reconcilia continuamente manifestos declarativos do Kubernetes a
+partir do Git com o estado ativo do cluster. Seus componentes principais expõem
+endpoints Prometheus `/metrics` por padrão: `argocd-metrics` na porta `8082`
+acompanha status de sincronização, saúde e latência de reconciliação de cada
+aplicação, `argocd-server-metrics` na porta `8083` mede o tráfego de API e
+gRPC, e `argocd-repo-server` na porta `8084` acompanha chamadas Git fetch e
+geração de manifestos. Os componentes do Argo CD também emitem traces OTLP
+quando iniciados com `--otlp-address`.
+
+Este guia coleta os três serviços Prometheus do Argo CD com o
+[OpenTelemetry Collector Contrib](/pt-BR/guides/opentelemetry-collector) (`0.167.0`),
+exporta lotes OTLP/HTTP compactados com `gzip` para o LogBrew
+(`https://api.logbrew.co`) e opcionalmente registra marcadores de deploy GitOps
+com um hook `PostSync` do Argo CD. Após a ingestão, falhas de sincronização e
+lentidões de reconciliação ficam ao lado de logs, traces e releases do cluster
+para que engenheiros e agentes de código de IA investiguem regressões pela
+[CLI do LogBrew](/pt-BR/reference/cli) ou pelo
+[servidor MCP hospedado do LogBrew](/pt-BR/guides/mcp) em
+`https://logbrew.co/mcp`.
+
+| Sinal do Argo CD | Tipo no LogBrew | Significado |
+| --- | --- | --- |
+| `argocd_app_info` | Métrica gauge | Estado de sincronização (`sync_status`) e saúde (`health_status`) por `name`, `dest_namespace` e `project` |
+| `argocd_app_sync_total` | Métrica counter | Tentativas acumuladas de sincronização por aplicação, rotuladas por `phase` (`Succeeded`, `Failed` ou `Error`) |
+| `argocd_app_reconcile` | Histograma (`.count`, `.sum`) | Duração do ciclo de reconciliação do controlador em segundos para identificar diffs lentos |
+| `argocd_git_request_total` | Métrica counter | Chamadas Git fetch e `ls-remote` do `argocd-repo-server`, agrupadas por `request_type` |
+| `argocd_kubectl_exec_pending` | Métrica gauge | Operações `kubectl` na fila aguardando workers do controlador durante grandes ondas de sincronização |
+| `PostSync` `logbrew deploy` | Registro de release | Marco de deploy associado à revisão Git sincronizada para o `logbrew explain release` comparar taxas de erro |
+
+- **Mantenha a cardinalidade de métricas limitada:** filtre a coleta com `metric_relabel_configs` para as séries principais `argocd_*` e `grpc_server_*`, evitando que métricas internas do runtime Go consumam cota.
+- **Associe métricas de sincronização a marcadores de release:** execute `logbrew deploy` em um hook `PostSync` do Argo CD com uma chave `artifact` para que cada rollout GitOps alinhe com erros de pods e latência de traces no mesmo projeto.
+- **Exportação OTLP/HTTP limitada:** coloque `memory_limiter` primeiro em cada pipeline do Collector e exporte lotes `gzip` com `x-logbrew-key`, `retry_on_failure` e `sending_queue.batch` (nunca `zstd`, e abaixo de 4 MiB descompactados e 16,384 pontos por requisição).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Antes de começar</h2>
+
+- Confirme que o Argo CD roda no namespace `argocd` e expõe os serviços `argocd-metrics` (`8082`), `argocd-server-metrics` (`8083`) e `argocd-repo-server` (`8084`).
+- Crie um projeto e uma chave de ingestão `server` (`lbw_ingest_...`) com a [CLI do LogBrew](/pt-BR/guides/cli) (`v0.1.102`). Uma chave `sdk` ou `cli` também funciona para ingestão OTLP, enquanto uma chave `read` só consulta dados. Crie uma chave `artifact` se for registrar marcadores de deploy `PostSync`. Veja [Tipos de chave de projeto](/pt-BR/guides/verify-setup#project-key-kinds).
+- Armazene `LOGBREW_INGEST_KEY` e `LOGBREW_ARTIFACT_KEY` em arquivos `0600` do usuário, em um gerenciador de segredos ou em objetos `Secret` do Kubernetes. Nunca faça commit de chaves em repositórios GitOps.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create argocd-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/argocd-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/argocd-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>Coletar métricas do Argo CD e registrar deploys</h2>
+
+Verifique os endpoints Prometheus do Argo CD, configure o OpenTelemetry
+Collector Contrib `0.167.0` para enviar lotes OTLP/HTTP a
+`https://api.logbrew.co` e opcionalmente adicione um hook `PostSync` para
+marcar deploys.
+
+<Steps>
+  <Step title="Verificar os endpoints Prometheus do Argo CD">
+    Faça port-forward do serviço `argocd-metrics` na porta `8082` e confirme
+    que `/metrics` expõe `argocd_app_info` e `argocd_app_sync_total`:
+
+    ```bash
+    kubectl -n argocd port-forward svc/argocd-metrics 8082:8082 &
+    PF_PID=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:8082/metrics \
+      | grep -E "^argocd_(app_info|app_sync_total|app_reconcile_count)" \
+      | head -n 12
+    kill "$PF_PID"
+    ```
+
+    **Ponto de verificação:** `curl` termina com código `0` e exibe séries
+    `argocd_app_info` com os rótulos `sync_status` e `health_status` das suas
+    aplicações gerenciadas.
+  </Step>
+
+  <Step title="Coletar métricas e traces do Argo CD com OpenTelemetry Collector">
+    Configure o OpenTelemetry Collector Contrib `0.167.0` com um receptor
+    `prometheus` apontando para os três serviços de métricas do Argo CD e um
+    exportador `otlp_http/logbrew`. Mantenha `endpoint` em
+    `https://api.logbrew.co` sem sufixo `/v1/metrics` nem `/v1/traces`, e use
+    `sending_queue.batch` no lugar do processador `batch` obsoleto. Use a
+    segunda configuração quando também habilitar `--otlp-address` no Argo CD
+    para encaminhar traces do controlador e do servidor API.
+
+    <CodeGroup>
+
+    ```yaml otel-argocd-metrics.yaml
+    receivers:
+      prometheus/argocd:
+        config:
+          scrape_configs:
+            - job_name: argocd-metrics
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets:
+                    - argocd-metrics.argocd.svc.cluster.local:8082
+                    - argocd-server-metrics.argocd.svc.cluster.local:8083
+                    - argocd-repo-server.argocd.svc.cluster.local:8084
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(argocd_(app_info|app_sync_total|app_reconcile.*|app_k8s_request_total|git_request_total|git_request_duration_seconds.*|kubectl_exec_pending)|grpc_server_handled_total)"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/argocd:
+        attributes:
+          - { key: service.name, value: argocd-gitops, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/argocd]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```yaml otel-argocd-metrics-and-traces.yaml
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+      prometheus/argocd:
+        config:
+          scrape_configs:
+            - job_name: argocd-metrics
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets:
+                    - argocd-metrics.argocd.svc.cluster.local:8082
+                    - argocd-server-metrics.argocd.svc.cluster.local:8083
+                    - argocd-repo-server.argocd.svc.cluster.local:8084
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(argocd_(app_info|app_sync_total|app_reconcile.*|git_request_total|kubectl_exec_pending)|grpc_server_handled_total)"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/argocd:
+        attributes:
+          - { key: service.name, value: argocd-gitops, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/argocd]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Validar o Collector e registrar deploys PostSync">
+    Valide o YAML do Collector antes do rollout. Para marcar cada
+    sincronização bem-sucedida do Argo CD como release no LogBrew, adicione um
+    Job hook `PostSync` executando `logbrew deploy` com uma chave `artifact`
+    (`LOGBREW_ARTIFACT_KEY`) e os mesmos valores `--release`, `--environment` e
+    `--service` que o serviço envia em execução. Veja
+    [Releases](/pt-BR/concepts/releases).
+
+    <CodeGroup>
+
+    ```bash rollout-otel.sh
+    otelcol-contrib validate --config=/etc/otelcol-contrib/otel-argocd-metrics.yaml
+    kubectl -n observability apply -f otel-argocd-configmap.yaml
+    kubectl -n observability rollout restart deployment/otel-collector
+    kubectl -n observability rollout status deployment/otel-collector
+    ```
+
+    ```yaml postsync-logbrew-deploy.yaml
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      generateName: logbrew-deploy-
+      annotations:
+        argocd.argoproj.io/hook: PostSync
+        argocd.argoproj.io/hook-delete-policy: HookSucceeded
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: record-deploy
+              image: node:22-alpine
+              env:
+                - name: LOGBREW_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: logbrew-artifact-key
+                      key: token
+                - name: LOGBREW_PROJECT_ID
+                  value: "<project_id>"
+                - name: RELEASE_VERSION
+                  value: "checkout@1.2.3"
+                - name: GIT_COMMIT_SHA
+                  value: "<commit_sha>"
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  npm install -g logbrew-cli@0.1.102
+                  logbrew deploy "argocd-${GIT_COMMIT_SHA}" \
+                    --project "${LOGBREW_PROJECT_ID}" \
+                    --release "${RELEASE_VERSION}" \
+                    --environment production \
+                    --service checkout-api \
+                    --status succeeded \
+                    --started-at "${NOW}" \
+                    --finished-at "${NOW}" \
+                    --commit-sha "${GIT_COMMIT_SHA}" \
+                    --json
+    ```
+
+    </CodeGroup>
+
+    **Ponto de verificação:** `otelcol-contrib validate` retorna `0`, o
+    Deployment do Collector registra `Everything is ready` sem erros HTTP
+    `401`, `404`, `413` ou `415`, e o Job `PostSync` cria um registro de
+    release ao concluir com sucesso.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verificar a telemetria do Argo CD com CLI e MCP</h2>
+
+<Steps>
+  <Step title="Inspecionar métricas do Argo CD e saúde de releases com a CLI">
+    Aguarde um ciclo de coleta de 15 segundos e verifique a prontidão do
+    projeto, as métricas do Argo CD e comparações de release GitOps com a
+    [CLI do LogBrew](/pt-BR/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service argocd-gitops --since 15m --json
+    logbrew explain metric argocd_app_sync_total --project "$LOGBREW_PROJECT_ID" --since 1h --json
+    logbrew explain release "checkout@1.2.3" --project "$LOGBREW_PROJECT_ID" \
+      --environment production --service checkout-api --json
+    ```
+
+    **Ponto de verificação:** `logbrew doctor` passa nas sete verificações,
+    `logbrew read metrics` lista `argocd_app_info`, `argocd_app_sync_total`,
+    `argocd_app_reconcile.count` e `argocd_git_request_total` sob o serviço
+    `argocd-gitops`, e `logbrew explain release` retorna a comparação de deploy
+    após duas sincronizações registradas.
+  </Step>
+
+  <Step title="Diagnosticar falhas de sincronização e desvio via MCP">
+    Conecte qualquer agente de código de IA a `https://logbrew.co/mcp` para
+    consultar todas as 40 ferramentas MCP hospedadas (28 de leitura, 9 de
+    escrita e 3 destrutivas), incluindo `metrics_list`, `metrics_series`,
+    `releases_list`, `logs_list` e `issues_investigate`:
+
+    ```text
+    In my production LogBrew project, check argocd-gitops metrics from the last 60 minutes for applications with sync_status OutOfSync or health_status Degraded, spikes in argocd_app_sync_total with phase Failed, or rising argocd_app_reconcile.sum. Correlate affected services with recent releases and open issues. Do not change code yet.
+    ```
+
+    Veja [Conectar um agente de IA com MCP](/pt-BR/guides/mcp) para configurar
+    OAuth e escopo somente leitura. Para enviar notificações por Slack,
+    Discord, Teams, e-mail ou webhook quando falhas de sincronização crescerem
+    ou uma aplicação ficar `Degraded`, configure [Alertas](/pt-BR/guides/alerting).
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Solução de problemas</h2>
+
+| Sintoma | Causa | Solução |
+| --- | --- | --- |
+| A porta `8082`, `8083` ou `8084` recusa conexões | O Argo CD roda em outro namespace ou uma `NetworkPolicy` bloqueia tráfego vindo de `observability`. | Atualize os nomes DNS dos serviços para o namespace do Argo CD e libere as portas TCP `8082`, `8083` e `8084` a partir do pod do Collector. |
+| Consultas a `argocd_app_reconcile_bucket` não retornam pontos | O LogBrew armazena histogramas Prometheus como séries acumuladas `.count` e `.sum` em vez de séries `_bucket`. | Consulte `argocd_app_reconcile.count` e `argocd_app_reconcile.sum`. |
+| O Collector registra HTTP `401` ou `404` | Chave de ingestão ausente ou do tipo `read`, ou `endpoint` inclui `/v1/metrics` ou `/v1/traces`. | Exporte uma chave de ingestão `server`, `sdk` ou `cli` (`lbw_ingest_...`) e configure `endpoint: https://api.logbrew.co` sem sufixo de caminho. |
+| O Collector registra HTTP `413` ou `415` | O lote de métricas excedeu 4 MiB descompactados ou 16,384 pontos, ou usou `zstd`. | Mantenha `compression: gzip`, restrinja `metric_relabel_configs` às séries principais `argocd_*` e reduza `sending_queue.batch.max_size`. |
+| O Job `PostSync` falha com HTTP `401` ou `403` | `LOGBREW_TOKEN` contém uma chave `server`, `sdk` ou `read` em vez de uma chave `artifact`. | Crie uma chave de projeto com `--kind artifact`, salve em `logbrew-artifact-key` e execute o hook de sincronização novamente. |
+| A latência de reconciliação aumenta em grandes rollouts | As filas de workers do controlador enchem e `argocd_kubectl_exec_pending` sobe. | Inspecione `argocd_git_request_total` e `argocd_kubectl_exec_pending` no LogBrew e ajuste a contagem de processadores de status e operação do controlador. |
+
+Documentação relacionada: [Kubernetes](/pt-BR/guides/kubernetes),
+[kube-state-metrics](/pt-BR/guides/kube-state-metrics),
+[Cilium e Hubble](/pt-BR/guides/cilium),
+[Métricas Prometheus](/pt-BR/guides/prometheus-metrics),
+[OpenTelemetry Collector](/pt-BR/guides/opentelemetry-collector),
+[GitHub Action](/pt-BR/guides/github-action),
+[GitLab CI](/pt-BR/guides/gitlab-ci),
+[Releases](/pt-BR/concepts/releases),
+[Alertas](/pt-BR/guides/alerting),
+[Captura segura](/pt-BR/guides/safe-capture),
+[Verificar sua configuração](/pt-BR/guides/verify-setup),
+[Usar a CLI](/pt-BR/guides/cli) e
+[Conectar um agente de IA com MCP](/pt-BR/guides/mcp).
+
+Mais em logbrew.co: [Guia do OpenTelemetry Collector](https://logbrew.co/en/guides/otel-collector),
+[Comparar ferramentas de monitoramento](https://logbrew.co/en/guides/monitoring-comparison),
+[Comparar o LogBrew com os preços do Datadog](https://logbrew.co/en/alternatives/datadog-pricing)
+e [Preços do LogBrew](https://logbrew.co/en/pricing).
+
+</section>

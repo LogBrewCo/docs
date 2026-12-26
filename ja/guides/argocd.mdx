@@ -1,0 +1,347 @@
+---
+title: "LogBrewでArgo CDのGitOpsオブザーバビリティを実現"
+sidebarTitle: "Argo CD"
+description: "OpenTelemetry CollectorでArgo CDの同期状態、リコンサイル遅延、repo-serverメトリクス、GitOpsデプロイをOTLP/HTTP経由でLogBrewに送信し、CLIとホスト型MCPでリリース回帰と課題を相関分析する手順を解説します。"
+---
+
+<section>
+
+LogBrewは開発者とAIコーディングエージェント向けのオブザーバビリティプラットフォームで、
+カード登録不要の充実した無料枠を備えています。
+
+Argo CDはGit上の宣言的なKubernetesマニフェストを稼働中のクラスタ状態へ継続的に
+リコンサイルします。主要コンポーネントは標準でPrometheusの`/metrics`エンドポイントを
+公開しており、ポート`8082`の`argocd-metrics`はアプリケーションの同期状態、ヘルス、
+リコンサイル遅延を、ポート`8083`の`argocd-server-metrics`はAPIとgRPCのトラフィックを、
+ポート`8084`の`argocd-repo-server`はGitフェッチとマニフェスト生成呼び出しを計測します。
+さらに`--otlp-address`を指定して起動するとOTLPトレースも送信できます。
+
+このガイドでは3つのArgo CD Prometheusサービスを
+[OpenTelemetry Collector Contrib](/ja/guides/opentelemetry-collector)（`0.167.0`）で
+スクレイプし、`gzip`圧縮したOTLP/HTTPメトリクスおよびトレースバッチをLogBrew
+（`https://api.logbrew.co`）へ送信します。必要に応じてArgo CDの`PostSync`フックで
+GitOps同期デプロイマーカーも記録できます。取り込んだ同期失敗やリコンサイル遅延は
+クラスタのログ・トレース・リリースと並んで確認でき、エンジニアとAIコーディングエージェントは
+[LogBrew CLI](/ja/reference/cli)または`https://logbrew.co/mcp`のホスト型
+[LogBrew MCPサーバー](/ja/guides/mcp)から回帰を調査できます。
+
+| Argo CDシグナル | LogBrew種別 | 意味 |
+| --- | --- | --- |
+| `argocd_app_info` | Gaugeメトリクス | `name`、`dest_namespace`、`project`ごとの同期状態（`sync_status`）とヘルス（`health_status`） |
+| `argocd_app_sync_total` | Counterメトリクス | `phase`（`Succeeded`、`Failed`、`Error`）で分類されたアプリ別の累積同期試行回数 |
+| `argocd_app_reconcile` | Histogram（`.count`、`.sum`） | 遅延するマニフェスト差分を検出するコントローラのリコンサイルループ所要時間（秒） |
+| `argocd_git_request_total` | Counterメトリクス | `argocd-repo-server`からのGitフェッチおよび`ls-remote`呼び出し数（`request_type`別） |
+| `argocd_kubectl_exec_pending` | Gaugeメトリクス | 大規模同期ウェーブ中にコントローラワーカーを待機する`kubectl`操作数 |
+| `PostSync` `logbrew deploy` | リリース記録 | 同期済みGitリビジョンに紐づくデプロイ境界。`logbrew explain release`でエラー率を比較 |
+
+- **メトリクスのカーディナリティを抑制する:** Goランタイムやプロセス内部のノイズで枠を消費しないよう、`metric_relabel_configs`で主要な`argocd_*`および`grpc_server_*`系列だけに絞り込みます。
+- **同期メトリクスとリリースマーカーを組み合わせる:** `artifact`キーを使ってArgo CDの`PostSync`フックで`logbrew deploy`を実行し、すべてのGitOpsロールアウトを同じプロジェクト内のPodエラーとトレース遅延に対応づけます。
+- **上限を守ったOTLP/HTTP送信:** 各Collectorパイプラインの先頭に`memory_limiter`を配置し、`x-logbrew-key`、`retry_on_failure`、`sending_queue.batch`付きの`gzip`バッチを送信します（`zstd`は使わず、解凍後4 MiBかつ16,384ポイント未満に保ちます）。
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+- Argo CDが`argocd`名前空間で稼働し、`argocd-metrics`（`8082`）、`argocd-server-metrics`（`8083`）、`argocd-repo-server`（`8084`）の各Serviceを公開していることを確認します。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと`server`取り込みキー（`lbw_ingest_...`）を作成します。OTLP取り込みには`sdk`または`cli`キーも使えますが、`read`キーは読み取り専用です。`PostSync`デプロイマーカーを記録する場合は`artifact`キーも作成してください。詳しくは[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds)を参照してください。
+- `LOGBREW_INGEST_KEY`と`LOGBREW_ARTIFACT_KEY`はユーザー所有の`0600`ファイル、シークレットマネージャ、またはKubernetesの`Secret`オブジェクトに保管してください。GitOpsリポジトリへキーをコミットしないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create argocd-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/argocd-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/argocd-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>Argo CDメトリクスの収集と同期デプロイの記録</h2>
+
+Argo CDのPrometheusエンドポイントを確認し、OpenTelemetry Collector Contrib
+`0.167.0`で`https://api.logbrew.co`へOTLP/HTTP送信を構成したうえで、必要に応じて
+`PostSync`デプロイマーカーフックを追加します。
+
+<Steps>
+  <Step title="Argo CDのPrometheusエンドポイントを確認する">
+    `argocd-metrics` Serviceのポート`8082`をポートフォワードし、`/metrics`が
+    `argocd_app_info`と`argocd_app_sync_total`を返すことを確認します。
+
+    ```bash
+    kubectl -n argocd port-forward svc/argocd-metrics 8082:8082 &
+    PF_PID=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:8082/metrics \
+      | grep -E "^argocd_(app_info|app_sync_total|app_reconcile_count)" \
+      | head -n 12
+    kill "$PF_PID"
+    ```
+
+    **チェックポイント:** `curl`が終了コード`0`で完了し、管理対象アプリの
+    `sync_status`と`health_status`ラベルを含む`argocd_app_info`系列が表示されます。
+  </Step>
+
+  <Step title="OpenTelemetry CollectorでArgo CDメトリクスとトレースを収集する">
+    OpenTelemetry Collector Contrib `0.167.0`に3つのArgo CDメトリクスServiceを
+    対象とする`prometheus`レシーバと`otlp_http/logbrew`エクスポータを設定します。
+    `endpoint`は`/v1/metrics`や`/v1/traces`を付けず`https://api.logbrew.co`のままにし、
+    非推奨の単独`batch`プロセッサではなく`sending_queue.batch`を使います。Argo CD側で
+    `--otlp-address`を有効にしてコントローラとAPIサーバーのトレースも送る場合は2つ目の
+    設定ファイルを使います。
+
+    <CodeGroup>
+
+    ```yaml otel-argocd-metrics.yaml
+    receivers:
+      prometheus/argocd:
+        config:
+          scrape_configs:
+            - job_name: argocd-metrics
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets:
+                    - argocd-metrics.argocd.svc.cluster.local:8082
+                    - argocd-server-metrics.argocd.svc.cluster.local:8083
+                    - argocd-repo-server.argocd.svc.cluster.local:8084
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(argocd_(app_info|app_sync_total|app_reconcile.*|app_k8s_request_total|git_request_total|git_request_duration_seconds.*|kubectl_exec_pending)|grpc_server_handled_total)"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/argocd:
+        attributes:
+          - { key: service.name, value: argocd-gitops, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/argocd]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```yaml otel-argocd-metrics-and-traces.yaml
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+      prometheus/argocd:
+        config:
+          scrape_configs:
+            - job_name: argocd-metrics
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets:
+                    - argocd-metrics.argocd.svc.cluster.local:8082
+                    - argocd-server-metrics.argocd.svc.cluster.local:8083
+                    - argocd-repo-server.argocd.svc.cluster.local:8084
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(argocd_(app_info|app_sync_total|app_reconcile.*|git_request_total|kubectl_exec_pending)|grpc_server_handled_total)"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/argocd:
+        attributes:
+          - { key: service.name, value: argocd-gitops, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/argocd]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Collectorを検証してPostSyncデプロイを記録する">
+    適用前にCollectorのYAMLを検証します。成功したArgo CD同期ごとにLogBrewへ
+    リリースを記録するには、`artifact`キー（`LOGBREW_ARTIFACT_KEY`）とワークロードが
+    実行時に送信する同一の`--release`、`--environment`、`--service`を使って
+    `logbrew deploy`を実行する`PostSync`フックJobを追加します。詳細は
+    [リリース](/ja/concepts/releases)を参照してください。
+
+    <CodeGroup>
+
+    ```bash rollout-otel.sh
+    otelcol-contrib validate --config=/etc/otelcol-contrib/otel-argocd-metrics.yaml
+    kubectl -n observability apply -f otel-argocd-configmap.yaml
+    kubectl -n observability rollout restart deployment/otel-collector
+    kubectl -n observability rollout status deployment/otel-collector
+    ```
+
+    ```yaml postsync-logbrew-deploy.yaml
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      generateName: logbrew-deploy-
+      annotations:
+        argocd.argoproj.io/hook: PostSync
+        argocd.argoproj.io/hook-delete-policy: HookSucceeded
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: record-deploy
+              image: node:22-alpine
+              env:
+                - name: LOGBREW_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: logbrew-artifact-key
+                      key: token
+                - name: LOGBREW_PROJECT_ID
+                  value: "<project_id>"
+                - name: RELEASE_VERSION
+                  value: "checkout@1.2.3"
+                - name: GIT_COMMIT_SHA
+                  value: "<commit_sha>"
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  npm install -g logbrew-cli@0.1.102
+                  logbrew deploy "argocd-${GIT_COMMIT_SHA}" \
+                    --project "${LOGBREW_PROJECT_ID}" \
+                    --release "${RELEASE_VERSION}" \
+                    --environment production \
+                    --service checkout-api \
+                    --status succeeded \
+                    --started-at "${NOW}" \
+                    --finished-at "${NOW}" \
+                    --commit-sha "${GIT_COMMIT_SHA}" \
+                    --json
+    ```
+
+    </CodeGroup>
+
+    **チェックポイント:** `otelcol-contrib validate`が`0`で終了し、Collectorの
+    DeploymentログにHTTP `401`、`404`、`413`、`415`エラーなしで
+    `Everything is ready`が出力され、`PostSync` Jobの成功時にリリース記録が作成されます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLIとMCPでArgo CDテレメトリを確認する</h2>
+
+<Steps>
+  <Step title="CLIでArgo CDメトリクスとリリース健全性を確認する">
+    15秒のスクレイプ周期を1回待ってから、[LogBrew CLI](/ja/guides/cli)（`v0.1.102`）で
+    プロジェクト状態、Argo CDメトリクス、GitOpsリリース比較を読み取ります。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service argocd-gitops --since 15m --json
+    logbrew explain metric argocd_app_sync_total --project "$LOGBREW_PROJECT_ID" --since 1h --json
+    logbrew explain release "checkout@1.2.3" --project "$LOGBREW_PROJECT_ID" \
+      --environment production --service checkout-api --json
+    ```
+
+    **チェックポイント:** `logbrew doctor`が7項目すべてに合格し、
+    `logbrew read metrics`が`argocd-gitops`サービス配下に`argocd_app_info`、
+    `argocd_app_sync_total`、`argocd_app_reconcile.count`、`argocd_git_request_total`を
+    一覧表示し、2回以上の同期記録後に`logbrew explain release`が比較結果を表示します。
+  </Step>
+
+  <Step title="MCPで同期失敗とドリフトを診断する">
+    任意のAIコーディングエージェントを`https://logbrew.co/mcp`に接続すると、
+    `metrics_list`、`metrics_series`、`releases_list`、`logs_list`、
+    `issues_investigate`を含む全40個のホスト型MCPツール（読み取り28、書き込み9、
+    破壊的操作3）を利用できます。
+
+    ```text
+    In my production LogBrew project, check argocd-gitops metrics from the last 60 minutes for applications with sync_status OutOfSync or health_status Degraded, spikes in argocd_app_sync_total with phase Failed, or rising argocd_app_reconcile.sum. Correlate affected services with recent releases and open issues. Do not change code yet.
+    ```
+
+    OAuth設定と読み取り専用URLの指定は[AIエージェントをMCPで接続](/ja/guides/mcp)を
+    確認してください。同期失敗の急増や`Degraded`状態への遷移をSlack、Discord、Teams、
+    メール、Webhookへ通知するには[アラート](/ja/guides/alerting)を設定します。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| ポート`8082`、`8083`、`8084`への接続が拒否される | Argo CDが別の名前空間にあるか、`NetworkPolicy`が`observability`からの通信を遮断しています。 | ServiceのDNS名をArgo CDの名前空間に合わせ、Collector PodからTCPポート`8082`、`8083`、`8084`への通信を許可します。 |
+| `argocd_app_reconcile_bucket`のクエリ結果が空になる | LogBrewはPrometheusヒストグラムを生の`_bucket`系列ではなく累積`.count`と`.sum`系列として保存します。 | 代わりに`argocd_app_reconcile.count`と`argocd_app_reconcile.sum`をクエリします。 |
+| CollectorがHTTP `401`または`404`を記録する | 取り込みキーが未設定または`read`キーであるか、`endpoint`に`/v1/metrics`や`/v1/traces`が含まれています。 | `server`、`sdk`、または`cli`の取り込みキー（`lbw_ingest_...`）を設定し、`endpoint: https://api.logbrew.co`をパスなしで指定します。 |
+| CollectorがHTTP `413`または`415`を記録する | メトリクスバッチが解凍後4 MiBまたは16,384ポイントを超えたか、`zstd`を使用しています。 | `compression: gzip`を維持し、`metric_relabel_configs`を主要な`argocd_*`系列に絞り、`sending_queue.batch.max_size`を下げます。 |
+| `PostSync` JobがHTTP `401`または`403`で失敗する | `LOGBREW_TOKEN`に`artifact`キーではなく`server`、`sdk`、または`read`キーが入っています。 | `--kind artifact`でプロジェクトキーを作成し、`logbrew-artifact-key`に保存して同期フックを再実行します。 |
+| 大規模ロールアウト時にリコンサイル遅延が上昇する | コントローラのワーカーキューが詰まり、`argocd_kubectl_exec_pending`が増加しています。 | LogBrewで`argocd_git_request_total`と`argocd_kubectl_exec_pending`を確認し、コントローラの状態・操作プロセッサ数を調整します。 |
+
+関連ドキュメント: [Kubernetes](/ja/guides/kubernetes)、
+[kube-state-metrics](/ja/guides/kube-state-metrics)、
+[Cilium と Hubble](/ja/guides/cilium)、
+[Prometheus メトリクス](/ja/guides/prometheus-metrics)、
+[OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、
+[GitHub Action](/ja/guides/github-action)、
+[GitLab CI](/ja/guides/gitlab-ci)、
+[リリース](/ja/concepts/releases)、
+[アラート](/ja/guides/alerting)、
+[安全なキャプチャ](/ja/guides/safe-capture)、
+[セットアップの確認](/ja/guides/verify-setup)、
+[CLI を使う](/ja/guides/cli)、
+[AIエージェントをMCPで接続](/ja/guides/mcp)。
+
+logbrew.co の関連ガイド: [OpenTelemetry Collector ガイド](https://logbrew.co/en/guides/otel-collector)、
+[モニタリングツールの比較](https://logbrew.co/en/guides/monitoring-comparison)、
+[LogBrew と Datadog の料金比較](https://logbrew.co/en/alternatives/datadog-pricing)、
+[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>

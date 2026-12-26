@@ -1,0 +1,333 @@
+---
+title: "使用 LogBrew 监控 Argo CD GitOps 可观测性"
+sidebarTitle: "Argo CD"
+description: "通过 OpenTelemetry Collector 抓取 Argo CD 同步状态、协调延迟、repo-server 指标并以 OTLP/HTTP 发送至 LogBrew，结合 PostSync 发布标记、CLI 与托管 MCP 快速排查 GitOps 回退与集群问题。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度且无需绑定银行卡。
+
+Argo CD 持续将 Git 中的声明式 Kubernetes 清单与实时集群状态保持一致。其核心组件默认暴露 Prometheus `/metrics` 端点：端口 `8082` 的 `argocd-metrics` 跟踪应用同步状态、健康状况与协调延迟；端口 `8083` 的 `argocd-server-metrics` 统计 API 与 gRPC 流量；端口 `8084` 的 `argocd-repo-server` 统计 Git 拉取与清单生成调用。使用 `--otlp-address` 启动 Argo CD 组件时，还会导出 OTLP 链路追踪数据。
+
+本指南使用 [OpenTelemetry Collector Contrib](/zh-Hans/guides/opentelemetry-collector)（`0.167.0`）抓取上述三个 Argo CD Prometheus 服务，将 `gzip` 压缩的 OTLP/HTTP 指标与链路批次发送到 LogBrew（`https://api.logbrew.co`），并可选通过 Argo CD `PostSync` 钩子记录 GitOps 同步发布标记。数据接入后，同步失败与协调变慢会与集群日志、链路和版本并列展示，工程师和 AI 编程代理可通过 [LogBrew CLI](/zh-Hans/reference/cli) 或位于 `https://logbrew.co/mcp` 的托管 [LogBrew MCP 服务器](/zh-Hans/guides/mcp) 排查回退。
+
+| Argo CD 信号 | LogBrew 类型 | 含义 |
+| --- | --- | --- |
+| `argocd_app_info` | Gauge 指标 | 按 `name`、`dest_namespace` 与 `project` 展示应用同步状态（`sync_status`）和健康状态（`health_status`） |
+| `argocd_app_sync_total` | Counter 指标 | 按 `phase`（`Succeeded`、`Failed` 或 `Error`）标记的应用累计同步次数 |
+| `argocd_app_reconcile` | 直方图（`.count`、`.sum`） | 控制器协调循环耗时（秒），用于发现缓慢的清单差异计算 |
+| `argocd_git_request_total` | Counter 指标 | `argocd-repo-server` 按 `request_type` 分组的 Git fetch 与 `ls-remote` 调用次数 |
+| `argocd_kubectl_exec_pending` | Gauge 指标 | 大规模同步波次期间等待控制器工作线程的排队 `kubectl` 操作数 |
+| `PostSync` `logbrew deploy` | 发布记录 | 与已同步 Git 修订关联的部署边界，便于 `logbrew explain release` 对比错误率 |
+
+- **控制指标基数上限：** 使用 `metric_relabel_configs` 将抓取范围过滤为核心 `argocd_*` 与 `grpc_server_*` 序列，避免 Go 运行时和进程内部噪声占用配额。
+- **将同步指标与发布标记关联：** 在 Argo CD `PostSync` 钩子中使用 `artifact` 密钥运行 `logbrew deploy`，让每次 GitOps 发布都与同一项目中的 Pod 错误和链路延迟对齐。
+- **有界 OTLP/HTTP 导出：** 在每条 Collector 管道首位放置 `memory_limiter`，使用 `x-logbrew-key`、`retry_on_failure` 与 `sending_queue.batch` 发送 `gzip` 批次（切勿使用 `zstd`，且单次请求解压后低于 4 MiB 且少于 16,384 个数据点）。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 确认 Argo CD 运行在 `argocd` 命名空间，并已暴露 `argocd-metrics`（`8082`）、`argocd-server-metrics`（`8083`）和 `argocd-repo-server`（`8084`）三个 Service。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 或 `cli` 密钥同样可用于 OTLP 接入，而 `read` 密钥仅可查询数据。如需记录 `PostSync` 部署标记，请另行创建 `artifact` 密钥。请参阅[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_INGEST_KEY` 与 `LOGBREW_ARTIFACT_KEY` 保存在仅用户可读的 `0600` 文件、密钥管理器或 Kubernetes `Secret` 中，切勿提交到 GitOps 仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create argocd-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/argocd-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/argocd-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>抓取 Argo CD 指标并记录同步部署</h2>
+
+验证 Argo CD 的 Prometheus 端点，配置 OpenTelemetry Collector Contrib
+`0.167.0` 向 `https://api.logbrew.co` 发送 OTLP/HTTP 批次，并按需添加
+`PostSync` 部署标记钩子。
+
+<Steps>
+  <Step title="验证 Argo CD Prometheus 端点">
+    将 `argocd-metrics` Service 的 `8082` 端口转发到本地，确认 `/metrics`
+    暴露了 `argocd_app_info` 和 `argocd_app_sync_total`：
+
+    ```bash
+    kubectl -n argocd port-forward svc/argocd-metrics 8082:8082 &
+    PF_PID=$!
+    sleep 2
+    curl -fsS http://127.0.0.1:8082/metrics \
+      | grep -E "^argocd_(app_info|app_sync_total|app_reconcile_count)" \
+      | head -n 12
+    kill "$PF_PID"
+    ```
+
+    **检查点：** `curl` 以状态码 `0` 退出，并输出带有托管应用 `sync_status`
+    和 `health_status` 标签的 `argocd_app_info` 序列。
+  </Step>
+
+  <Step title="使用 OpenTelemetry Collector 抓取 Argo CD 指标与链路">
+    在 OpenTelemetry Collector Contrib `0.167.0` 中配置针对三个 Argo CD 指标
+    Service 的 `prometheus` 接收器与 `otlp_http/logbrew` 导出器。保持
+    `endpoint` 为 `https://api.logbrew.co`（不带 `/v1/metrics` 或
+    `/v1/traces` 后缀），并使用 `sending_queue.batch` 替代已弃用的独立
+    `batch` 处理器。如果同时在 Argo CD 上启用 `--otlp-address` 转发控制器和
+    API 服务器链路，请使用第二份配置。
+
+    <CodeGroup>
+
+    ```yaml otel-argocd-metrics.yaml
+    receivers:
+      prometheus/argocd:
+        config:
+          scrape_configs:
+            - job_name: argocd-metrics
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets:
+                    - argocd-metrics.argocd.svc.cluster.local:8082
+                    - argocd-server-metrics.argocd.svc.cluster.local:8083
+                    - argocd-repo-server.argocd.svc.cluster.local:8084
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(argocd_(app_info|app_sync_total|app_reconcile.*|app_k8s_request_total|git_request_total|git_request_duration_seconds.*|kubectl_exec_pending)|grpc_server_handled_total)"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/argocd:
+        attributes:
+          - { key: service.name, value: argocd-gitops, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/argocd]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```yaml otel-argocd-metrics-and-traces.yaml
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+      prometheus/argocd:
+        config:
+          scrape_configs:
+            - job_name: argocd-metrics
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              static_configs:
+                - targets:
+                    - argocd-metrics.argocd.svc.cluster.local:8082
+                    - argocd-server-metrics.argocd.svc.cluster.local:8083
+                    - argocd-repo-server.argocd.svc.cluster.local:8084
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "(argocd_(app_info|app_sync_total|app_reconcile.*|git_request_total|kubectl_exec_pending)|grpc_server_handled_total)"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/argocd:
+        attributes:
+          - { key: service.name, value: argocd-gitops, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/argocd]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resource/argocd]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="校验 Collector 并记录 PostSync 部署">
+    发布前先校验 Collector YAML 配置。若要将每次成功的 Argo CD 同步记录为
+    LogBrew 发布，请添加一个 `PostSync` 钩子 Job，使用 `artifact` 密钥
+    （`LOGBREW_ARTIFACT_KEY`）以及与工作负载运行时一致的 `--release`、
+    `--environment` 和 `--service` 参数执行 `logbrew deploy`。请参阅
+    [版本发布](/zh-Hans/concepts/releases)。
+
+    <CodeGroup>
+
+    ```bash rollout-otel.sh
+    otelcol-contrib validate --config=/etc/otelcol-contrib/otel-argocd-metrics.yaml
+    kubectl -n observability apply -f otel-argocd-configmap.yaml
+    kubectl -n observability rollout restart deployment/otel-collector
+    kubectl -n observability rollout status deployment/otel-collector
+    ```
+
+    ```yaml postsync-logbrew-deploy.yaml
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      generateName: logbrew-deploy-
+      annotations:
+        argocd.argoproj.io/hook: PostSync
+        argocd.argoproj.io/hook-delete-policy: HookSucceeded
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: record-deploy
+              image: node:22-alpine
+              env:
+                - name: LOGBREW_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: logbrew-artifact-key
+                      key: token
+                - name: LOGBREW_PROJECT_ID
+                  value: "<project_id>"
+                - name: RELEASE_VERSION
+                  value: "checkout@1.2.3"
+                - name: GIT_COMMIT_SHA
+                  value: "<commit_sha>"
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  npm install -g logbrew-cli@0.1.102
+                  logbrew deploy "argocd-${GIT_COMMIT_SHA}" \
+                    --project "${LOGBREW_PROJECT_ID}" \
+                    --release "${RELEASE_VERSION}" \
+                    --environment production \
+                    --service checkout-api \
+                    --status succeeded \
+                    --started-at "${NOW}" \
+                    --finished-at "${NOW}" \
+                    --commit-sha "${GIT_COMMIT_SHA}" \
+                    --json
+    ```
+
+    </CodeGroup>
+
+    **检查点：** `otelcol-contrib validate` 返回 `0`，Collector Deployment 日志
+    输出 `Everything is ready` 且无 HTTP `401`、`404`、`413` 或 `415` 错误，
+    且 `PostSync` Job 成功后会生成发布记录。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 验证 Argo CD 遥测数据</h2>
+
+<Steps>
+  <Step title="通过 CLI 查看 Argo CD 指标与发布健康度">
+    等待一个 15 秒抓取周期后，使用 [LogBrew CLI](/zh-Hans/guides/cli)
+    （`v0.1.102`）检查项目就绪状态、Argo CD 指标和 GitOps 发布对比：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service argocd-gitops --since 15m --json
+    logbrew explain metric argocd_app_sync_total --project "$LOGBREW_PROJECT_ID" --since 1h --json
+    logbrew explain release "checkout@1.2.3" --project "$LOGBREW_PROJECT_ID" \
+      --environment production --service checkout-api --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部七项检查，`logbrew read metrics`
+    在 `argocd-gitops` 服务下显示 `argocd_app_info`、`argocd_app_sync_total`、
+    `argocd_app_reconcile.count` 与 `argocd_git_request_total`，且记录两次同步
+    后 `logbrew explain release` 会展示部署对比结果。
+  </Step>
+
+  <Step title="通过 MCP 诊断同步失败与配置漂移">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp`，即可调用全部 40 个托管
+    MCP 工具（28 个只读、9 个写入、3 个破坏性操作），包括 `metrics_list`、
+    `metrics_series`、`releases_list`、`logs_list` 和 `issues_investigate`：
+
+    ```text
+    In my production LogBrew project, check argocd-gitops metrics from the last 60 minutes for applications with sync_status OutOfSync or health_status Degraded, spikes in argocd_app_sync_total with phase Failed, or rising argocd_app_reconcile.sum. Correlate affected services with recent releases and open issues. Do not change code yet.
+    ```
+
+    OAuth 设置与只读 URL 范围请查看[使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+    如需在同步失败飙升或应用变为 `Degraded` 时通过 Slack、Discord、Teams、邮件
+    或 Webhook 通知团队，请配置[告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 端口 `8082`、`8083` 或 `8084` 拒绝连接 | Argo CD 运行在其他命名空间，或 `NetworkPolicy` 阻止了来自 `observability` 的流量。 | 更新 Service DNS 名称以匹配你的 Argo CD 命名空间，并放行 Collector Pod 访问 TCP 端口 `8082`、`8083` 和 `8084`。 |
+| 查询 `argocd_app_reconcile_bucket` 无数据点 | LogBrew 将 Prometheus 直方图存储为累计 `.count` 与 `.sum` 序列，而不是原始 `_bucket` 序列。 | 改为查询 `argocd_app_reconcile.count` 和 `argocd_app_reconcile.sum`。 |
+| Collector 日志出现 HTTP `401` 或 `404` | 接入密钥缺失或误用 `read` 密钥，或者 `endpoint` 包含 `/v1/metrics` 或 `/v1/traces`。 | 导出有效的 `server`、`sdk` 或 `cli` 接入密钥（`lbw_ingest_...`），并将 `endpoint: https://api.logbrew.co` 设为不含路径后缀的地址。 |
+| Collector 日志出现 HTTP `413` 或 `415` | 指标批次解压后超过 4 MiB 或 16,384 个数据点，或使用了 `zstd` 压缩。 | 保持 `compression: gzip`，将 `metric_relabel_configs` 限制在核心 `argocd_*` 序列，并调低 `sending_queue.batch.max_size`。 |
+| `PostSync` Job 返回 HTTP `401` 或 `403` | `LOGBREW_TOKEN` 中存放的是 `server`、`sdk` 或 `read` 密钥，而非 `artifact` 密钥。 | 使用 `--kind artifact` 创建项目密钥，存入 `logbrew-artifact-key` 后重新运行同步钩子。 |
+| 大规模发布时协调延迟攀升 | 控制器工作队列积压导致 `argocd_kubectl_exec_pending` 上升。 | 在 LogBrew 中检查 `argocd_git_request_total` 和 `argocd_kubectl_exec_pending`，然后调优控制器状态与操作处理器数量。 |
+
+相关文档：[Kubernetes](/zh-Hans/guides/kubernetes)、
+[kube-state-metrics](/zh-Hans/guides/kube-state-metrics)、
+[Cilium 与 Hubble](/zh-Hans/guides/cilium)、
+[Prometheus 指标](/zh-Hans/guides/prometheus-metrics)、
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[GitHub Action](/zh-Hans/guides/github-action)、
+[GitLab CI](/zh-Hans/guides/gitlab-ci)、
+[版本发布](/zh-Hans/concepts/releases)、
+[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 和
+[使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[监控工具对比](https://logbrew.co/en/guides/monitoring-comparison)、
+[LogBrew 与 Datadog 价格对比](https://logbrew.co/en/alternatives/datadog-pricing)
+以及 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
