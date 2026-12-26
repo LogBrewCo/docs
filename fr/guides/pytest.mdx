@@ -1,0 +1,348 @@
+---
+title: "Logs et traces de tests CI pytest et unittest"
+sidebarTitle: "pytest"
+description: "Capturez les échecs CI pytest et unittest, durées de fixtures et traces instables avec logbrew-sdk et OTLP, puis triez via CLI et MCP."
+---
+
+<section>
+
+LogBrew est une plateforme d'observabilité pour les développeurs et les agents de code, avec une offre gratuite généreuse sans carte bancaire.
+
+Les équipes Python utilisent `pytest` (`9.2.0`) et le module standard `unittest` pour tester leurs API, pipelines de données et routes FastAPI en CI. Lorsqu'un test échoue uniquement en CI ou qu'une fixture ralentit après une mise à jour, la sortie console disparaît dans des journaux éphémères et masque le commit à l'origine de la régression. Ce guide ajoute un hook léger `conftest.py` basé sur `logbrew-sdk` (`0.1.38`), un exemple `unittest` et la configuration OpenTelemetry OTLP/HTTP pour envoyer des spans corrélés, des métriques de durée par phase, des logs d'échec et des problèmes groupés vers LogBrew.
+
+| Signal de test | Modèle recommandé | Destination LogBrew | Ce qui est capturé |
+| --- | --- | --- | --- |
+| Logs d'échec et assertions | `pytest_runtest_makereport` avec `LogBrewLoggingHandler` | `logs` et `issues` | `nodeid` en échec, phase (`setup`, `call`, `teardown`), `commit_sha` et résumé d'échec borné |
+| Traces de session et de phases | `client.span()` par session et par test | `traces` | Cascade complète de la suite reliant les fixtures lentes aux tests en échec |
+| Durées des fixtures et tests | `client.metric()` (`pytest.phase.duration_ms`) | `metrics` | Régressions des temps d'initialisation des fixtures de session, de module ou de fonction |
+| `unittest` standard et OTLP CI | `unittest.TextTestResult` personnalisé ou export OTLP/HTTP | `logs`, `traces` et `metrics` | Échecs `unittest.TestCase`, écarts `MagicMock` et spans CI OpenTelemetry |
+
+- **Corrélez chaque exécution CI sous une seule trace :** ajoutez `GITHUB_SHA`, `GITHUB_RUN_ID` et `nodeid` pour distinguer un test instable qui réussit à la relance d'une régression déterministe liée à un commit.
+- **Mesurez séparément `setup`, `call` et `teardown` :** suivre chaque phase identifie les fixtures lentes de base de données ou de conteneur avant que la durée de la suite ne dérive.
+- **Gardez les secrets hors des logs d'échec :** tronquez `longrepr`, exécutez la CI sans `--showlocals` et vérifiez les lots sérialisés en local avec `RecordingTransport.always_accept()` et `client.preview_json()`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Avant de commencer</h2>
+
+- Utilisez Python 3.10 ou plus récent avec `pytest` (`9.2.0`) ou le module standard `unittest`.
+- Créez un projet et une clé d'ingestion `server` (`lbw_ingest_...`) avec la [CLI LogBrew](/fr/guides/cli) (`v0.1.102`). Une clé `sdk` fonctionne aussi pour l'ingestion SDK, tandis qu'une clé `read` ne permet que la lecture de télémétrie. Voir [Types de clés de projet](/fr/guides/verify-setup#project-key-kinds).
+- Stockez `LOGBREW_SERVER_API_KEY` dans un fichier `0600` appartenant à l'utilisateur ou dans un gestionnaire de secrets CI. Ne versionnez jamais de clés d'ingestion.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-pytest --kind server --runtime python --environment ci \
+  --ingest-key-file "$HOME/.logbrew/orders-pytest.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-pytest.server")"
+export LOGBREW_SERVICE_NAME="orders-pytest"
+export LOGBREW_ENVIRONMENT="ci"
+export LOGBREW_RELEASE="orders-api@${GITHUB_SHA:-local}"
+```
+
+Si vous omettez `api_key` dans `LogBrewClient.create(...)`, `logbrew-sdk` lit automatiquement `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT` et `LOGBREW_RELEASE`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Capturer les échecs pytest, durées de fixtures et traces</h2>
+
+Ajoutez un plugin `conftest.py` pour enregistrer les durées par phase et les échecs des fonctions `pytest` ainsi que des classes `unittest.TestCase` exécutées par `pytest`. Créez le client dans `pytest_configure` afin que chaque worker parallèle (`pytest-xdist`) dispose de son propre client.
+
+<Steps>
+  <Step title="Installer les paquets">
+    ```bash
+    python3 -m pip install "pytest>=9.2.0" "logbrew-sdk>=0.1.38"
+    ```
+
+    Pour les tests de routes FastAPI, installez aussi `logbrew-fastapi` (`0.1.22`) et `httpx`. Les équipes qui exportent directement via OpenTelemetry OTLP/HTTP peuvent installer `opentelemetry-exporter-otlp-proto-http` avec leur SDK OpenTelemetry.
+  </Step>
+
+  <Step title="Ajouter le plugin conftest.py et le câblage unittest ou OTLP">
+    Enregistrez `conftest.py` à la racine de votre suite de tests. Le plugin ouvre un `LogBrewClient` lorsque `LOGBREW_SERVER_API_KEY` est défini, journalise `pytest.test.failed` en cas d'échec, enregistre les métriques `pytest.phase.duration_ms` et les spans enfants, puis vide la file dans `pytest_sessionfinish`.
+
+    <CodeGroup>
+
+    ```python conftest.py
+    from __future__ import annotations
+
+    import logging
+    import os
+    import re
+    import uuid
+    from datetime import datetime, timezone
+
+    import pytest
+    from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler
+
+    SECRET_LINE = re.compile(r"(?i)(authorization|api[_-]?key|password|secret|token)\s*[:=].*")
+
+    _client: LogBrewClient | None = None
+    _logger = logging.getLogger("pytest.ci")
+    _trace_id = uuid.uuid4().hex
+    _root_span_id = uuid.uuid4().hex[:16]
+    _session_failed = 0
+    _session_duration_ms = 0.0
+
+
+    def _sanitize_summary(raw: str) -> str:
+        lines = [
+            "[redacted]" if SECRET_LINE.search(line) else line
+            for line in raw.splitlines()[:12]
+        ]
+        return "\n".join(lines)[:400]
+
+
+    def pytest_configure(config: pytest.Config) -> None:
+        global _client
+        api_key = os.environ.get("LOGBREW_SERVER_API_KEY", "").strip()
+        if not api_key:
+            return
+        _client = LogBrewClient.create(api_key=api_key, transport=HttpTransport())
+        _logger.setLevel(logging.INFO)
+        _logger.propagate = False
+        _logger.addHandler(LogBrewLoggingHandler(_client))
+
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[object]):
+        global _session_failed, _session_duration_ms
+        outcome = yield
+        report = outcome.get_result()
+        if _client is None:
+            return
+
+        duration_ms = round(float(report.duration) * 1000.0, 2)
+        _session_duration_ms += duration_ms
+        commit_sha = os.environ.get("GITHUB_SHA", "local")
+        run_id = os.environ.get("GITHUB_RUN_ID", "local")
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        meta = {
+            "nodeid": report.nodeid,
+            "phase": report.when,
+            "outcome": report.outcome,
+            "duration_ms": duration_ms,
+            "commit_sha": commit_sha,
+            "run_id": run_id,
+        }
+
+        _client.span(
+            f"evt_span_{uuid.uuid4().hex[:12]}",
+            now,
+            {
+                "name": f"pytest {report.when} {report.nodeid}",
+                "traceId": _trace_id,
+                "spanId": uuid.uuid4().hex[:16],
+                "parentSpanId": _root_span_id,
+                "status": "error" if report.failed else "ok",
+                "durationMs": duration_ms,
+                "metadata": meta,
+            },
+        )
+        _client.metric(
+            f"evt_metric_{uuid.uuid4().hex[:12]}",
+            now,
+            {
+                "name": "pytest.phase.duration_ms",
+                "kind": "gauge",
+                "value": duration_ms,
+                "unit": "ms",
+                "temporality": "instant",
+                "metadata": meta,
+            },
+        )
+
+        if report.failed:
+            _session_failed += 1
+            summary = _sanitize_summary(str(report.longrepr))
+            _logger.error(
+                "pytest.test.failed",
+                extra={**meta, "failure_summary": summary},
+            )
+            _client.issue(
+                f"evt_issue_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "title": f"pytest {report.when} failed: {report.nodeid}",
+                    "level": "error",
+                    "message": summary,
+                    "metadata": meta,
+                },
+            )
+
+
+    def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+        global _client
+        if _client is None:
+            return
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        _client.span(
+            f"evt_span_{uuid.uuid4().hex[:12]}",
+            now,
+            {
+                "name": "pytest session",
+                "traceId": _trace_id,
+                "spanId": _root_span_id,
+                "status": "error" if _session_failed > 0 else "ok",
+                "durationMs": round(_session_duration_ms, 2),
+                "metadata": {
+                    "exitstatus": int(exitstatus),
+                    "failed_phases": _session_failed,
+                    "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+                    "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+                },
+            },
+        )
+        try:
+            _client.shutdown()
+        finally:
+            _client = None
+    ```
+
+    ```python tests/test_orders_unittest.py
+    from __future__ import annotations
+
+    import unittest
+    from unittest.mock import MagicMock
+
+    from logbrew_sdk import LogBrewClient, LogBrewLoggingHandler, RecordingTransport
+
+
+    class OrderServiceTest(unittest.TestCase):
+        def test_checkout_calls_gateway_and_emits_no_secrets(self) -> None:
+            gateway = MagicMock()
+            gateway.charge.return_value = {"status": "ok", "receipt": "rcpt_101"}
+
+            transport = RecordingTransport.always_accept()
+            client = LogBrewClient.create(
+                api_key="lbw_ingest_test_placeholder",
+                transport=transport,
+                automatic_delivery=False,
+            )
+            handler = LogBrewLoggingHandler(client)
+
+            result = gateway.charge("ord_42", 1900)
+            self.assertEqual(result["status"], "ok")
+            gateway.charge.assert_called_once_with("ord_42", 1900)
+
+            preview = client.preview_json()
+            self.assertNotIn("secret", preview.lower())
+            handler.close()
+            client.shutdown()
+    ```
+
+    ```bash otlp-ci-env.sh
+    export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+    export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+    export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+    export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"
+    export OTEL_SERVICE_NAME="orders-pytest"
+    export OTEL_RESOURCE_ATTRIBUTES="service.version=orders-api@${GITHUB_SHA:-local},deployment.environment.name=ci"
+    export OTEL_BSP_SCHEDULE_DELAY="1000"
+    python3 -m pytest -v --tb=short --durations=10
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Exécuter pytest dans GitHub Actions et préserver la télémétrie d'échec">
+    Lancez `python3 -m pytest` afin que Python résolve proprement l'environnement virtuel actif et la racine du dépôt. Passez `--tb=short` pour garder les résumés d'assertion compacts et éviter d'afficher des variables locales en CI.
+
+    ```yaml .github/workflows/python-tests.yml
+    name: Python tests
+    on: [push, pull_request]
+    jobs:
+      pytest:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-python@v5
+            with:
+              python-version: "3.13"
+          - run: python3 -m pip install -r requirements-dev.txt
+          - name: Run pytest with LogBrew telemetry
+            env:
+              LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+              LOGBREW_SERVICE_NAME: orders-pytest
+              LOGBREW_ENVIRONMENT: ci
+              LOGBREW_RELEASE: orders-api@${{ github.sha }}
+            run: python3 -m pytest -v --tb=short --durations=10
+    ```
+
+    Comme `pytest_sessionfinish` s'exécute même lorsque des tests échouent, `client.shutdown()` envoie le span de session, les métriques de durée et les problèmes avant que l'étape ne se termine avec un code non nul.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Capture sûre, masquage PII et tri des tests instables</h2>
+
+Les fixtures de test chargent souvent des identifiants synthétiques, des en-têtes Bearer ou des URL de base de données. Maintenez ces valeurs hors des logs d'échec et corrélez les relances pour un tri fiable. Voir [Masquage des logs](/fr/guides/safe-capture), [Journalisation structurée](/fr/concepts/structured-logging) et [Alertes](/fr/guides/alerting).
+
+| Contrôle | Réglage ou modèle | Pourquoi c'est important |
+| --- | --- | --- |
+| Tracebacks CI compacts | Exécutez avec `--tb=short` et ne passez jamais `--showlocals` ni `-l` en CI | Empêche les frames d'assertion d'imprimer des jetons locaux, cookies ou secrets de fixture. |
+| Résumé assaini et borné | `_sanitize_summary()` limite les lignes et caractères et masque les affectations d'identifiants | Garde `failure_summary` lisible tout en bloquant les gros diffs et chaînes secrètes. |
+| Vérification locale sans réseau | `RecordingTransport.always_accept()` avec `client.preview_json()` | Vérifie dans les tests unitaires qu'aucun marqueur secret synthétique n'apparaît dans les lots sérialisés. |
+| Séparation instable et régression | Étiquetez chaque événement avec `nodeid`, `phase`, `commit_sha` et `run_id` | Distingue un test qui alterne succès et échec sur un même `commit_sha` d'une casse introduite par un nouveau commit. |
+
+- **Gardez les secrets hors des pull requests de forks :** GitHub ne transmet pas les secrets du dépôt aux pull requests externes. Quitter tôt `pytest_configure` lorsque `LOGBREW_SERVER_API_KEY` est vide permet aux PR de forks de s'exécuter sans erreur.
+- **Repérez les fixtures lentes avant d'augmenter les workers :** interrogez `pytest.phase.duration_ms` où `phase` vaut `setup` pour trouver les fixtures `scope="function"` coûteuses à déplacer vers `scope="module"` ou `scope="session"`.
+- **Exécutez les suites `unittest` via `pytest` sans réécriture :** `python3 -m pytest` découvre automatiquement les classes `unittest.TestCase`, permettant aux suites `unittest` existantes de profiter immédiatement des logs d'échec et spans de `conftest.py`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Vérifier la livraison avec CLI et MCP</h2>
+
+<Steps>
+  <Step title="Exécuter logbrew doctor et interroger la télémétrie CI">
+    Vérifiez l'état du projet, les logs d'échec, les spans et les problèmes groupés avec la [CLI LogBrew](/fr/guides/cli) (`v0.1.102`) :
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service orders-pytest --search "pytest.test.failed" --since 24h --json
+    logbrew read traces --service orders-pytest --since 24h --json
+    logbrew read issues --service orders-pytest --since 24h --json
+    ```
+
+    **Point de contrôle :** `logbrew doctor` valide les sept contrôles de préparation (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` renvoie les enregistrements `pytest.test.failed` avec `metadata.nodeid`, `metadata.phase` et `metadata.commit_sha`, et `logbrew read traces` affiche le span racine `pytest session` lié aux spans enfants des tests.
+  </Step>
+
+  <Step title="Trier les tests instables et régressions avec MCP hébergé">
+    Connectez n'importe quel agent de code à `https://logbrew.co/mcp` pour interroger les 40 outils MCP hébergés (28 en lecture, 9 en écriture, 3 destructifs), dont `logs_list`, `traces_list`, `metrics_list`, `issues_list` et `issues_investigate` :
+
+    ```text
+    In my orders-pytest LogBrew project, group pytest.test.failed logs from the last 7 days by nodeid and commit_sha, flag tests that both passed and failed on the same commit as flakes, and list the five slowest setup phases. Do not change code yet.
+    ```
+
+    Voir [Connecter un agent IA avec MCP](/fr/guides/mcp) pour la configuration OAuth et le périmètre d'URL en lecture seule.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Dépannage</h2>
+
+| Symptôme | Cause | Correctif |
+| --- | --- | --- |
+| `No module named pytest` ou `ModuleNotFoundError` en CI | Un `pytest` global a tourné hors de l'environnement virtuel ou la racine du dépôt manque dans `sys.path`. | Exécutez `python3 -m pytest` dans l'environnement virtuel activé. |
+| La sortie `print()` n'apparaît pas en local | `pytest` capture stdout par défaut pour les tests réussis. | Utilisez `python3 -m pytest -v -s` pour la sortie en direct ou consultez les logs structurés avec `logbrew read logs`. |
+| Les derniers logs d'échec disparaissent à la fin de la CI | Le processus s'est arrêté avant le vidage des événements mis en tampon par `HttpTransport`. | Appelez `_client.shutdown()` dans `pytest_sessionfinish`. |
+| `pytest-xdist` (`-n auto`) renvoie une erreur client après fork | Un `LogBrewClient` créé dans le processus contrôleur a été réutilisé dans les workers. | Initialisez `LogBrewClient.create()` dans `pytest_configure` afin que chaque worker possède son propre client. |
+| Des secrets ou en-têtes d'authentification apparaissent dans les logs | La CI a utilisé `--showlocals` ou journalisé `longrepr` sans filtrage. | Utilisez `--tb=short` sans `--showlocals` et filtrez les lignes via `_sanitize_summary()`. |
+| `401` (`ingest_key_invalid`) ou télémétrie ignorée sur les PR de forks | `LOGBREW_SERVER_API_KEY` est absent sur les PR de forks ou utilise une clé `read` au lieu de `server` ou `sdk`. | Quittez tôt `pytest_configure` si la clé est vide et stockez une clé `server` active dans les secrets CI de confiance. |
+
+Documentation associée : [Journalisation Python](/fr/guides/python-logging), [Envoyer des logs Python](/fr/guides/send-python-logs), [FastAPI](/fr/guides/fastapi), [Django](/fr/guides/django), [Journalisation Flask](/fr/guides/flask), [GitHub Action](/fr/guides/github-action), [OpenTelemetry (OTLP)](/fr/guides/opentelemetry), [Masquage des logs](/fr/guides/safe-capture), [Journalisation structurée](/fr/concepts/structured-logging), [Alertes](/fr/guides/alerting), [Vérifier votre configuration](/fr/guides/verify-setup), [Utiliser la CLI](/fr/guides/cli) et [Connecter un agent IA avec MCP](/fr/guides/mcp).
+
+Plus sur logbrew.co : [Guide de journalisation Python](https://logbrew.co/en/guides/python-logging), [Guide de journalisation FastAPI](https://logbrew.co/en/guides/fastapi-logging) et [Tarifs LogBrew](https://logbrew.co/en/pricing).
+
+</section>
