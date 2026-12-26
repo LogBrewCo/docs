@@ -1,0 +1,414 @@
+---
+title: "Pydantic 验证错误日志与模式追踪"
+sidebarTitle: "Pydantic"
+description: "使用 include_input=False 记录脱敏的 Pydantic v2 ValidationError 路径，隐藏 SecretStr 配置凭据，追踪 FastAPI 与 Pydantic AI 模式漂移并通过 CLI 或 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供充裕的免费额度且无需绑定银行卡。
+
+Python API、Webhook 任务与 AI 代理流水线依赖 Pydantic v2（`pydantic` `2.14.4`、`pydantic-settings` `2.16.4` 与 `pydantic-ai` `2.84.0`）校验请求负载、环境变量及结构化模型输出。生产环境中很快会出现两类问题：调用 `exc.errors()` 或直接序列化 `RequestValidationError` 默认包含原始 `input` 值（会把密码、令牌与个人数据直接泄露进日志），而单纯返回 `422 Unprocessable Entity` 会掩盖客户端发布或提示词改动后究竟哪个字段路径出错。本指南结合 `logbrew-fastapi`（`0.1.22`）与 `logbrew-sdk`（`0.1.38`），通过 `include_input=False`、`SecretStr` 配置脱敏、归一化 `loc` 路径和 `schema_version` 漂移标签，让每次校验失败都携带活动追踪 ID 进入 LogBrew 且不记录任何原始输入。
+
+| Pydantic 边界 | 推荐模式 | 目标位置 | 捕获内容 |
+| --- | --- | --- | --- |
+| FastAPI HTTP 请求负载 | 结合 `init_logbrew()` 与 `logbrew.logging_handler` 的自定义 `RequestValidationError` 处理器 | `logs`, `traces` | 归一化字段路径、Pydantic 错误类型、命中路由、`schema_version` 与活动 `trace_id` |
+| Webhook 与 Pydantic AI 输出 | 调用 `exc.errors(include_input=False, include_url=False)` 的 `model_validate()` 辅助函数 | `logs`, `traces` | 上游 Webhook 契约变化、LLM 结构化输出重试激增与模式版本漂移 |
+| `pydantic-settings` 启动配置 | 结合 `SecretStr` 与 `create_issue_attributes_from_exception()` 的 `BaseSettings` | `logs`, `issues` | 启动时缺失或格式错误的环境变量，且不打印任何凭据 |
+| CI 零敏感信息验证 | 搭配 `RecordingTransport.always_accept()` 与 `client.preview_json()` 的 `LogBrewClient.create(..., automatic_delivery=False)` | 本地测试 | 证明合成敏感标记绝不会出现在待发送的校验日志批次中 |
+
+- **对每个 `ValidationError` 传入 `include_input=False`：** `exc.errors(include_input=False, include_url=False)` 会移除被拒绝的用户输入与文档链接，仅保留 `loc`、`type` 与静态 `msg`。
+- **归一化数值 `loc` 段：** 将 `("body", "items", 14, "qty")` 转为 `body.items.*.qty`，让数组负载上的模式漂移查询清晰聚合。
+- **使用 `SecretStr` 保护配置凭据：** `BaseSettings` 会在 `repr()` 和日志中屏蔽 `SecretStr` 字段，防止启动校验失败时泄露 API 密钥或数据库 URL。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- `pydantic` `2.14.4` 与 `logbrew-sdk` `0.1.38` 需使用 Python `3.10` 或更高版本（`fastapi` `0.168.5`、`pydantic-settings` `2.16.4` 与 `pydantic-ai` `2.84.0` 需 Python `3.11` 或更高版本）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目与 `server` 接入密钥，并保存到仅所有者可读的文件中。参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 保存在密钥管理器或本地 `0600` 文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create checkout-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/checkout-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/checkout-api.server")"
+export LOGBREW_SERVICE_NAME="checkout-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="checkout-api@1.0.0"
+```
+
+安装 Pydantic v2、`pydantic-settings` 与 LogBrew 套件；如需校验结构化 LLM 输出，请一并安装 `pydantic-ai`：
+
+```bash
+python3 -m pip install "pydantic>=2.14.4" "pydantic-settings>=2.16.4" "logbrew-sdk>=0.1.38"
+python3 -m pip install "logbrew-fastapi>=0.1.22" "uvicorn[standard]>=0.58.0"
+python3 -m pip install "pydantic-ai>=2.84.0"
+```
+
+在 `LogBrewClient.create(...)` 或 `init_logbrew(...)` 中省略 `api_key` 时，SDK 会自动读取 `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT` 与 `LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>在不泄露 PII 的前提下记录 FastAPI RequestValidationError</h2>
+
+FastAPI 会将 Pydantic 校验失败转换为 `RequestValidationError` 并返回 `422`，不会触发 `5xx` 异常处理器。请在 `init_logbrew()` 之后注册自定义 `RequestValidationError` 处理器，使每次 `422` 响应都在移除原始输入的同时，将归一化字段路径和错误类型记录到当前请求追踪中。
+
+<Steps>
+  <Step title="编写无 PII 归一化辅助函数并接入 FastAPI">
+    将通用脱敏逻辑保存为 `pydantic_observability.py`，将 FastAPI 应用保存为 `fastapi_pydantic.py`。在 Pydantic v2 中，`str | None` 允许传入 `None`，但在显式赋值 `= None` 之前字段仍为必填。
+
+    <CodeGroup>
+
+    ```python pydantic_observability.py
+    from collections.abc import Iterable, Mapping
+    import logging
+    from pydantic import BaseModel, ValidationError
+    from logbrew_sdk import get_active_logbrew_trace
+
+    def normalize_loc(loc: Iterable[object]) -> str:
+        parts = ["*" if isinstance(p, int) else str(p) for p in loc]
+        return ".".join(parts) or "root"
+
+    def summarize_error_items(errors: Iterable[Mapping[str, object]]) -> dict[str, object]:
+        items = list(errors)
+        paths = list(dict.fromkeys(normalize_loc(e.get("loc", ())) for e in items))[:5]
+        types = list(dict.fromkeys(str(e.get("type", "value_error")) for e in items))[:5]
+        return {
+            "issue_count": len(items), "first_path": paths[0] if paths else "root",
+            "first_type": types[0] if types else "value_error",
+            "paths": ",".join(paths), "types": ",".join(types),
+        }
+
+    def sanitize_validation_error(exc: ValidationError) -> dict[str, object]:
+        return summarize_error_items(exc.errors(include_input=False, include_url=False))
+
+    def validate_with_logbrew(model: type[BaseModel], payload: object, *, schema_name: str, schema_version: str, source: str, logger: logging.Logger):
+        try:
+            return model.model_validate(payload)
+        except ValidationError as exc:
+            trace = get_active_logbrew_trace()
+            logger.warning("validation.pydantic_failed", extra={
+                "schema": schema_name, "schema_version": schema_version, "source": source,
+                **sanitize_validation_error(exc), "trace_id": trace.trace_id if trace else None,
+            })
+            return None
+    ```
+
+    ```python fastapi_pydantic.py
+    import logging
+    from typing import Annotated, Literal
+    from fastapi import FastAPI, Request
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
+    from logbrew_fastapi import get_active_logbrew_trace, init_logbrew
+    from pydantic import BaseModel, Field
+    from pydantic_observability import normalize_loc, summarize_error_items
+
+    app = FastAPI()
+    logbrew = init_logbrew(
+        app,
+        service_name="checkout-api",
+        capture_request_metrics=True,
+    )
+
+    logger = logging.getLogger("checkout-api.validation")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(logbrew.logging_handler)
+
+
+    class LineItem(BaseModel):
+        sku: Annotated[str, Field(min_length=1, max_length=64)]
+        qty: Annotated[int, Field(ge=1, le=500)]
+
+
+    class CreateSubscription(BaseModel):
+        plan: Literal["free", "pro"]
+        seats: Annotated[int, Field(ge=1, le=500)]
+        items: Annotated[list[LineItem], Field(min_length=1)]
+        coupon_code: str | None = None
+
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        # Read only normalized loc and type from exc.errors(), never raw input
+        raw_errors = exc.errors()
+        summary = summarize_error_items(raw_errors)
+        safe_detail = [
+            {"loc": normalize_loc(err.get("loc", ())), "type": str(err.get("type", "value_error"))}
+            for err in raw_errors[:10]
+        ]
+        trace = get_active_logbrew_trace()
+        route = request.scope.get("route")
+        route_template = getattr(route, "path", request.url.path)
+        logger.warning(
+            "validation.pydantic_failed",
+            extra={
+                "schema": "CreateSubscription",
+                "schema_version": "v1",
+                "source": "fastapi",
+                "route": route_template,
+                **summary,
+                "trace_id": trace.trace_id if trace else None,
+            },
+        )
+        return JSONResponse(status_code=422, content={"error": "validation_failed", "detail": safe_detail})
+
+
+    @app.post("/subscriptions")
+    async def create_subscription(payload: CreateSubscription) -> dict[str, object]:
+        return {"ok": True, "plan": payload.plan, "seats": payload.seats}
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="启动 FastAPI 并发送一条无效请求负载">
+    启动 [Uvicorn](/zh-Hans/guides/uvicorn) 并提交格式错误的请求，让 FastAPI 输出关联到 HTTP 追踪的结构化告警日志：
+
+    ```bash
+    uvicorn fastapi_pydantic:app --port 8000
+    curl -s -X POST http://127.0.0.1:8000/subscriptions \
+      -H "Content-Type: application/json" \
+      -d '{"plan":"enterprise","seats":0,"items":[{"sku":"sku_1","qty":-2}]}'
+    ```
+
+    **检查点：** 接口返回 `422` 且 `detail` 列出 `body.plan`、`body.seats` 与 `body.items.*.qty`；LogBrew 记录 `validation.pydantic_failed`，其中 `issue_count: 3`、不含任何原始请求值，且 `trace_id` 与 `POST /subscriptions` 请求 span 一致。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>在 pydantic-settings 中隐藏 SecretStr 并捕获启动失败</h2>
+
+当 `BaseSettings` 在进程启动阶段校验失败时，未受保护的 `ValidationError` 可能打印环境变量值，或在缓冲遥测刷新前直接退出。用 `SecretStr` 包裹密钥，通过 `sanitize_validation_error()` 记录脱敏字段路径，使用 `create_issue_attributes_from_exception()` 上报 `pydantic.settings` 问题，并在 `finally` 中调用 `lb_client.shutdown()`：
+
+<CodeGroup>
+
+```bash Run settings check
+python3 settings.py
+```
+
+```python settings.py
+from datetime import datetime, timezone
+import logging
+from uuid import uuid4
+from pydantic import Field, SecretStr, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler, create_issue_attributes_from_exception
+from pydantic_observability import sanitize_validation_error
+
+logger = logging.getLogger("checkout-api.settings")
+logger.setLevel(logging.INFO)
+
+class AppSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    service_name: str = "checkout-api"
+    database_url: SecretStr
+    logbrew_server_api_key: SecretStr
+    pool_size: int = Field(default=10, ge=1, le=100)
+
+def load_settings(lb_client: LogBrewClient) -> AppSettings:
+    logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+    try:
+        return AppSettings()
+    except ValidationError as exc:
+        summary = sanitize_validation_error(exc)
+        logger.error("validation.pydantic_settings_failed", extra={"schema": "AppSettings", **summary})
+        ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        attrs = create_issue_attributes_from_exception(exc, mechanism="pydantic.settings", metadata={"schema": "AppSettings", **summary})
+        lb_client.issue(f"evt_pydantic_settings_{uuid4().hex}", ts, attrs)
+        raise
+
+if __name__ == "__main__":
+    client = LogBrewClient.create(transport=HttpTransport())
+    try:
+        load_settings(client)
+    finally:
+        client.shutdown()
+```
+
+</CodeGroup>
+
+| 隐私控制 | 配置或模式 | 作用 |
+| --- | --- | --- |
+| 移除被拒输入值 | `exc.errors(include_input=False, include_url=False)` | 阻止密码、邮箱、令牌和支付字段进入结构化日志。 |
+| 屏蔽环境变量密钥 | 在 `BaseSettings` 字段上使用 `SecretStr` | 防止 `repr()` 与启动校验日志输出明文凭据。 |
+| 归一化数组路径 | 将 `loc` 中的 `int` 段替换为 `*` | 避免 `items.42.qty` 等逐项路径打散模式漂移查询。 |
+| 标注模式版本 | 在 `extra` 中记录 `schema_version` 与 `source` | 按版本区分移动端、Webhook 与 Pydantic AI 提示词回退。 |
+| 静态校验消息 | 在 `@field_validator` 中抛出静态 `ValueError("invalid_currency_code")` | 防止自定义校验器把用户输入拼接进 `msg`。 |
+
+LogBrew 服务端也会自动脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 与 `*token` 元数据键。参见 [日志脱敏](/zh-Hans/guides/safe-capture) 与 [结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>追踪 Webhook 与 Pydantic AI 模式漂移</h2>
+
+第三方 Webhook 与 Pydantic AI（`pydantic-ai` `2.84.0`）的结构化 LLM 响应经常在未返回 HTTP `5xx` 的情况下发生结构变更。让所有外部字典或模型输出都携带明确的 `schema_version` 和 `source` 通过 `validate_with_logbrew()`，并在上线前用 `RecordingTransport.always_accept()` 与 `client.preview_json()` 运行本地零 PII 单元测试：
+
+<CodeGroup>
+
+```python schema_drift.py
+import logging
+from typing import Annotated, Literal
+from pydantic import BaseModel, Field
+from logbrew_sdk import HttpTransport, LogBrewClient, LogBrewLoggingHandler
+from pydantic_observability import validate_with_logbrew
+
+class BillingWebhookV2(BaseModel):
+    event_type: Literal["invoice.paid", "invoice.failed"]
+    account_id: Annotated[str, Field(min_length=1)]
+
+class AgentTriageOutput(BaseModel):
+    severity: Literal["low", "medium", "high"]
+    category: Literal["billing", "auth", "infra"]
+
+def process_payloads(webhook_payload: object, agent_payload: object):
+    client = LogBrewClient.create(transport=HttpTransport())
+    logger = logging.getLogger("checkout-api.drift")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(LogBrewLoggingHandler(client, level=logging.INFO))
+    try:
+        wh = validate_with_logbrew(BillingWebhookV2, webhook_payload, schema_name="BillingWebhook", schema_version="v2", source="billing-webhook", logger=logger)
+        ai = validate_with_logbrew(AgentTriageOutput, agent_payload, schema_name="AgentTriageOutput", schema_version="v2", source="pydantic-ai", logger=logger)
+        return wh, ai
+    finally:
+        client.shutdown()
+```
+
+```python test_pydantic_privacy.py
+import logging
+from pydantic import BaseModel, Field
+from logbrew_sdk import LogBrewClient, LogBrewLoggingHandler, RecordingTransport
+from pydantic_observability import validate_with_logbrew
+
+
+class AuthPayload(BaseModel):
+    email: str = Field(min_length=5)
+    password: str = Field(min_length=12)
+
+
+def test_validation_logs_never_contain_raw_input() -> None:
+    transport = RecordingTransport.always_accept()
+    client = LogBrewClient.create(
+        api_key="local-preview-only",
+        transport=transport,
+        automatic_delivery=False,
+    )
+    logger = logging.getLogger("test.pydantic.privacy")
+    logger.setLevel(logging.INFO)
+    handler = LogBrewLoggingHandler(client, level=logging.INFO)
+    logger.addHandler(handler)
+    try:
+        secret_marker = "SYNTHETIC_SECRET_TOKEN"
+        result = validate_with_logbrew(
+            AuthPayload,
+            {"email": "bad", "password": secret_marker[:6]},
+            schema_name="AuthPayload",
+            schema_version="v1",
+            source="unit-test",
+            logger=logger,
+        )
+        assert result is None
+        preview = client.preview_json()
+        assert "validation.pydantic_failed" in preview
+        assert secret_marker[:6] not in preview
+        assert "email,password" in preview
+    finally:
+        logger.removeHandler(handler)
+        client.shutdown()
+```
+
+</CodeGroup>
+
+将 `validation.pydantic_failed` 与 [告警](/zh-Hans/guides/alerting) 中的 `event_count` 规则结合，可在版本发布后第一时间发现 Webhook 契约破坏或 Pydantic AI 输出回退。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时日志流与 MCP 验证数据送达</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、认证状态、项目权限与接入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 与 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="读取 Pydantic 校验日志、追踪与配置问题">
+    检索校验异常峰值、查看关联的 FastAPI 请求追踪与启动配置问题，或用 [实时日志流](/zh-Hans/guides/live-tail) 实时观察新日志：
+
+    ```bash
+    logbrew read logs --service checkout-api --search "validation.pydantic_failed" --since 15m --json
+    logbrew read traces --service checkout-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service checkout-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回 `validation.pydantic_failed`，其中 `metadata.first_path` 为 `body.plan`、`metadata.paths` 为 `body.plan,body.seats,body.items.*.qty`，不含任何原始请求值，且 `trace_id` 与 `logbrew read trace` 显示一致。
+  </Step>
+
+  <Step title="使用托管 MCP 跨版本排查模式漂移">
+    将任意编程代理连接到 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，即可调用全部 40 个 MCP 工具（28 个只读、9 个写入、3 个破坏性操作）。入口工具（`projects_list`、`issues_list` 与 `issues_investigate`）会立即加载，`logs_list`、`traces_list` 与 `metrics_list` 按需加载：
+
+    ```text
+    In my checkout-api LogBrew project, group validation.pydantic_failed logs from the last 24 hours by source, schema, schema_version, and first_path, and check whether a recent release correlates with a spike in FastAPI 422 or pydantic-ai validation failures. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参见 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 校验日志中出现原始邮箱、密码或令牌 | `ValidationError.errors()` 默认包含 `input`，或代码直接序列化了 `RequestValidationError`。 | 调用 `exc.errors(include_input=False, include_url=False)`，并通过 `summarize_error_items()` 仅记录归一化后的 `loc` 与 `type`。 |
+| `Optional[str]` 或 `str \| None` 仍报 `missing` | 在 Pydantic v2 中，`str \| None` 仅允许 `None`，未指定默认值时字段仍为必填。 | 显式赋予默认值，例如 `coupon_code: str \| None = None`。 |
+| FastAPI `RequestValidationError` 日志缺少 `trace_id` | 在 `init_logbrew()` 之后注册了其他 ASGI 中间件，导致追踪上下文未生效。 | 在注册完其他 `app.add_middleware()` 层后再调用 `init_logbrew(app, ...)`。 |
+| 路径筛选拆分成数千个不同值 | 数组校验错误记录了类似 `body.items.14.qty` 的具体整数下标。 | 记录日志前通过 `normalize_loc()` 将 `int` 路径段替换为 `*`。 |
+| 启动时的 `pydantic-settings` 错误未进入 LogBrew | 抛出 `ValidationError` 后进程立即退出，后台发送线程尚未刷新队列。 | 将 `load_settings()` 放入 `try ... finally` 中，并在退出前调用 `client.shutdown()`。 |
+| 自定义 `@field_validator` 消息泄露用户输入 | 校验器把被拒值拼接进了 `ValueError(f"bad token: {v}")`。 | 抛出如 `ValueError("invalid_currency_code")` 的静态错误码，避免拼接原始输入。 |
+
+相关文档：[FastAPI](/zh-Hans/guides/fastapi)、[Python 日志](/zh-Hans/guides/python-logging)、
+[将 Python 日志发送到 LogBrew](/zh-Hans/guides/send-python-logs)、[日志脱敏](/zh-Hans/guides/safe-capture)、
+[Zod](/zh-Hans/guides/zod)、[HTTPX](/zh-Hans/guides/httpx)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、
+[Uvicorn](/zh-Hans/guides/uvicorn)、[AI 代理](/zh-Hans/guides/ai-agents)、[LangChain](/zh-Hans/guides/langchain)、
+[OpenAI Agents SDK](/zh-Hans/guides/openai-agents)、[结构化日志](/zh-Hans/concepts/structured-logging)、
+[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、
+[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 与 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[FastAPI logging guide](https://logbrew.co/en/guides/fastapi-logging)、
+[Python logging guide](https://logbrew.co/en/guides/python-logging)、
+[Structured log format examples](https://logbrew.co/en/guides/log-format)
+与 [LogBrew pricing](https://logbrew.co/en/pricing)。
+
+</section>
