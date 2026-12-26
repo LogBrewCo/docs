@@ -1,0 +1,299 @@
+---
+title: "通过 OTLP/HTTP 发送 NVIDIA DCGM Exporter GPU 指标"
+sidebarTitle: "NVIDIA DCGM Exporter"
+description: "通过 OpenTelemetry Collector 以 OTLP/HTTP 抓取 NVIDIA DCGM Exporter 的 GPU 使用率、VRAM 显存、温度与 XID 硬件错误指标并发送至 LogBrew，在 CLI 与托管 MCP 中关联推理日志和问题。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编码智能体的可观测性平台，提供慷慨的免费额度，无需绑定信用卡。
+
+NVIDIA DCGM Exporter（`dcgm-exporter`）在 HTTP 端口 `9400`（`/metrics`）以
+Prometheus 指标形式公开 GPU 使用率、帧缓冲 VRAM 显存占用、温度、功耗、ECC 内存错误、
+XID 硬件错误码以及流式多处理器（SM）性能分析计数器。由于手动执行 `nvidia-smi -q`
+容易遗漏两次轮询之间的短时温控降频、数据加载阻塞与显存耗尽事件，团队通常在 Kubernetes AI
+集群和裸金属 GPU 主机上长期运行 `dcgm-exporter`。
+
+本指南在 Linux GPU 主机或 Kubernetes 节点上部署支持 Pod 到 GPU 标签映射的
+`dcgm-exporter`，使用
+[OpenTelemetry Collector Contrib](/zh-Hans/guides/opentelemetry-collector)（`0.167.0`）抓取
+`/metrics`，并将经过 `gzip` 压缩的 OTLP/HTTP 指标批次导出至 LogBrew
+（`POST https://api.logbrew.co/v1/metrics`）。无需安装 LogBrew SDK。数据写入后，
+GPU 硬件指标会与推理日志、链路追踪及问题并列展示，工程师和 AI 编码智能体可直接通过
+[LogBrew CLI](/zh-Hans/reference/cli) 或位于 `https://logbrew.co/mcp` 的托管
+[LogBrew MCP 服务器](/zh-Hans/guides/mcp) 排查显存耗尽或 XID 硬件故障。
+
+| DCGM Exporter 指标 | 类型 | 含义 |
+| --- | --- | --- |
+| `DCGM_FI_DEV_GPU_UTIL` | Gauge | 采样窗口内至少有一个 GPU 内核在运行的时间占比 |
+| `DCGM_FI_DEV_FB_USED` | Gauge | 当前已分配的帧缓冲 VRAM 显存（MiB，`DCGM_FI_DEV_FB_FREE` 记录剩余显存） |
+| `DCGM_FI_PROF_SM_ACTIVE` | Gauge | 流式多处理器中至少存在一个活跃 warp 的周期比例 |
+| `DCGM_FI_DEV_GPU_TEMP` | Gauge | 当前 GPU 芯片温度（摄氏度，`DCGM_FI_DEV_POWER_USAGE` 记录瓦特功耗） |
+| `DCGM_FI_DEV_XID_ERRORS` | Gauge | 最近一次 NVIDIA XID 驱动或硬件错误码（正常时为 `0`） |
+| `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL` | Counter | 自上次 GPU 重置以来发生的不可纠正双比特 ECC 内存错误数 |
+
+- **不要只看原始 `GPU_UTIL`：** 即使 Tensor Core 正在等待主机数据加载器或显存带宽，`DCGM_FI_DEV_GPU_UTIL` 仍可能报告 `100%`。在受支持的数据中心 GPU 上，应结合 `DCGM_FI_PROF_SM_ACTIVE` 与 `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` 一起监控。
+- **Pod 级归属：** Kubernetes 模式会为每条 GPU 指标附加 `pod`、`namespace` 与 `container` 标签，便于将显存压力或 XID 故障直接定位到具体训练任务或模型服务。
+- **受控的 OTLP/HTTP 导出：** 将 `memory_limiter` 置于 Collector 流水线首位，并配合 `x-logbrew-key`、`retry_on_failure` 与 `sending_queue.batch` 导出 `gzip` 批次（切勿使用 `zstd`，且单次请求解压后低于 4 MiB、不超过 16,384 个数据点）。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 确认 GPU 主机已安装 NVIDIA Container Toolkit，或在 Kubernetes 集群中已运行 NVIDIA GPU Operator（`nvidia-smi` 退出码为 `0`）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目与 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 或 `cli` 密钥同样支持 OTLP 写入，而 `read` 密钥仅用于查询。参阅[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_INGEST_KEY` 保存在仅当前用户可读的 `0600` 文件、密钥管理器或 Kubernetes `Secret` 中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create gpu-cluster-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/gpu-cluster-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/gpu-cluster-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>部署 DCGM Exporter 并通过 OTLP/HTTP 抓取</h2>
+
+在每台 GPU 节点上部署 `dcgm-exporter`，随后用 OpenTelemetry Collector Contrib
+`0.167.0` 抓取端口 `9400`（`/metrics`），将 `gzip` 压缩的 OTLP/HTTP 批次发送至
+`https://api.logbrew.co`。
+
+<Steps>
+  <Step title="在 Docker 或 Kubernetes 上运行 NVIDIA DCGM Exporter">
+    单机 GPU 服务器使用带 `--gpus all` 的 Docker；Kubernetes GPU 节点安装开启 Pod
+    归属的官方 Helm Chart。需要采集性能分析指标（`DCGM_FI_PROF_*`）的主机须为容器授予
+    `SYS_ADMIN` 权限。
+
+    <CodeGroup>
+
+    ```bash dcgm-docker.sh
+    docker run -d --name dcgm-exporter \
+      --restart unless-stopped \
+      --gpus all \
+      --cap-add SYS_ADMIN \
+      -p 127.0.0.1:9400:9400 \
+      nvcr.io/nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+    ```
+
+    ```bash dcgm-helm.sh
+    helm repo add gpu-helm-charts https://nvidia.github.io/dcgm-exporter/helm-charts
+    helm repo update
+    helm upgrade --install dcgm-exporter gpu-helm-charts/dcgm-exporter \
+      --namespace gpu-observability --create-namespace \
+      --set arguments="{-f,/etc/dcgm-exporter/dcp-metrics-included.csv}"
+    ```
+
+    </CodeGroup>
+
+    确认端口 `9400` 的 `/metrics` 返回 GPU 指标序列：
+
+    ```bash
+    curl -fsS http://127.0.0.1:9400/metrics \
+      | grep -E "^DCGM_FI_(DEV_GPU_UTIL|DEV_FB_USED|DEV_GPU_TEMP|DEV_XID_ERRORS)" \
+      | head -n 12
+    ```
+
+    **检查点：** `curl` 退出码为 `0`，并输出带 `gpu`、`UUID` 和 `modelName` 标签的
+    `DCGM_FI_DEV_GPU_UTIL`、`DCGM_FI_DEV_FB_USED`、`DCGM_FI_DEV_GPU_TEMP` 与
+    `DCGM_FI_DEV_XID_ERRORS`。
+  </Step>
+
+  <Step title="使用 OpenTelemetry Collector 抓取 DCGM Exporter">
+    在 OpenTelemetry Collector Contrib `0.167.0` 中配置 `prometheus` 接收器与
+    `otlp_http/logbrew` 导出器。保持 `endpoint` 为 `https://api.logbrew.co`（不要加
+    `/v1/metrics` 后缀），并使用 `sending_queue.batch` 替代已弃用的独立 `batch` 处理器。
+
+    <CodeGroup>
+
+    ```yaml otel-dcgm-host.yaml
+    receivers:
+      prometheus/dcgm:
+        config:
+          scrape_configs:
+            - job_name: nvidia-dcgm-exporter
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              metrics_path: /metrics
+              static_configs:
+                - targets: ["127.0.0.1:9400"]
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "DCGM_FI_(DEV_(GPU_UTIL|MEM_COPY_UTIL|FB_USED|FB_FREE|GPU_TEMP|POWER_USAGE|XID_ERRORS|ECC_DBE_VOL_TOTAL|CLOCK_SM)|PROF_(SM_ACTIVE|PIPE_TENSOR_ACTIVE|DRAM_ACTIVE))"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/gpu:
+        attributes:
+          - { key: service.name, value: nvidia-dcgm, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/dcgm]
+          processors: [memory_limiter, resource/gpu]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```yaml otel-dcgm-k8s.yaml
+    receivers:
+      prometheus/dcgm:
+        config:
+          scrape_configs:
+            - job_name: nvidia-dcgm-k8s
+              scrape_interval: 15s
+              scrape_timeout: 10s
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [gpu-observability, gpu-operator]
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+                  regex: dcgm-exporter
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_ip]
+                  replacement: "$1:9400"
+                  target_label: __address__
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: "DCGM_FI_(DEV_(GPU_UTIL|MEM_COPY_UTIL|FB_USED|FB_FREE|GPU_TEMP|POWER_USAGE|XID_ERRORS|ECC_DBE_VOL_TOTAL)|PROF_(SM_ACTIVE|PIPE_TENSOR_ACTIVE|DRAM_ACTIVE))"
+                  action: keep
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/gpu:
+        attributes:
+          - { key: service.name, value: nvidia-dcgm, action: upsert }
+          - { key: deployment.environment.name, value: production, action: upsert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 8192 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [prometheus/dcgm]
+          processors: [memory_limiter, resource/gpu]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="校验并启动 Collector">
+    重启 Collector 前先校验 YAML 配置，以便尽早发现无效正则表达式或缺失的环境变量：
+
+    ```bash
+    otelcol-contrib validate --config=/etc/otelcol-contrib/otel-dcgm-host.yaml
+    sudo systemctl restart otelcol-contrib
+    sudo journalctl -u otelcol-contrib -n 20 --no-pager
+    ```
+
+    **检查点：** `otelcol-contrib validate` 退出码为 `0`，日志出现
+    `Everything is ready` 且没有 HTTP `401`、`404`、`413` 或 `415` 导出错误。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 验证 GPU 指标</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor 并读取 GPU 指标序列">
+    等待一个 15 秒抓取周期后，用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）检查
+    项目就绪状态并读取 GPU 指标：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service nvidia-dcgm --since 15m --json
+    logbrew explain metric DCGM_FI_DEV_FB_USED --project "$LOGBREW_PROJECT_ID" --since 1h --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部七项检查，`logbrew read metrics` 在服务
+    `nvidia-dcgm` 下返回 `DCGM_FI_DEV_GPU_UTIL`、`DCGM_FI_DEV_FB_USED`、
+    `DCGM_FI_DEV_GPU_TEMP` 与 `DCGM_FI_DEV_XID_ERRORS`。
+  </Step>
+
+  <Step title="通过 MCP 关联 GPU 阻塞与 XID 故障">
+    将任意 AI 编码智能体连接到 `https://logbrew.co/mcp`，即可调用全部 40 个托管 MCP
+    工具（28 个只读、9 个写入、3 个破坏性操作），包括 `metrics_list`、`metrics_series`、
+    `logs_list` 与 `issues_investigate`：
+
+    ```text
+    In my production LogBrew project, inspect nvidia-dcgm metrics from the last 60 minutes for DCGM_FI_DEV_XID_ERRORS above 0, rising DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, VRAM pressure on DCGM_FI_DEV_FB_USED, or low DCGM_FI_PROF_SM_ACTIVE while DCGM_FI_DEV_GPU_UTIL stays high. Correlate affected GPUs or pods with inference logs and open issues. Do not change code yet.
+    ```
+
+    有关 OAuth 配置与只读 URL 范围，请参阅[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+    如需在 GPU 故障或错误激增时向 Slack、Discord、Teams、邮件或 Webhook 发送通知，请配置
+    [告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| `dcgm-exporter` 因 NVML 错误启动失败 | 缺少 NVIDIA 驱动或 NVIDIA Container Toolkit，或遗漏了 `--gpus all`。 | 确认主机 `nvidia-smi` 正常，配置 `nvidia-ctk runtime` 后带上 `--gpus all` 重启容器。 |
+| 缺少 `DCGM_FI_PROF_*` 性能分析指标 | 默认 CSV 未包含性能分析字段、GPU 架构不支持或缺少 `SYS_ADMIN` 权限。 | 传入 `-f /etc/dcgm-exporter/dcp-metrics-included.csv`，授予 `SYS_ADMIN` 并确认 GPU 型号支持情况。 |
+| Kubernetes 中 `pod` 与 `namespace` 标签为空 | 未挂载 Pod 资源套接字（`/var/lib/kubelet/pod-resources`）或禁用了 `--kubernetes`。 | 使用官方 `gpu-helm-charts/dcgm-exporter` Chart 安装，或以只读方式挂载 kubelet `pod-resources` 套接字。 |
+| Collector 记录 HTTP `401` 或 `404` | 缺少接入密钥、误用了 `read` 密钥，或 `endpoint` 中附加了 `/v1/metrics`。 | 导出 `server`、`sdk` 或 `cli` 接入密钥（`lbw_ingest_...`），并将 `endpoint: https://api.logbrew.co` 设为不含路径后缀。 |
+| Collector 记录 HTTP `413` 或 `415` | 多节点 GPU 批次解压后超过 4 MiB 或 16,384 个数据点，或启用了 `zstd`。 | 保持 `compression: gzip`，将 `metric_relabel_configs` 限定在关键 `DCGM_FI_*` 计数器并调小 `sending_queue.batch.max_size`。 |
+| `DCGM_FI_DEV_XID_ERRORS` 或 `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL` 上升 | 发生不可纠正的 GPU 显存故障、NVLink 中断或硬件总线错误（如 XID `48`、`63`、`64` 或 `79`）。 | 立即对受影响 GPU 节点执行 cordon 与 drain，并在 LogBrew 中核对相关 Pod 日志与问题。 |
+
+相关文档：[Prometheus 指标](/zh-Hans/guides/prometheus-metrics)、
+[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[Kubernetes](/zh-Hans/guides/kubernetes)、
+[kube-state-metrics](/zh-Hans/guides/kube-state-metrics)、
+[Node Exporter](/zh-Hans/guides/node-exporter)、
+[Ollama](/zh-Hans/guides/ollama)、
+[LLM 可观测性](/zh-Hans/guides/llm-observability)、
+[Docker](/zh-Hans/guides/docker)、
+[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 以及
+[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[监控工具对比](https://logbrew.co/en/guides/monitoring-comparison)、
+[LogBrew 与 Datadog 定价对比](https://logbrew.co/en/alternatives/datadog-pricing)
+与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
