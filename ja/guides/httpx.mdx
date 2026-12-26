@@ -1,0 +1,393 @@
+---
+title: "HTTPX AsyncClient のログ・タイムアウト・トレース"
+sidebarTitle: "HTTPX"
+description: "Python の HTTPX AsyncClient で共有接続プール、Timeout と Limits、リトライ、PoolTimeout や ReadTimeout の捕捉、W3C traceparent 伝播、機密マスキングを logbrew-sdk・OTLP・CLI・MCP で構成する実践ガイドです。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティプラットフォームで、クレジットカード不要の充実した無料枠を備えています。
+
+Python サービスでは [FastAPI](/ja/guides/fastapi)、[Uvicorn](/ja/guides/uvicorn)、[Gunicorn](/ja/guides/gunicorn)、バックグラウンドワーカーから非同期 HTTP/1.1 および HTTP/2 通信を行うために `httpx`（`0.29.0`）と `httpx.AsyncClient` を利用します。本番の外部 HTTP 通信では4つの障害が頻発します。リクエストごとに新しい `AsyncClient()` を生成すると一時 TCP ソケットを枯渇させて TLS セッション再利用を失い、`connect`・`read`・`write`・`pool` の上限を分けずに既定の `5.0` 秒タイムアウトのままにすると遅い上流 API を見逃し、`verify=False` を設定すると CA バンドルを読み込む代わりに証明書検証を無効化してしまい、構造化ログなしで `429` や `5xx` をリトライするとリトライ嵐や `Authorization` ヘッダー・クエリトークンの漏えいを招きます。本ガイドでは共有 `httpx.AsyncClient`、`event_hooks`（`request` と `response`）、`logbrew-sdk`（`0.1.38`）、OpenTelemetry `HTTPXClientInstrumentor`（`0.67b2`）を連携し、安全なレイテンシ、タイムアウト課題、W3C `traceparent` スパンを LogBrew へ送信します。
+
+| HTTPX シグナル | 推奨パターン | 送信先 | 捕捉できる内容 |
+| --- | --- | --- | --- |
+| 外部レイテンシとステータス | `request` と `response` の `event_hooks` と `LogBrewLoggingHandler` を持つ単一の `httpx.AsyncClient` を共有 | `logs` | メソッド、ホスト、クエリ除去済みパス、ステータスコード、ミリ秒単位の所要時間 |
+| プール枯渇とタイムアウト | `httpx.Timeout` と `httpx.Limits` を明示し、`PoolTimeout`・`ReadTimeout`・`ConnectError` を `create_issue_attributes_from_exception()` で記録 | `logs`, `issues` | 接続プール枯渇、上流の応答停止、DNS 障害、リトライ上限到達 |
+| 分散 W3C トレース | `instrument_httpx_client_with_logbrew_spans()` または `HTTPXClientInstrumentor`（`0.67b2`）でクライアントを計装 | `traces` | 受信 FastAPI トレースへ連結された外部子スパンと W3C `traceparent` ヘッダー |
+| リトライと TLS 安全性 | `AsyncHTTPTransport(retries=2)` に上限付きステータスバックオフと `ssl.create_default_context(cafile=...)` を組み合わせる | `logs`, `issues` | `429`・`503` リトライ急増と `verify=False` なしの社内 CA 検証 |
+
+- **プロセスごとに 1 つの `AsyncClient` を共有する:** FastAPI の `lifespan` やワーカー起動時に単一のプール付きクライアントを作成し、終了時に `await http_client.aclose()` で閉じます。
+- **タイムアウトとプール上限を明示する:** `httpx.Timeout` と `httpx.Limits` を設定し、遅い 1 つの上流がイベントループ全体のコルーチンを詰まらせないようにします。
+- **フック内で URL と認証ヘッダーを除去する:** URL 全体ではなく `request.url.host` と `request.url.path` を記録し、`Authorization` や `Cookie` を除外し、本番では `httpx` と `httpcore` ロガーを `WARNING` に保ちます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>事前準備</h2>
+
+- `httpx`（`0.29.0`）、`logbrew-sdk`（`0.1.38`）、`logbrew-fastapi`（`0.1.22`）、`opentelemetry-instrumentation-httpx`（`0.67b2`）には Python `3.10` 以上を使用してください。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキーを作成し、所有者専用ファイルに保存します。[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds)を参照してください。
+- `LOGBREW_SERVER_API_KEY` はシークレットマネージャーまたは実行環境変数で管理し、ソース管理にはコミットしないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-api.server")"
+export LOGBREW_SERVICE_NAME="billing-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-api@1.0.0"
+```
+
+HTTP/2 対応の `httpx` と `logbrew-sdk` をインストールします。FastAPI で共有する場合は `logbrew-fastapi` も追加します:
+
+```bash
+python3 -m pip install "httpx[http2]>=0.29.0" "logbrew-sdk>=0.1.38"
+python3 -m pip install "logbrew-fastapi>=0.1.22" "uvicorn[standard]>=0.58.0"
+```
+
+`LogBrewClient.create(...)` や `init_logbrew(...)` で `api_key` を省略すると、SDK は `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT`、`LOGBREW_RELEASE` を自動で読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>フックとトレーススパンを備えた共有 AsyncClient の構成</h2>
+
+<Steps>
+  <Step title="event_hooks・明示的な上限・リトライ・LogBrew スパンを接続する">
+    `httpx_client.py` を保存し、`request` と `response` の `event_hooks`、明示的な `httpx.Timeout` と `httpx.Limits`、`429`/`5xx` 向け上限付きリトライ、W3C `traceparent` 伝播用の `instrument_httpx_client_with_logbrew_spans()` を備えたプール付き `httpx.AsyncClient` を構築します。あわせて `fastapi_lifespan.py` で FastAPI リクエスト全体へクライアントを共有し、終了時に安全に排出します。
+
+    <CodeGroup>
+
+    ```python httpx_client.py
+    from __future__ import annotations
+
+    import asyncio
+    import logging
+    import os
+    import ssl
+    import time
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    import httpx
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        create_issue_attributes_from_exception,
+        get_active_logbrew_trace,
+        instrument_httpx_client_with_logbrew_spans,
+    )
+
+    RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    logger = logging.getLogger("http.outbound")
+    logger.setLevel(logging.INFO)
+
+
+    async def on_request(request: httpx.Request) -> None:
+        request.extensions["start_monotonic"] = time.monotonic()
+
+
+    async def on_response(response: httpx.Response) -> None:
+        start = response.request.extensions.get("start_monotonic", time.monotonic())
+        duration_ms = round((time.monotonic() - start) * 1000, 1)
+        trace = get_active_logbrew_trace()
+        # Log host and path only; never log raw query strings or Authorization headers
+        logger.info(
+            "httpx.outbound_completed",
+            extra={
+                "method": response.request.method,
+                "host": response.request.url.host,
+                "path": response.request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+                "trace_id": trace.trace_id if trace else None,
+            },
+        )
+
+
+    def build_ssl_context() -> ssl.SSLContext | bool:
+        ca_bundle = os.environ.get("CORP_CA_BUNDLE")
+        return ssl.create_default_context(cafile=ca_bundle) if ca_bundle else True
+
+
+    def build_async_client(lb_client: LogBrewClient) -> httpx.AsyncClient:
+        if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+            logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+
+        http_client = httpx.AsyncClient(
+            http2=True,
+            verify=build_ssl_context(),
+            proxy=os.environ.get("HTTPS_PROXY"),
+            timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30.0),
+            transport=httpx.AsyncHTTPTransport(retries=2),
+            event_hooks={"request": [on_request], "response": [on_response]},
+        )
+        instrument_httpx_client_with_logbrew_spans(
+            http_client,
+            client=lb_client,
+            metadata={"component": "payments-gateway"},
+        )
+        return http_client
+
+
+    async def request_with_retry(
+        http_client: httpx.AsyncClient,
+        lb_client: LogBrewClient,
+        method: str,
+        url: str,
+        *,
+        max_attempts: int = 3,
+    ) -> httpx.Response:
+        parsed = httpx.URL(url)
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await http_client.request(method, url)
+                if response.status_code not in RETRYABLE_STATUSES or attempt == max_attempts:
+                    return response
+                logger.warning(
+                    "httpx.retry_scheduled",
+                    extra={"method": method, "host": parsed.host, "path": parsed.path, "status_code": response.status_code, "attempt": attempt},
+                )
+            except (httpx.PoolTimeout, httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ConnectError) as exc:
+                logger.error(
+                    "httpx.transport_error",
+                    extra={"method": method, "host": parsed.host, "path": parsed.path, "error_type": type(exc).__name__, "attempt": attempt},
+                )
+                if attempt == max_attempts:
+                    lb_client.issue(
+                        f"evt_httpx_{uuid4().hex}",
+                        datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        create_issue_attributes_from_exception(
+                            exc,
+                            mechanism="httpx.outbound",
+                            metadata={"method": method, "host": parsed.host, "path": parsed.path, "attempts": attempt},
+                        ),
+                    )
+                    raise
+            await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+        raise RuntimeError("unreachable retry loop")
+
+
+    async def main() -> None:
+        lb_client = LogBrewClient.create(transport=HttpTransport())
+        http_client = build_async_client(lb_client)
+        try:
+            response = await request_with_retry(http_client, lb_client, "GET", "https://api.example.com/v1/charges/chg_1001")
+            response.raise_for_status()
+        finally:
+            await http_client.aclose()
+            lb_client.shutdown()
+
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    ```
+
+    ```python fastapi_lifespan.py
+    from __future__ import annotations
+
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI, HTTPException
+    import httpx
+    from logbrew_fastapi import init_logbrew
+
+    from httpx_client import build_async_client, request_with_retry
+
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        http_client = build_async_client(logbrew.client)
+        app.state.http_client = http_client
+        try:
+            yield
+        finally:
+            await http_client.aclose()
+
+
+    app = FastAPI(lifespan=lifespan)
+    logbrew = init_logbrew(
+        app,
+        service_name="billing-api",
+        capture_request_metrics=True,
+    )
+
+
+    @app.get("/payments/{payment_id}")
+    async def fetch_payment(payment_id: str) -> dict[str, object]:
+        try:
+            response = await request_with_retry(
+                app.state.http_client,
+                logbrew.client,
+                "GET",
+                f"https://api.example.com/v1/payments/{payment_id}",
+            )
+            response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="upstream timeout") from exc
+        return {"ok": True, "paymentId": payment_id, "upstreamStatus": response.status_code}
+    ```
+
+    </CodeGroup>
+
+    共有クライアントを変更せずに単一呼び出しだけを計測したい場合は、`logbrew_sdk` の `async_httpx_request_with_logbrew_span()`（非同期）または `httpx_request_with_logbrew_span()`（同期）を使います。
+  </Step>
+
+  <Step title="アプリを起動してテストリクエストを送信する">
+    [Uvicorn](/ja/guides/uvicorn) で FastAPI サービスを起動し、ルートを呼び出して共有 `httpx.AsyncClient` から現在のトレース配下で外部リクエストを実行します:
+
+    ```bash
+    uvicorn fastapi_lifespan:app --port 8000
+    curl --fail http://127.0.0.1:8000/payments/pay_1001
+    ```
+
+    **チェックポイント:** ルートが `200` を返し、`instrument_httpx_client_with_logbrew_spans()` が外部リクエストへ W3C `traceparent` ヘッダーを付与し、LogBrew に親 FastAPI スパン、外部 `httpx.async` 子スパン、`httpx.outbound_completed` ログが同じ `trace_id` で保存されます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>タイムアウト・接続プール・リトライ・TLS プライバシー既定値</h2>
+
+HTTPX の各失敗クラスは異なるボトルネックを示します。明示的な上限を設け、リトライ前に構造化メタデータを記録してください:
+
+| 例外または障害 | 根本原因 | 推奨設定とテレメトリ |
+| --- | --- | --- |
+| `httpx.PoolTimeout` | `max_connections` の全ソケットが `timeout.pool` より長く使用中。 | `max_connections` を増やすか `asyncio.gather` を `asyncio.Semaphore` で制限し、`error_type=PoolTimeout` でアラートを設定します。 |
+| `httpx.ConnectTimeout` | TCP ハンドシェイクまたは TLS ネゴシエーションが `timeout.connect` を超過。 | `connect=3.0` 秒を維持し、`AsyncHTTPTransport(retries=2)` を有効にして `host` と `attempt` を記録します。 |
+| `httpx.ReadTimeout` | 上流がリクエストを受理したが `timeout.read` 内に次のチャンクが届かない。 | 遅いエンドポイント向けに個別 `timeout` を設定し、親 `trace_id` と一緒に `duration_ms` を記録します。 |
+| `httpx.ConnectError` | DNS 解決失敗、ポート拒否、または TLS 証明書不一致。 | `verify=False` の代わりに `ssl.create_default_context(cafile=...)` で CA バンドルを渡し、プロキシ設定を確認します。 |
+| `httpx.HTTPStatusError` | 上流が `4xx` または `5xx` を返し `response.raise_for_status()` が送出された。 | べき等な `429`・`502`・`503`・`504` のみ上限付きバックオフで再試行し、`status_code` と `attempt` を記録します。 |
+
+- **トランスポートリトライとステータスリトライを分離する:** `httpx.AsyncHTTPTransport(retries=2)` は接続エラーのみを再試行します。`429`、`502`、`503`、`504` には上限付きバックオフ（または `httpx-retries`）を使い、`Retry-After` ヘッダーを尊重して各試行を `WARNING` で記録します。
+- **社内プロキシ環境でも TLS 検証を維持する:** 本番で `verify=False` は使用しないでください。社内証明書は `ssl.create_default_context(cafile=os.environ["CORP_CA_BUNDLE"])` で読み込み、プロキシ認証情報を記録せずに `proxy=os.environ.get("HTTPS_PROXY")` を指定します。
+- **トークンやクエリ文字列の漏えいを防ぐ:** `str(request.url)` ではなく常に `request.url.host` と `request.url.path` を記録します。フックから `Authorization`、`Cookie`、`X-API-Key` を除外し、`httpx` と `httpcore` ロガーを `WARNING` に設定します。LogBrew 側でも `authorization`、`cookie`、`password`、`secret`、`api_key`、`*token` キーを自動マスクします。[安全な収集](/ja/guides/safe-capture)を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>OpenTelemetry HTTPXClientInstrumentor（OTLP/HTTP）の選択</h2>
+
+Python サービスがすでに OpenTelemetry スパンを OTLP/HTTP（`https://api.logbrew.co/v1/traces` および `https://api.logbrew.co/v1/logs`）で LogBrew へ直接送信している場合は、`instrument_httpx_client_with_logbrew_spans()` の代わりに `HTTPXClientInstrumentor`（`opentelemetry-instrumentation-httpx` `0.67b2`）を共有クライアントへ適用します:
+
+```bash
+python3 -m pip install "opentelemetry-sdk>=1.39.0" "opentelemetry-exporter-otlp-proto-http>=1.39.0" "opentelemetry-instrumentation-httpx>=0.67b2"
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"
+export OTEL_SERVICE_NAME="billing-api"
+export OTEL_BSP_SCHEDULE_DELAY="1000"
+```
+
+```python
+import httpx
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+http_client = httpx.AsyncClient(
+    http2=True,
+    timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0),
+    limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+)
+HTTPXClientInstrumentor().instrument_client(http_client)
+```
+
+子スパンの重複を防ぐため、同じクライアントに `instrument_httpx_client_with_logbrew_spans()` と `HTTPXClientInstrumentor` を併用しないでください。LogBrew は非圧縮 `4 MiB`、バッチあたり `16,384` レコードまでの OTLP/HTTP リクエストを受け付けます。詳細は[OpenTelemetry データの送信](/ja/guides/opentelemetry)を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI・ライブテール・MCP で配信を検証する</h2>
+
+<Steps>
+  <Step title="logbrew doctor を実行する">
+    認証、プロジェクト設定、取り込み準備状況を確認します:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **チェックポイント:** `logbrew doctor` が `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry`、`logs` の全項目で成功を返します。
+  </Step>
+
+  <Step title="HTTPX ログ・関連トレース・課題を読み出す">
+    外部レイテンシ記録、リトライ警告、関連トレース、タイムアウト課題を照会するか、[ライブテール](/ja/guides/live-tail)でリアルタイム確認します:
+
+    ```bash
+    logbrew read logs --service billing-api --search "httpx.outbound_completed" --since 15m --json
+    logbrew read traces --service billing-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service billing-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **チェックポイント:** `logbrew read logs` が `Authorization` ヘッダーを含まずに `host`・`path`・`status_code`・`duration_ms` を持つ `httpx.outbound_completed` を返し、`logbrew read trace` が親 FastAPI スパン配下の HTTPX スパンを連結し、`logbrew watch logs` が新規レコードを NDJSON で配信します。
+  </Step>
+
+  <Step title="MCP で遅い上流とリトライ嵐を調査する">
+    任意の AI コーディングエージェントをホスト型 LogBrew MCP サーバー（`https://logbrew.co/mcp`）へ接続し、全40種のホスト型 MCP ツール（読み取り28、書き込み9、削除3）を照会できます。基本ツール（`projects_list`、`issues_list`、`issues_investigate`）は即時利用でき、`logs_list`、`traces_list`、`metrics_list` は必要に応じて読み込まれます:
+
+    ```text
+    In my production LogBrew project, find billing-api httpx.transport_error and httpx.retry_scheduled logs from the last 30 minutes, group PoolTimeout and ReadTimeout counts by upstream host, and inspect the slowest linked trace. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープは[MCP で AI エージェントを接続する](/ja/guides/mcp)を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| `ModuleNotFoundError: No module named 'httpx'` | Python を実行している仮想環境または Conda 環境に `httpx` が未導入。 | アプリと同じインタプリタで `python3 -m pip install "httpx[http2]>=0.29.0"` を実行します。 |
+| `http2=True` 指定時に `ImportError` | HTTP/2 用の任意依存 `h2` が不足している。 | `python3 -m pip install "httpx[http2]>=0.29.0"` で HTTP/2 追加パッケージを入れます。 |
+| 高負荷時に `httpx.PoolTimeout` が急増 | 同時実行数が `max_connections` を超えているか、コルーチンごとに未クローズのクライアントを作成している。 | `lifespan` で単一の `httpx.AsyncClient` を共有し、`max_connections` を調整して `asyncio.Semaphore` で並列数を制限します。 |
+| 下流サービスが既存トレースに繋がらず新規開始する | `instrument_httpx_client_with_logbrew_spans()` と `HTTPXClientInstrumentor` のどちらも未設定、または有効なトレース外で実行された。 | 共有 `httpx.AsyncClient` を一度計装し、FastAPI リクエストまたは `use_logbrew_trace(...)` コンテキスト内で呼び出します。 |
+| 外部 HTTPX 呼び出しごとにスパンが2重生成される | 同じクライアントに `instrument_httpx_client_with_logbrew_spans()` と `HTTPXClientInstrumentor` の両方を適用している。 | `AsyncClient` あたりスパン計装を1つに絞り、`event_hooks` は構造化ログ専用にします。 |
+| コンソールログにクエリトークンや API キーが出る | 既定の `httpx` ロガーが `INFO` でクエリ付き URL 全体を出力している。 | `logging.getLogger("httpx").setLevel(logging.WARNING)` を設定し、`on_response` では `url.host` と `url.path` のみ記録します。 |
+| スクリプト終了時に末尾ログが消える | `LogBrewClient` がバックグラウンドスレッドで送信待ちのままプロセス終了した。 | `finally` ブロックで `await http_client.aclose()` と `lb_client.shutdown()` を呼び出します。 |
+
+関連ドキュメント: [Python ロギング](/ja/guides/python-logging)、
+[Python ログを LogBrew へ送信](/ja/guides/send-python-logs)、
+[FastAPI](/ja/guides/fastapi)、[Uvicorn](/ja/guides/uvicorn)、
+[Gunicorn](/ja/guides/gunicorn)、[Django](/ja/guides/django)、[Flask](/ja/guides/flask)、
+[Loguru](/ja/guides/loguru)、[pytest](/ja/guides/pytest)、
+[OpenTelemetry データの送信](/ja/guides/opentelemetry)、
+[OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、
+[構造化ロギング](/ja/concepts/structured-logging)、
+[安全な収集](/ja/guides/safe-capture)、[ライブテール](/ja/guides/live-tail)、
+[SDK 統合](/ja/guides/sdk-ingestion)、[セットアップの検証](/ja/guides/verify-setup)、
+[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続する](/ja/guides/mcp)。
+
+logbrew.co の関連ガイド: [Python ロギングガイド](https://logbrew.co/en/guides/python-logging)、
+[FastAPI ロギングガイド](https://logbrew.co/en/guides/fastapi-logging)、
+[Trace ID 伝播ガイド](https://logbrew.co/en/guides/trace-id)、
+[構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、
+[LogBrew のログ管理](https://logbrew.co/en/logs)、
+[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>

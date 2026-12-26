@@ -1,0 +1,393 @@
+---
+title: "Logs, timeouts y trazas en HTTPX AsyncClient"
+sidebarTitle: "HTTPX"
+description: "Instrumenta pools de Python HTTPX AsyncClient, timeouts, reintentos, cabeceras W3C traceparent y privacidad con logbrew-sdk, OTLP, CLI y MCP."
+---
+
+<section>
+
+LogBrew es una plataforma de observabilidad para desarrolladores y agentes de código, con un generoso nivel gratuito sin tarjeta.
+
+Los servicios Python usan `httpx` (`0.29.0`) y `httpx.AsyncClient` para llamadas asíncronas HTTP/1.1 y HTTP/2 desde [FastAPI](/es/guides/fastapi), [Uvicorn](/es/guides/uvicorn), [Gunicorn](/es/guides/gunicorn) y workers en segundo plano. Cuatro errores de producción aparecen rápido en el tráfico HTTP saliente: crear un nuevo `AsyncClient()` por cada solicitud agota los sockets TCP efímeros y rompe la reutilización de sesiones TLS, dejar los timeouts por defecto de `5.0` segundos sin límites explícitos de `connect`, `read`, `write` y `pool` oculta servicios lentos, usar `verify=False` desactiva la validación de certificados en lugar de cargar un paquete CA y reintentar respuestas `429` o `5xx` sin logs estructurados encubre tormentas de reintentos y filtra cabeceras `Authorization` o tokens de consulta. Esta guía conecta un `httpx.AsyncClient` compartido, `event_hooks` (`request` y `response`), `logbrew-sdk` (`0.1.38`) y `HTTPXClientInstrumentor` de OpenTelemetry (`0.67b2`) para enviar latencias saneadas, fallos de timeout y spans W3C `traceparent` a LogBrew.
+
+| Señal HTTPX | Patrón recomendado | Destino | Qué detecta |
+| --- | --- | --- | --- |
+| Latencia y estado salientes | Reutiliza un `httpx.AsyncClient` con `event_hooks` de `request` y `response` y `LogBrewLoggingHandler` | `logs` | Método, host, ruta sin cadena de consulta, código de estado y duración en milisegundos |
+| Fallos de pool y timeout | Configura `httpx.Timeout` y `httpx.Limits` explícitos y captura `PoolTimeout`, `ReadTimeout` y `ConnectError` con `create_issue_attributes_from_exception()` | `logs`, `issues` | Pools de conexiones agotados, servicios bloqueados, errores DNS y reintentos agotados |
+| Trazas distribuidas W3C | Envuelve el cliente con `instrument_httpx_client_with_logbrew_spans()` o `HTTPXClientInstrumentor` (`0.67b2`) | `traces` | Spans hijos salientes y cabeceras W3C `traceparent` unidos a las trazas de FastAPI |
+| Reintentos y seguridad TLS | Combina `AsyncHTTPTransport(retries=2)` con retroceso acotado por estado y `ssl.create_default_context(cafile=...)` | `logs`, `issues` | Picos de reintentos `429` y `503` y validación de CA interna sin `verify=False` |
+
+- **Comparte un `AsyncClient` por proceso:** crea un único cliente compartido en el `lifespan` de FastAPI o al arrancar el worker y ciérralo con `await http_client.aclose()` al apagar.
+- **Define timeouts y límites de pool explícitos:** configura `httpx.Timeout` y `httpx.Limits` para que un destino lento no bloquee todas las corrutinas del bucle de eventos.
+- **Limpia URLs y cabeceras en el hook:** registra `request.url.host` y `request.url.path` en lugar de la URL completa, omite `Authorization` y `Cookie` y deja los loggers `httpx` y `httpcore` en `WARNING` en producción.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Antes de empezar</h2>
+
+- Usa Python `3.10` o superior para `httpx` (`0.29.0`), `logbrew-sdk` (`0.1.38`), `logbrew-fastapi` (`0.1.22`) y `opentelemetry-instrumentation-httpx` (`0.67b2`).
+- Crea un proyecto y una clave de ingesta `server` con la [CLI de LogBrew](/es/guides/cli) (`v0.1.102`) y guárdala en un archivo privado del propietario. Consulta [Tipos de clave de proyecto](/es/guides/verify-setup#project-key-kinds).
+- Guarda `LOGBREW_SERVER_API_KEY` en tu gestor de secretos o entorno de ejecución y nunca subas claves de ingesta al repositorio.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-api.server")"
+export LOGBREW_SERVICE_NAME="billing-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-api@1.0.0"
+```
+
+Instala `httpx` con soporte HTTP/2 y `logbrew-sdk`, más `logbrew-fastapi` si compartes el cliente dentro de FastAPI:
+
+```bash
+python3 -m pip install "httpx[http2]>=0.29.0" "logbrew-sdk>=0.1.38"
+python3 -m pip install "logbrew-fastapi>=0.1.22" "uvicorn[standard]>=0.58.0"
+```
+
+Cuando omites `api_key` en `LogBrewClient.create(...)` o `init_logbrew(...)`, el SDK lee `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT` y `LOGBREW_RELEASE` automáticamente.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Configura un AsyncClient compartido con hooks y spans</h2>
+
+<Steps>
+  <Step title="Conecta event_hooks, límites explícitos, reintentos y spans de LogBrew">
+    Guarda `httpx_client.py` para construir un `httpx.AsyncClient` compartido con `event_hooks` de `request` y `response`, `httpx.Timeout` y `httpx.Limits` explícitos, reintentos acotados para `429`/`5xx` e `instrument_httpx_client_with_logbrew_spans()` para propagar W3C `traceparent`. Combínalo con `fastapi_lifespan.py` para reutilizar el cliente en todas las peticiones FastAPI y vaciar la telemetría al cerrar.
+
+    <CodeGroup>
+
+    ```python httpx_client.py
+    from __future__ import annotations
+
+    import asyncio
+    import logging
+    import os
+    import ssl
+    import time
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    import httpx
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        create_issue_attributes_from_exception,
+        get_active_logbrew_trace,
+        instrument_httpx_client_with_logbrew_spans,
+    )
+
+    RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    logger = logging.getLogger("http.outbound")
+    logger.setLevel(logging.INFO)
+
+
+    async def on_request(request: httpx.Request) -> None:
+        request.extensions["start_monotonic"] = time.monotonic()
+
+
+    async def on_response(response: httpx.Response) -> None:
+        start = response.request.extensions.get("start_monotonic", time.monotonic())
+        duration_ms = round((time.monotonic() - start) * 1000, 1)
+        trace = get_active_logbrew_trace()
+        # Log host and path only; never log raw query strings or Authorization headers
+        logger.info(
+            "httpx.outbound_completed",
+            extra={
+                "method": response.request.method,
+                "host": response.request.url.host,
+                "path": response.request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+                "trace_id": trace.trace_id if trace else None,
+            },
+        )
+
+
+    def build_ssl_context() -> ssl.SSLContext | bool:
+        ca_bundle = os.environ.get("CORP_CA_BUNDLE")
+        return ssl.create_default_context(cafile=ca_bundle) if ca_bundle else True
+
+
+    def build_async_client(lb_client: LogBrewClient) -> httpx.AsyncClient:
+        if not any(isinstance(h, LogBrewLoggingHandler) for h in logger.handlers):
+            logger.addHandler(LogBrewLoggingHandler(lb_client, level=logging.INFO))
+
+        http_client = httpx.AsyncClient(
+            http2=True,
+            verify=build_ssl_context(),
+            proxy=os.environ.get("HTTPS_PROXY"),
+            timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30.0),
+            transport=httpx.AsyncHTTPTransport(retries=2),
+            event_hooks={"request": [on_request], "response": [on_response]},
+        )
+        instrument_httpx_client_with_logbrew_spans(
+            http_client,
+            client=lb_client,
+            metadata={"component": "payments-gateway"},
+        )
+        return http_client
+
+
+    async def request_with_retry(
+        http_client: httpx.AsyncClient,
+        lb_client: LogBrewClient,
+        method: str,
+        url: str,
+        *,
+        max_attempts: int = 3,
+    ) -> httpx.Response:
+        parsed = httpx.URL(url)
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await http_client.request(method, url)
+                if response.status_code not in RETRYABLE_STATUSES or attempt == max_attempts:
+                    return response
+                logger.warning(
+                    "httpx.retry_scheduled",
+                    extra={"method": method, "host": parsed.host, "path": parsed.path, "status_code": response.status_code, "attempt": attempt},
+                )
+            except (httpx.PoolTimeout, httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ConnectError) as exc:
+                logger.error(
+                    "httpx.transport_error",
+                    extra={"method": method, "host": parsed.host, "path": parsed.path, "error_type": type(exc).__name__, "attempt": attempt},
+                )
+                if attempt == max_attempts:
+                    lb_client.issue(
+                        f"evt_httpx_{uuid4().hex}",
+                        datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        create_issue_attributes_from_exception(
+                            exc,
+                            mechanism="httpx.outbound",
+                            metadata={"method": method, "host": parsed.host, "path": parsed.path, "attempts": attempt},
+                        ),
+                    )
+                    raise
+            await asyncio.sleep(0.25 * (2 ** (attempt - 1)))
+        raise RuntimeError("unreachable retry loop")
+
+
+    async def main() -> None:
+        lb_client = LogBrewClient.create(transport=HttpTransport())
+        http_client = build_async_client(lb_client)
+        try:
+            response = await request_with_retry(http_client, lb_client, "GET", "https://api.example.com/v1/charges/chg_1001")
+            response.raise_for_status()
+        finally:
+            await http_client.aclose()
+            lb_client.shutdown()
+
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    ```
+
+    ```python fastapi_lifespan.py
+    from __future__ import annotations
+
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI, HTTPException
+    import httpx
+    from logbrew_fastapi import init_logbrew
+
+    from httpx_client import build_async_client, request_with_retry
+
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        http_client = build_async_client(logbrew.client)
+        app.state.http_client = http_client
+        try:
+            yield
+        finally:
+            await http_client.aclose()
+
+
+    app = FastAPI(lifespan=lifespan)
+    logbrew = init_logbrew(
+        app,
+        service_name="billing-api",
+        capture_request_metrics=True,
+    )
+
+
+    @app.get("/payments/{payment_id}")
+    async def fetch_payment(payment_id: str) -> dict[str, object]:
+        try:
+            response = await request_with_retry(
+                app.state.http_client,
+                logbrew.client,
+                "GET",
+                f"https://api.example.com/v1/payments/{payment_id}",
+            )
+            response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="upstream timeout") from exc
+        return {"ok": True, "paymentId": payment_id, "upstreamStatus": response.status_code}
+    ```
+
+    </CodeGroup>
+
+    Para envolver una sola llamada sin modificar un cliente compartido, usa `async_httpx_request_with_logbrew_span()` (asíncrono) o `httpx_request_with_logbrew_span()` (síncrono) desde `logbrew_sdk`.
+  </Step>
+
+  <Step title="Inicia la aplicación y envía una petición de prueba">
+    Arranca el servicio FastAPI con [Uvicorn](/es/guides/uvicorn) y llama a la ruta para que el `httpx.AsyncClient` compartido realice una llamada saliente bajo la traza activa:
+
+    ```bash
+    uvicorn fastapi_lifespan:app --port 8000
+    curl --fail http://127.0.0.1:8000/payments/pay_1001
+    ```
+
+    **Punto de verificación:** la ruta responde `200`, `instrument_httpx_client_with_logbrew_spans()` inyecta la cabecera W3C `traceparent` en la llamada saliente y LogBrew guarda el span padre de FastAPI, el span hijo `httpx.async` y el log `httpx.outbound_completed` compartiendo el mismo `trace_id`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Timeouts, pools de conexiones, reintentos y privacidad TLS</h2>
+
+Cada tipo de fallo en HTTPX indica un cuello de botella concreto. Fija límites explícitos y mapea cada excepción a metadatos estructurados antes de reintentar:
+
+| Excepción o fallo | Causa raíz | Configuración y telemetría recomendadas |
+| --- | --- | --- |
+| `httpx.PoolTimeout` | Todos los sockets de `max_connections` siguen ocupados más de `timeout.pool`. | Sube `max_connections` o limita llamadas paralelas de `asyncio.gather` con `asyncio.Semaphore` y alerta sobre `error_type=PoolTimeout`. |
+| `httpx.ConnectTimeout` | El saludo TCP o la negociación TLS superó `timeout.connect`. | Mantén `connect=3.0` segundos, activa `AsyncHTTPTransport(retries=2)` y registra `host` y `attempt`. |
+| `httpx.ReadTimeout` | El destino aceptó la petición pero no envió el siguiente bloque dentro de `timeout.read`. | Define `timeout` por ruta para endpoints lentos y guarda `duration_ms` junto con el `trace_id` padre. |
+| `httpx.ConnectError` | Fallo de DNS, puerto rechazado o certificado TLS inválido. | Pasa un paquete CA con `ssl.create_default_context(cafile=...)` en lugar de `verify=False` y revisa el proxy. |
+| `httpx.HTTPStatusError` | El destino devolvió `4xx` o `5xx` y saltó `response.raise_for_status()`. | Reintenta solo llamadas idempotentes `429`, `502`, `503` y `504` con retroceso acotado y registra `status_code` más `attempt`. |
+
+- **Separa los reintentos de transporte de los de estado:** `httpx.AsyncHTTPTransport(retries=2)` solo reintenta errores de conexión. Usa un bucle acotado con retroceso (o `httpx-retries`) para `429`, `502`, `503` y `504`, respeta `Retry-After` cuando llegue y registra cada intento con nivel `WARNING`.
+- **Mantén activa la validación TLS tras proxies corporativos:** nunca pases `verify=False` en producción. Carga certificados internos con `ssl.create_default_context(cafile=os.environ["CORP_CA_BUNDLE"])` y configura `proxy=os.environ.get("HTTPS_PROXY")` sin registrar credenciales del proxy.
+- **Evita fugas de tokens y parámetros de consulta:** registra siempre `request.url.host` y `request.url.path`, nunca `str(request.url)`. Omite `Authorization`, `Cookie` y `X-API-Key` en los hooks y deja `httpx` y `httpcore` en `WARNING`. LogBrew también redacta `authorization`, `cookie`, `password`, `secret`, `api_key` y `*token` en el servidor. Consulta [Captura segura](/es/guides/safe-capture).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Opción OpenTelemetry HTTPXClientInstrumentor (OTLP/HTTP)</h2>
+
+Si tu servicio Python ya exporta spans OpenTelemetry directamente a LogBrew por OTLP/HTTP (`https://api.logbrew.co/v1/traces` y `https://api.logbrew.co/v1/logs`), adjunta `HTTPXClientInstrumentor` (`opentelemetry-instrumentation-httpx` `0.67b2`) a tu cliente compartido en lugar de `instrument_httpx_client_with_logbrew_spans()`:
+
+```bash
+python3 -m pip install "opentelemetry-sdk>=1.39.0" "opentelemetry-exporter-otlp-proto-http>=1.39.0" "opentelemetry-instrumentation-httpx>=0.67b2"
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_SERVER_API_KEY}"
+export OTEL_SERVICE_NAME="billing-api"
+export OTEL_BSP_SCHEDULE_DELAY="1000"
+```
+
+```python
+import httpx
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+http_client = httpx.AsyncClient(
+    http2=True,
+    timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0),
+    limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+)
+HTTPXClientInstrumentor().instrument_client(http_client)
+```
+
+Usa `instrument_httpx_client_with_logbrew_spans()` o `HTTPXClientInstrumentor`, nunca ambos en el mismo cliente, para evitar spans hijos duplicados. LogBrew acepta peticiones OTLP/HTTP de hasta `4 MiB` sin comprimir y `16,384` registros por lote. Consulta [Enviar datos OpenTelemetry](/es/guides/opentelemetry) para ver todos los límites OTLP y pipelines del Collector.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica la entrega con CLI, seguimiento en vivo y MCP</h2>
+
+<Steps>
+  <Step title="Ejecuta logbrew doctor">
+    Confirma autenticación, configuración del proyecto y estado de ingesta:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Punto de verificación:** `logbrew doctor` confirma que `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` y `logs` pasan correctamente.
+  </Step>
+
+  <Step title="Lee logs de HTTPX, trazas enlazadas e incidencias">
+    Consulta registros de latencia saliente, avisos de reintento, trazas enlazadas e incidencias de timeout, o sigue eventos en tiempo real con [Seguimiento en vivo](/es/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service billing-api --search "httpx.outbound_completed" --since 15m --json
+    logbrew read traces --service billing-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service billing-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Punto de verificación:** `logbrew read logs` devuelve registros `httpx.outbound_completed` con `host`, `path`, `status_code` y `duration_ms` sin cabeceras `Authorization`, `logbrew read trace` enlaza el span HTTPX bajo el span padre de FastAPI y `logbrew watch logs` transmite los registros nuevos en NDJSON.
+  </Step>
+
+  <Step title="Investiga destinos lentos y tormentas de reintentos con MCP">
+    Conecta cualquier agente de código al servidor MCP alojado de LogBrew en `https://logbrew.co/mcp` para usar las 40 herramientas MCP alojadas (28 de lectura, 9 de escritura y 3 destructivas). Las herramientas iniciales (`projects_list`, `issues_list` e `issues_investigate`) cargan al instante, mientras que `logs_list`, `traces_list` y `metrics_list` cargan bajo demanda:
+
+    ```text
+    In my production LogBrew project, find billing-api httpx.transport_error and httpx.retry_scheduled logs from the last 30 minutes, group PoolTimeout and ReadTimeout counts by upstream host, and inspect the slowest linked trace. Do not change code yet.
+    ```
+
+    Consulta [Conectar un agente de IA con MCP](/es/guides/mcp) para la configuración OAuth y URLs de solo lectura.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Solución de problemas</h2>
+
+| Síntoma | Causa | Solución |
+| --- | --- | --- |
+| `ModuleNotFoundError: No module named 'httpx'` | `httpx` no está instalado en el entorno virtual o Conda activo que ejecuta Python. | Ejecuta `python3 -m pip install "httpx[http2]>=0.29.0"` con el mismo intérprete que lanza tu aplicación. |
+| `ImportError` al activar `http2=True` | Falta la dependencia opcional `h2` para HTTP/2. | Instala el extra HTTP/2 con `python3 -m pip install "httpx[http2]>=0.29.0"`. |
+| Picos de `httpx.PoolTimeout` bajo carga | La concurrencia supera `max_connections` o cada corrutina crea un cliente sin cerrar. | Comparte un `httpx.AsyncClient` en `lifespan`, ajusta `max_connections` y limita la concurrencia con `asyncio.Semaphore`. |
+| El servicio destino inicia una traza nueva en vez de continuar la actual | No está conectado `instrument_httpx_client_with_logbrew_spans()` ni `HTTPXClientInstrumentor`, o la llamada corrió sin contexto activo. | Envuelve una vez el `httpx.AsyncClient` compartido y úsalo dentro de una petición FastAPI o un bloque `use_logbrew_trace(...)`. |
+| Cada llamada HTTPX saliente genera dos spans | Se aplicaron tanto `instrument_httpx_client_with_logbrew_spans()` como `HTTPXClientInstrumentor` al mismo cliente. | Mantén un solo instrumentador de spans por `AsyncClient` y usa `event_hooks` solo para logs estructurados. |
+| Aparecen tokens de consulta o claves API en la consola | El logger por defecto `httpx` corre en `INFO` e imprime URLs completas con parámetros. | Configura `logging.getLogger("httpx").setLevel(logging.WARNING)` y registra solo `url.host` y `url.path` en `on_response`. |
+| Los últimos logs se pierden al terminar un script | `LogBrewClient` encoló eventos en el hilo secundario y el proceso cerró antes de vaciarlos. | Ejecuta `await http_client.aclose()` y `lb_client.shutdown()` dentro de un bloque `finally`. |
+
+Documentación relacionada: [Logging en Python](/es/guides/python-logging),
+[Enviar logs de Python a LogBrew](/es/guides/send-python-logs),
+[FastAPI](/es/guides/fastapi), [Uvicorn](/es/guides/uvicorn),
+[Gunicorn](/es/guides/gunicorn), [Django](/es/guides/django), [Flask](/es/guides/flask),
+[Loguru](/es/guides/loguru), [pytest](/es/guides/pytest),
+[Enviar datos OpenTelemetry](/es/guides/opentelemetry),
+[OpenTelemetry Collector](/es/guides/opentelemetry-collector),
+[Logging estructurado](/es/concepts/structured-logging),
+[Captura segura](/es/guides/safe-capture), [Seguimiento en vivo](/es/guides/live-tail),
+[Integración de SDK](/es/guides/sdk-ingestion), [Verificar configuración](/es/guides/verify-setup),
+[Usar la CLI](/es/guides/cli) y [Conectar un agente de IA con MCP](/es/guides/mcp).
+
+Más en logbrew.co: [Guía de logging en Python](https://logbrew.co/en/guides/python-logging),
+[Guía de logging en FastAPI](https://logbrew.co/en/guides/fastapi-logging),
+[Guía de propagación de Trace ID](https://logbrew.co/en/guides/trace-id),
+[Ejemplos de formato de logs estructurados](https://logbrew.co/en/guides/log-format),
+[Gestión de logs en LogBrew](https://logbrew.co/en/logs)
+y [Precios de LogBrew](https://logbrew.co/en/pricing).
+
+</section>
