@@ -1,0 +1,260 @@
+---
+title: "Apache Cassandra 监控：JMX 指标与日志"
+sidebarTitle: "Apache Cassandra"
+description: "通过 OpenTelemetry Collector OTLP/HTTP 将 Apache Cassandra JMX 指标、system.log 告警日志与 CQL 驱动链路发送至 LogBrew，再使用 CLI 与 MCP 排查读写高延迟、压缩积压和墓碑扫描问题。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供无需信用卡的充裕免费额度。
+
+使用 [OpenTelemetry Collector Contrib](/zh-Hans/guides/opentelemetry-collector)（`0.167.0`）与 OpenTelemetry 埋点，通过 OTLP/HTTP（`https://api.logbrew.co`）将 Apache Cassandra JMX 指标、`system.log` 告警日志以及应用侧 CQL 驱动链路发送至 LogBrew。单个 Collector 通过 `jmx` 接收器（`target_system: cassandra,jvm`）采集 Cassandra 与 JVM MBean 指标，通过 `file_log` 跟踪 `/var/log/cassandra/system.log`，同时应用链路追踪将慢 CQL 查询和墓碑告警关联到活跃请求链路中。
+
+| Cassandra 信号或接收器 | LogBrew 类型 | 说明 |
+| --- | --- | --- |
+| `cassandra.client.request.count` 与 `cassandra.client.request.error.count` | 计数器指标 | 读、写与范围切片吞吐量以及协调节点错误数 |
+| `cassandra.client.request.read.latency.99p` 与 `write.latency.99p` | 仪表指标 | 客户端读写操作的协调节点 p99 延迟 |
+| `cassandra.compaction.tasks.pending` 与 `tasks.completed` | 仪表与计数器 | 待执行压缩任务积压量与已完成的 SSTable 合并数 |
+| `cassandra.storage.load.count` 与 `storage.total_hints.count` | 仪表与计数器 | 各节点磁盘占用量以及针对不可达副本暂存的 hints 数量 |
+| `jvm.gc.collections.count` 与 `jvm.memory.heap.used` | 计数器与仪表 | 各节点的垃圾回收停顿次数与 JVM 堆内存使用量 |
+| 节点日志（针对 `system.log` 的 `file_log`） | 日志流 | 墓碑扫描告警、丢弃写入告警与节点生命周期日志 |
+
+- **仅限回环绑定 JMX：** 将 Cassandra JMX 绑定到 `127.0.0.1:7199`（切勿绑定 `0.0.0.0`），或在需要跨网访问时强制启用 TLS 与密码认证，防止远程主机调用 JMX MBean。
+- **在节点旁部署同机 Collector：** 在每个 Cassandra 节点旁运行配置了 `target_system: cassandra,jvm` 的 OpenTelemetry Collector Contrib，使 JMX 流量留在本地，OTLP/HTTP 通过 TLS 导出。
+- **控制 OTLP/HTTP 批量上限：** 保持 `compression: gzip`（不要使用 `zstd`），并将 `sending_queue.batch.max_size` 限制在 `16384` 以内，确保每次请求未压缩大小低于 4 MiB。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 准备 Apache Cassandra `4.1` 及以上版本、用于运行 OpenTelemetry JMX Metric Gatherer JAR（`opentelemetry-jmx-metrics.jar`）的 Java `11` 及以上运行时，以及 OpenTelemetry Collector Contrib `0.167.0` 及以上版本。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 或 `cli` 密钥同样支持 OTLP 写入，`read` 密钥仅用于查询数据。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_INGEST_KEY` 与 JMX 凭据保存在密钥管理器或 Shell 环境变量中，切勿将凭据提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create cassandra-prod --kind server --runtime other --environment production \
+  --ingest-key-file "$HOME/.logbrew/cassandra-prod.server" --json
+export LOGBREW_INGEST_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/cassandra-prod.server")"
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 Cassandra 与 OpenTelemetry Collector</h2>
+
+<Steps>
+  <Step title="验证本地 JMX 访问与节点基线状态">
+    确认 Cassandra 在回环地址 `127.0.0.1:7199` 暴露 JMX（`cassandra-env.sh`
+    中设置 `LOCAL_JMX=yes`），然后使用 `nodetool` 检查集群环状态、线程池和待压缩任务：
+
+    ```bash
+    nodetool status
+    nodetool tpstats
+    nodetool compactionstats -H
+    ```
+
+    确认 Collector 服务账户具备 `/var/log/cassandra/system.log` 的读取权限。
+    当查询超过 `tombstone_warn_threshold` 或高负载下副本丢弃写入时，Cassandra
+    会将告警写入该日志文件。
+
+    **检查点：** `nodetool status` 显示全部节点为 `UN`，`nodetool tpstats`
+    的阻塞阶段为 0，且 `system.log` 持续记录节点活动。
+  </Step>
+
+  <Step title="编写 Collector 配置及可选应用侧 CQL 追踪">
+    保存 `otel-collector.yaml` 以采集 Cassandra 与 JVM JMX 指标并跟踪
+    `/var/log/cassandra/system.log`。在每条流水线中将 `memory_limiter` 放在首位，
+    保持 `endpoint` 为不含信号路径后缀的 `https://api.logbrew.co`，并使用
+    `sending_queue.batch` 替代已弃用的独立 `batch` 处理器。切换标签页即可将
+    Java 或 Python CQL 驱动查询关联到活跃 HTTP 请求链路中。
+
+    <CodeGroup>
+
+    ```yaml otel-collector.yaml
+    receivers:
+      jmx/cassandra:
+        jar_path: /opt/opentelemetry-jmx-metrics.jar
+        endpoint: service:jmx:rmi:///jndi/rmi://127.0.0.1:7199/jmxrmi
+        target_system: cassandra,jvm
+        collection_interval: 30s
+      file_log:
+        include:
+          - /var/log/cassandra/system.log
+        start_at: end
+        include_file_path: true
+        multiline:
+          line_start_pattern: "^(INFO|WARN|ERROR|DEBUG)\\s+\\["
+        resource:
+          service.name: cassandra-node-1
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      resource/cassandra:
+        attributes:
+          - { key: service.name, value: cassandra-node-1, action: insert }
+          - { key: deployment.environment.name, value: production, action: insert }
+
+    exporters:
+      otlp_http/logbrew:
+        endpoint: https://api.logbrew.co
+        compression: gzip
+        headers:
+          x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+        retry_on_failure: { enabled: true }
+        sending_queue:
+          enabled: true
+          batch: { flush_timeout: 5s, max_size: 4096 }
+
+    service:
+      pipelines:
+        metrics:
+          receivers: [jmx/cassandra]
+          processors: [memory_limiter, resource/cassandra]
+          exporters: [otlp_http/logbrew]
+        logs:
+          receivers: [file_log]
+          processors: [memory_limiter, resource/cassandra]
+          exporters: [otlp_http/logbrew]
+    ```
+
+    ```bash Java (OpenTelemetry Java agent)
+    # Download opentelemetry-javaagent.jar to /opt/opentelemetry-javaagent.jar
+    export OTEL_SERVICE_NAME="orders-api"
+    export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+    export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.logbrew.co"
+    export OTEL_EXPORTER_OTLP_HEADERS="x-logbrew-key=${LOGBREW_INGEST_KEY}"
+    export OTEL_INSTRUMENTATION_CASSANDRA_STATEMENT_SANITIZER_ENABLED="true"
+
+    java -javaagent:/opt/opentelemetry-javaagent.jar -jar orders-api.jar
+    ```
+
+    ```python Python (OpenTelemetry cassandra-driver)
+    # pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http opentelemetry-instrumentation-cassandra cassandra-driver
+    import os
+    from opentelemetry import trace
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.cassandra import CassandraInstrumentor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider = TracerProvider(resource=Resource.create({"service.name": "orders-api"}))
+    provider.add_span_processor(
+        BatchSpanProcessor(
+            OTLPSpanExporter(
+                endpoint="https://api.logbrew.co/v1/traces",
+                headers={"x-logbrew-key": os.environ["LOGBREW_INGEST_KEY"]},
+            )
+        )
+    )
+    trace.set_tracer_provider(provider)
+    CassandraInstrumentor().instrument()
+    ```
+
+    </CodeGroup>
+
+    在 Java 代理中保持语句脱敏开启，防止 CQL 原始字面量进入 Span 属性。
+    若 JMX 通过私网而非回环访问，请在 `cassandra-env.sh` 中启用
+    `jmxremote.authenticate=true` 与 `jmxremote.ssl=true`，并在 `jmx/cassandra`
+    中配置 `username`、`password` 和 `keystore_path`。
+  </Step>
+
+  <Step title="验证 Collector 配置并启动发送">
+    在启动服务或容器前，使用 OpenTelemetry Collector Contrib `0.167.0` 校验
+    `otel-collector.yaml`：
+
+    ```bash
+    docker run --rm \
+      -e LOGBREW_INGEST_KEY \
+      -v "$PWD/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+      otel/opentelemetry-collector-contrib:0.167.0 \
+      validate --config=/etc/otelcol-contrib/config.yaml
+    ```
+
+    **检查点：** `validate` 以退出码 `0` 结束，且首个 30 秒采集周期结束后
+    Collector 日志中未出现 HTTP `401`、`404`、`413` 或 `415` 导出错误。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI 与 MCP 验证 Cassandra 遥测</h2>
+
+<Steps>
+  <Step title="通过 CLI 检查 Cassandra 指标、日志与链路">
+    等待一个采集周期后，使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）
+    检查项目健康度、Cassandra JMX 指标、节点日志和 CQL 驱动链路：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read metrics --service cassandra-node-1 --since 15m --json
+    logbrew read logs --service cassandra-node-1 --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    ```
+
+    **检查点：** `logbrew doctor` 通过全部 7 项检查，`logbrew read metrics`
+    在 `cassandra-node-1` 下返回 `cassandra.client.request.count`、
+    `cassandra.compaction.tasks.pending` 和 `jvm.memory.heap.used`，且
+    `logbrew read logs` 返回来自 `system.log` 的日志记录。
+  </Step>
+
+  <Step title="通过 MCP 调查 Cassandra 延迟尖峰">
+    将任意 AI 编程智能体连接到 `https://logbrew.co/mcp`，即可调用全部 40 个
+    托管 MCP 工具（28 个只读、9 个写入、3 个删除），包括 `metrics_list`、
+    `metrics_series`、`logs_list`、`traces_list` 和 `issues_investigate`：
+
+    ```text
+    In my production LogBrew project, inspect cassandra-node-1 metrics over the last 60 minutes for spikes in cassandra.client.request.read.latency.99p, cassandra.compaction.tasks.pending, or jvm.gc.collections.count. Correlate any spike with tombstone warnings in cassandra-node-1 logs and slow orders-api CQL traces. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参阅[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+    如需在 p99 读取延迟、压缩积压或丢弃写入上升时通知 Slack、Discord、Teams、
+    邮件或 Webhook，请配置[告警](/zh-Hans/guides/alerting)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Collector 记录 HTTP `401` 或 `Invalid ingest key` | `LOGBREW_INGEST_KEY` 未设置、已吊销或误用了 `read` 密钥。 | 导出有效的 `server`、`sdk` 或 `cli` 密钥（`lbw_ingest_...`）并重启 Collector。 |
+| Collector 记录 HTTP `404` | `endpoint` 中填写了 `/v1/metrics` 或 `/v1/logs` 而非基础主机地址。 | 将 `endpoint: https://api.logbrew.co` 设为根地址，由导出器自动拼接信号路径。 |
+| Collector 记录 HTTP `413` 或 `415` | 单个批次超过 4 MiB 未压缩大小或 16,384 个数据点，或使用了不支持的压缩格式。 | 保持 `compression: gzip`，调低 `sending_queue.batch.max_size`，并检查[账户用量](/zh-Hans/reference/account-usage#account-usage)。 |
+| `jmx/cassandra` 无法连接端口 `7199` | Collector 主机未安装 Java、`jar_path` 路径错误或 JMX 端口未开启。 | 安装 Java `11` 或更高版本，核对 `opentelemetry-jmx-metrics.jar` 路径并确认 `127.0.0.1:7199` 正在监听。 |
+| 收到 `jvm.*` 指标但缺少 `cassandra.*` 指标 | `target_system` 遗漏了 `cassandra`，或 JMX 认证阻止了 MBean 读取。 | 设置 `target_system: cassandra,jvm` 并确认 JMX 用户可读 `org.apache.cassandra.metrics`。 |
+| `system.log` 告警未出现在 LogBrew 中 | Collector 用户无权读取日志，或多行合并正则与日志前缀不匹配。 | 授予 `/var/log/cassandra/system.log` 读取权限，并使 `line_start_pattern` 与 logback 格式一致。 |
+
+相关文档：[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[PostgreSQL](/zh-Hans/guides/postgresql)、
+[MySQL](/zh-Hans/guides/mysql)、
+[SQL Server](/zh-Hans/guides/sql-server)、
+[MongoDB](/zh-Hans/guides/mongodb)、
+[Redis](/zh-Hans/guides/redis)、
+[Java](/zh-Hans/guides/java)、
+[Docker](/zh-Hans/guides/docker)、
+[Kubernetes](/zh-Hans/guides/kubernetes)、
+[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、
+[验证配置](/zh-Hans/guides/verify-setup)、
+[使用 CLI](/zh-Hans/guides/cli) 与
+[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[LogBrew 日志管理](https://logbrew.co/en/logs)、
+[OpenTelemetry Collector 指南](https://logbrew.co/en/guides/otel-collector)、
+[对比监控工具](https://logbrew.co/en/guides/monitoring-comparison)
+与[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
