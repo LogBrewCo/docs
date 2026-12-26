@@ -1,0 +1,416 @@
+---
+title: "Kysely SQL query logs, slow queries, and errors"
+sidebarTitle: "Kysely"
+description: "Log Kysely TypeScript slow SQL queries and errors with @logbrew/node without bind PII, capture PostgreSQL migrations, and triage in CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+TypeScript backends running Kysely (`kysely` `0.29.10`) over [PostgreSQL](/guides/postgresql) (`pg` `8.23.1`) rely on compile-time `Selectable`, `Insertable`, `Updateable`, and `Generated` row types alongside `kysely-codegen` and `kysely-ctl`. Production SQL blind spots still happen: printing `event.query.parameters` writes customer emails, tokens, and secrets directly into logs, slow paginated queries and empty `where("id", "in", [])` predicates hide until latency spikes, and short-lived `Migrator.migrateToLatest()` runs or Better Auth `DEFAULT_MIGRATION_TABLE` version mismatches exit before reporting DDL failures. This guide wires Kysely's built-in `log(event)` hook, `instrumentLogBrewPgClient()`, and `Migrator` error capture with `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`) so every slow SQL template, failed transaction, and migration error arrives in LogBrew with zero raw bind values.
+
+| Kysely signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Slow and failed SQL queries | `log(event)` callback calling `captureLogBrewLog()` and `getActiveLogBrewTrace()` | `logs`, `traces` | Parameterized `event.query.sql`, `duration_ms`, `param_count`, `pg_code`, and active `trace_id` with zero bind values |
+| PostgreSQL driver spans | `instrumentLogBrewPgClient(pool, ...)` on the `pg.Pool` passed to `PostgresDialect` | `traces` | Child `postgresql` spans with `db.operation.name`, `rowCount`, and `durationMs` on the active request trace |
+| Schema and Better Auth migrations | `Migrator.migrateToLatest()` wrapper with `createIssueAttributesFromError()` and `logbrew.shutdown()` | `logs`, `issues` | `DEFAULT_MIGRATION_TABLE` export mismatches, failed DDL steps, and lock timeouts in CI or deploy jobs |
+| Zero-PII verification in CI | `createLogBrewNodeClient({ serverApiKey, automaticDelivery: false })` with `client.previewJson()` | Local test | Proves synthetic bind parameters never appear in queued `kysely.query.slow` or `kysely.query.failed` batches |
+
+- **Log parameterized SQL, never `event.query.parameters`:** record only `event.query.sql`, `event.queryDurationMillis`, and `event.query.parameters.length` so bind values stay out of telemetry.
+- **Pair `log(event)` with `instrumentLogBrewPgClient()`:** `instrumentLogBrewPgClient()` emits child `postgresql` spans on your `pg.Pool`, while `log(event)` captures `kysely.query.slow` and `kysely.query.failed` structured logs.
+- **Flush short-lived migration jobs in `finally`:** call `await db.destroy()` and `await logbrew.shutdown()` after `migrator.migrateToLatest()` so failed DDL runs deliver issues before the container exits.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js `20` or newer with TypeScript, `kysely` (`0.29.10`), `pg` (`8.23.1`), `@logbrew/node` (`0.1.40`), and `@logbrew/sdk` (`0.1.60`).
+- Create a project and a `server` ingest key with the [LogBrew CLI](/guides/cli) (`v0.1.102`) and store it in an owner-only file. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` and `DATABASE_URL` in your secret manager or local `0600` file, never in source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders"
+```
+
+Install Kysely, `pg`, and LogBrew packages:
+
+```bash
+npm install kysely pg @logbrew/node @logbrew/sdk
+```
+
+In a Bun project, install the same packages with `bun add`. When `serverApiKey` is omitted in `createLogBrewNodeClient()`, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Instrument Kysely log(event) without leaking bind values</h2>
+
+Kysely's `log(event)` callback receives `event.query.sql` (the parameterized SQL template with `$1`, `$2` placeholders), `event.query.parameters` (the raw bind values), and `event.queryDurationMillis`. Log only the sanitized SQL template, duration, parameter count, and structured PostgreSQL error code so sensitive bind values never enter logs.
+
+<Steps>
+  <Step title="Create a PII-safe Kysely client and instrumented pg pool">
+    Save `src/db-types.ts` for your `Generated`, `Selectable`, `Insertable`, and `Updateable` row types, and `src/db.ts` for your shared `@logbrew/node` client, `pg.Pool` span instrumentation, and Kysely `log(event)` handler.
+
+    <CodeGroup>
+
+    ```ts src/db-types.ts
+    import type { Generated, Insertable, Selectable, Updateable } from "kysely";
+
+    export interface OrdersTable {
+      id: Generated<number>;
+      account_id: string;
+      status: "pending" | "paid" | "failed";
+      total_cents: number;
+      created_at: Generated<Date>;
+    }
+
+    export interface Database {
+      orders: OrdersTable;
+    }
+
+    export type OrderRow = Selectable<OrdersTable>;
+    export type NewOrder = Insertable<OrdersTable>;
+    export type OrderPatch = Updateable<OrdersTable>;
+    ```
+
+    ```ts src/db.ts
+    import { Kysely, PostgresDialect, type LogEvent } from "kysely";
+    import { Pool } from "pg";
+    import {
+      captureLogBrewLog,
+      createLogBrewNodeClient,
+      getActiveLogBrewTrace,
+      instrumentLogBrewPgClient
+    } from "@logbrew/node";
+    import type { LogBrewClient } from "@logbrew/sdk";
+    import type { Database } from "./db-types";
+
+    export const logbrew = createLogBrewNodeClient();
+    const SLOW_QUERY_MS = 200;
+
+    export function sanitizeSqlTemplate(sqlText: string): string {
+      return sqlText.replaceAll(/\s+/gu, " ").trim().slice(0, 300);
+    }
+
+    function extractPgCode(error: unknown): string {
+      if (typeof error === "object" && error !== null && "code" in error) {
+        const code = (error as { code?: unknown }).code;
+        if (typeof code === "string" && code.length > 0) return code;
+      }
+      return "UNKNOWN";
+    }
+
+    export function createKyselyLogger(
+      client: LogBrewClient,
+      slowQueryMs: number = SLOW_QUERY_MS
+    ): (event: LogEvent) => void {
+      return (event: LogEvent) => {
+        const sql = sanitizeSqlTemplate(event.query.sql);
+        const durationMs = Math.round(event.queryDurationMillis);
+        const paramCount = event.query.parameters.length;
+        const trace = getActiveLogBrewTrace();
+        const traceMeta = trace ? { trace_id: trace.traceId } : {};
+
+        // Never log event.query.parameters; emit parameterized SQL and count only.
+        if (event.level === "error") {
+          const errorName = event.error instanceof Error ? event.error.name : "SqlError";
+          captureLogBrewLog(client, {
+            message: "kysely.query.failed",
+            level: "error",
+            logger: "kysely",
+            metadata: {
+              sql,
+              duration_ms: durationMs,
+              param_count: paramCount,
+              error_name: errorName,
+              pg_code: extractPgCode(event.error),
+              ...traceMeta
+            }
+          });
+          return;
+        }
+
+        if (event.queryDurationMillis >= slowQueryMs) {
+          captureLogBrewLog(client, {
+            message: "kysely.query.slow",
+            level: "warn",
+            logger: "kysely",
+            metadata: {
+              sql,
+              duration_ms: durationMs,
+              param_count: paramCount,
+              ...traceMeta
+            }
+          });
+        }
+      };
+    }
+
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+    export const pgTracing = instrumentLogBrewPgClient(pool, {
+      client: logbrew,
+      databaseName: "orders",
+      metadata: { component: "kysely-pool" }
+    });
+
+    export const db = new Kysely<Database>({
+      dialect: new PostgresDialect({ pool }),
+      log: createKyselyLogger(logbrew)
+    });
+    ```
+
+    </CodeGroup>
+
+    `extractPgCode()` records PostgreSQL error codes such as `23505` or `57014` without copying raw `DETAIL` strings that can echo conflicting column values into logs.
+  </Step>
+
+  <Step title="Guard empty IN arrays, transactions, and graceful shutdown">
+    Save `src/orders.ts` to guard empty `where("id", "in", [])` arrays before querying, group multi-statement writes in `db.transaction().execute(...)`, and flush queued logs on `SIGTERM`:
+
+    ```ts src/orders.ts
+    import { db, logbrew } from "./db";
+    import type { OrderRow } from "./db-types";
+
+    export async function findOrdersByIds(ids: readonly number[]): Promise<OrderRow[]> {
+      if (ids.length === 0) return [];
+      return db
+        .selectFrom("orders")
+        .selectAll()
+        .where("id", "in", ids)
+        .orderBy("created_at", "desc")
+        .limit(100)
+        .execute();
+    }
+
+    export async function markOrderPaid(orderId: number): Promise<void> {
+      await db.transaction().execute(async (trx) => {
+        await trx
+          .updateTable("orders")
+          .set({ status: "paid" })
+          .where("id", "=", orderId)
+          .executeTakeFirstOrThrow();
+      });
+    }
+
+    process.once("SIGTERM", async () => {
+      await db.destroy();
+      await logbrew.shutdown();
+    });
+    ```
+
+    **Checkpoint:** run a query slower than `200` ms or trigger a constraint error in staging. LogBrew receives `kysely.query.slow` or `kysely.query.failed` containing parameterized `$1` SQL, `duration_ms`, and `param_count`, correlated with the `postgresql` child span and zero raw parameter values.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Track PostgreSQL and Better Auth migration errors</h2>
+
+Kysely migrations run through `Migrator` (`kysely`) or `kysely-ctl` during deploys and CI jobs. When apps pair Kysely `0.29` with [Better Auth](/guides/better-auth), mismatched or duplicate `kysely` versions in `node_modules` can break `DEFAULT_MIGRATION_TABLE` imports or fail bootstrap DDL. Wrap `migrator.migrateToLatest()` with `logbrew.issue()` and `logbrew.shutdown()` in `finally`, and verify zero parameter leakage locally with `client.previewJson()`:
+
+<CodeGroup>
+
+```bash Run migrations
+LOGBREW_RELEASE="orders-api@1.0.1" npx tsx scripts/migrate.ts
+```
+
+```ts scripts/migrate.ts
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { DEFAULT_MIGRATION_TABLE, FileMigrationProvider, Migrator } from "kysely";
+import { captureLogBrewLog } from "@logbrew/node";
+import { createIssueAttributesFromError } from "@logbrew/sdk";
+import { db, logbrew } from "../src/db";
+
+async function runMigrations(): Promise<void> {
+  const migrator = new Migrator({
+    db,
+    provider: new FileMigrationProvider({
+      fs,
+      path,
+      migrationFolder: path.join(process.cwd(), "migrations")
+    })
+  });
+
+  const started = Date.now();
+  const { error, results } = await migrator.migrateToLatest();
+  const failedNames: string[] = [];
+
+  for (const item of results ?? []) {
+    if (item.status === "Success") {
+      captureLogBrewLog(logbrew, {
+        message: "kysely.migration.applied",
+        level: "info",
+        logger: "kysely-migrator",
+        metadata: { migration_name: item.migrationName, direction: item.direction }
+      });
+    } else if (item.status === "Error") {
+      failedNames.push(item.migrationName);
+      captureLogBrewLog(logbrew, {
+        message: "kysely.migration.failed",
+        level: "error",
+        logger: "kysely-migrator",
+        metadata: { migration_name: item.migrationName, direction: item.direction }
+      });
+    }
+  }
+
+  if (error) {
+    const err = error instanceof Error ? error : new Error("Kysely migration failed");
+    logbrew.issue(
+      createIssueAttributesFromError(err, {
+        mechanism: "kysely.migration",
+        handled: true,
+        metadata: {
+          migration_table: DEFAULT_MIGRATION_TABLE,
+          duration_ms: Date.now() - started,
+          failed_migrations: failedNames.join(",") || "unknown"
+        }
+      })
+    );
+    throw err;
+  }
+}
+
+try {
+  await runMigrations();
+} finally {
+  await db.destroy();
+  await logbrew.shutdown();
+}
+```
+
+```ts tests/kysely-privacy.test.ts
+import assert from "node:assert/strict";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { createKyselyLogger } from "../src/db";
+
+const client = createLogBrewNodeClient({
+  serverApiKey: "lbw_ingest_example",
+  automaticDelivery: false
+});
+
+const logger = createKyselyLogger(client, 0);
+const secretBind = "SYNTHETIC_SECRET_BIND_VALUE";
+
+logger({
+  level: "query",
+  queryDurationMillis: 245,
+  query: {
+    sql: "SELECT id FROM orders WHERE account_id = $1",
+    parameters: [secretBind],
+    query: { kind: "SelectQueryNode" }
+  }
+} as Parameters<typeof logger>[0]);
+
+const preview = client.previewJson();
+assert.equal(preview.includes("kysely.query.slow"), true);
+assert.equal(preview.includes("SELECT id FROM orders WHERE account_id = $1"), true);
+assert.equal(preview.includes(secretBind), false);
+client.purgePendingEvents();
+```
+
+</CodeGroup>
+
+| Privacy or reliability control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Parameterized SQL only | Log `event.query.sql` and `event.query.parameters.length` | Keeps emails, API keys, and query bind values out of LogBrew logs. |
+| Structured PostgreSQL error codes | Record `error_name` and `pg_code` via `extractPgCode()` | Captures constraint and timeout causes without leaking `DETAIL` column values. |
+| Empty `IN` array guard | Return early when `ids.length === 0` before `.where("id", "in", ids)` | Prevents invalid predicates and surprise full-table or error behavior in paginated handlers. |
+| Single `kysely` version pin | Align one `kysely` (`0.29.10`) resolution with Better Auth adapters | Prevents `DEFAULT_MIGRATION_TABLE` export errors during auth and schema bootstrap. |
+| Local dry-run privacy check | Assert `client.previewJson()` excludes synthetic bind markers in CI | Catches accidental parameter logging before a pull request merges. |
+
+LogBrew also redacts `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` metadata keys server-side. See [Safe capture](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm API connectivity, authentication, project access, and ingest readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read Kysely slow-query logs, traces, and migration issues">
+    Inspect slow SQL templates, query failures, linked PostgreSQL spans, and migration issues, or stream live records with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "kysely.query" --since 15m --json
+    logbrew read logs --service orders-api --search "kysely.migration" --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns `kysely.query.slow` and `kysely.query.failed` records with parameterized `sql`, `duration_ms`, and `param_count` and zero raw bind values, while `logbrew read trace` links `postgresql` child spans under the HTTP request trace.
+  </Step>
+
+  <Step title="Triage slow SQL queries and migration errors with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and `issues_investigate`) load immediately, while `logs_list`, `traces_list`, and `metrics_list` load on demand:
+
+    ```text
+    In my orders-api LogBrew project, group kysely.query.slow and kysely.query.failed logs from the last 24 hours by sql template and pg_code, link the slowest queries to their traces, and check whether any kysely.migration issues fired after the last release. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Raw emails, passwords, or tokens appear in SQL logs | Code logged `event.query.parameters` or copied PostgreSQL `DETAIL` text from `event.error`. | Emit only `event.query.sql`, `event.query.parameters.length`, `error_name`, and `pg_code`, and assert zero leaks with `client.previewJson()`. |
+| `DEFAULT_MIGRATION_TABLE` export error with Better Auth | Lockfile resolved mismatched or duplicate `kysely` copies between app code and Better Auth adapters. | Pin one `kysely` (`0.29.10`) version across workspaces and reinstall before running `migrator.migrateToLatest()`. |
+| Empty `where("id", "in", [])` calls return unexpected errors | Passing an empty array to `in` produces an invalid or degenerate SQL predicate. | Return early when the array is empty before executing `.where("id", "in", ids)`. |
+| `kysely.query.slow` logs arrive without `trace_id` | Kysely ran outside an instrumented HTTP request scope. | Register `@logbrew/node` HTTP middleware or a framework integration ahead of your route handlers. |
+| Failed `Migrator.migrateToLatest()` runs vanish in CI | The one-shot migration script exited before buffered logs and issues flushed. | Call `await db.destroy()` and `await logbrew.shutdown()` inside a `finally` block. |
+| High query volume fills log quota quickly | `log(event)` emitted every `event.level === "query"` record instead of slow queries only. | Gate `query` events on `event.queryDurationMillis >= SLOW_QUERY_MS` and rely on `instrumentLogBrewPgClient()` for spans. |
+
+Related docs: [PostgreSQL](/guides/postgresql), [Node.js logging](/guides/node-logging),
+[Better Auth](/guides/better-auth), [Safe capture](/guides/safe-capture),
+[Prisma](/guides/prisma), [Drizzle ORM](/guides/drizzle),
+[SQLAlchemy](/guides/sqlalchemy), [Zod](/guides/zod),
+[NestJS](/guides/nestjs), [Bun](/guides/bun),
+[Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting),
+[Live tail](/guides/live-tail), [SDK integration](/guides/sdk-ingestion),
+[Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli),
+and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format),
+[Pino logger guide](https://logbrew.co/en/guides/pino-logger),
+and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
