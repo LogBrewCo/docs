@@ -1,0 +1,447 @@
+---
+title: "Ruff Python lint, format, and CI diagnostics"
+sidebarTitle: "Ruff"
+description: "Configure Ruff lint and format checks in pyproject.toml and CI, export JSON and GitHub Actions diagnostics with logbrew-sdk, and triage via CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Python teams use `ruff` (`0.17.8`) to run linting (`ruff check`), formatting (`ruff format`), and import sorting in one Rust binary configured in `pyproject.toml`. Uninstrumented Ruff pipelines leave three visibility gaps: GitHub Actions logs expire without showing which rule code or package directory fails most often, formatting and security lint violations accumulate across pull requests, and production triage rarely ties CI lint regressions back to the deployed commit SHA. This guide pairs `ruff check` (`--output-format json --output-file`, `--output-format github`) and `ruff format --check` (`--output-format json`, `--output-format github`) with `logbrew-sdk` (`0.1.38`) so CI diagnostics, rule counts, and release commits stream to LogBrew.
+
+| Ruff signal | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Local vs CI enforcement | `ruff check --fix` and `ruff format` locally; `ruff check` and `ruff format --check` in CI | `logs` | Formatting drift, unused imports, security lint rules, and unsorted imports before merge |
+| JSON and GitHub Actions output | `ruff check --output-format json --output-file` plus `ruff format --check --output-format json` and `--output-format github` | GitHub annotations and `logs` | Inline PR annotations plus structured diagnostic arrays (`code`, `name`, `filename`, `severity`, `location`, `fix`) |
+| Rule and package breakdown | Group parsed JSON diagnostics by `code`, `fix.applicability`, and relative top-level directory | `logs` and `metrics` | Top failing lint rules, safe-fixable backlog, and directories causing repeated CI failures |
+| Release commit correlation | `LOGBREW_RELEASE` tagged with `github.sha`, `LogBrewLoggingHandler`, and `create_issue_attributes_from_exception()` | `logs`, `issues`, and `releases` | Links CI lint failures, format drift, and runtime errors to one commit SHA |
+
+- **Pin an exact `ruff` version in CI.** Formatting output and default rule sets change across minor releases, so matching local and CI versions prevents unexpected formatter diffs.
+- **Write JSON reports outside checked directories.** Pass `--output-file "$RUNNER_TEMP/ruff-check.json"` to `ruff check` and redirect `ruff format --check --output-format json` stdout to `"$RUNNER_TEMP/ruff-format.json"`, because `ruff format` does not accept `--output-file`.
+- **Keep diagnostic metadata allowlisted.** Export rule codes, fix applicability counts, and relative directory buckets instead of raw source text or absolute runner paths.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Python `3.11` or newer with `ruff` (`0.17.8`) and `logbrew-sdk` (`0.1.38`).
+- Create a LogBrew project and a `server` ingest key with the [LogBrew CLI](/guides/cli) (`v0.1.102`). See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in your CI secret manager or an owner-only file. Never commit ingest keys to `pyproject.toml` or workflow YAML.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-api --kind server --runtime python --environment ci \
+  --ingest-key-file "$HOME/.logbrew/billing-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-api.server")"
+export LOGBREW_SERVICE_NAME="billing-api"
+export LOGBREW_ENVIRONMENT="ci"
+export LOGBREW_RELEASE="billing-api@1.4.0"
+```
+
+When you omit `api_key` in `LogBrewClient.create(...)`, `logbrew-sdk` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Configure Ruff in pyproject.toml and export CI diagnostics</h2>
+
+Match `service`, `environment`, and `release` across your Ruff CI reporter script and production deploys so CI lint diagnostics and runtime errors share one timeline in LogBrew.
+
+<Steps>
+  <Step title="Install Ruff and logbrew-sdk">
+    ```bash
+    python3 -m pip install "ruff==0.17.8" "logbrew-sdk>=0.1.38"
+    ```
+
+    In a `uv` project, run `uv add --dev "ruff==0.17.8"` and `uv add "logbrew-sdk>=0.1.38"`. Pinning `ruff==0.17.8` keeps `ruff format --check` consistent across local laptops and CI runners.
+  </Step>
+
+  <Step title="Add pyproject.toml rules, the CI reporter, and GitHub Actions">
+    Save the `pyproject.toml` Ruff configuration, CI reporter script, GitHub Actions workflow, and dry-run privacy test below. `scripts/report_ruff_ci.py` parses the JSON arrays written by `ruff check` and `ruff format --check`, converts absolute runner paths into relative directory buckets, logs a structured summary, records a `ruff.ci.violations` gauge, creates a `ruff.ci` issue when either check fails, and flushes in `finally:`.
+
+    <CodeGroup>
+
+    ```toml pyproject.toml
+    [tool.ruff]
+    target-version = "py313"
+    line-length = 100
+    extend-exclude = ["dist", "build", "reports"]
+
+    [tool.ruff.lint]
+    select = ["E", "F", "I", "B", "UP", "S"]
+    ignore = ["E501"]
+
+    [tool.ruff.lint.per-file-ignores]
+    "tests/**/*.py" = ["S101"]
+
+    [tool.ruff.format]
+    quote-style = "double"
+    indent-style = "space"
+    docstring-code-format = true
+    ```
+
+    ```python scripts/report_ruff_ci.py
+    from __future__ import annotations
+
+    import json
+    import logging
+    import os
+    import sys
+    import tempfile
+    import uuid
+    from collections import Counter
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        create_issue_attributes_from_exception,
+    )
+
+
+    def load_diagnostics(path_str: str) -> list[dict[str, object]]:
+        path = Path(path_str)
+        if not path.is_file():
+            return []
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
+    def relative_bucket(filename: object, root: Path) -> str:
+        if not isinstance(filename, str) or not filename:
+            return "root"
+        file_path = Path(filename)
+        try:
+            rel = (
+                file_path.resolve().relative_to(root.resolve())
+                if file_path.is_absolute()
+                else file_path
+            )
+        except ValueError:
+            rel = Path(file_path.name)
+        parts = rel.parts
+        return parts[0] if len(parts) > 1 else "root"
+
+
+    def summarize_diagnostics(
+        lint_items: list[dict[str, object]],
+        format_items: list[dict[str, object]],
+        root: Path,
+    ) -> dict[str, object]:
+        rule_counts: Counter[str] = Counter()
+        directory_counts: Counter[str] = Counter()
+        safe_fixable = 0
+        unsafe_fixable = 0
+
+        for item in lint_items + format_items:
+            code = str(item.get("code") or item.get("name") or "unknown")
+            rule_counts[code] += 1
+            directory_counts[relative_bucket(item.get("filename"), root)] += 1
+            fix = item.get("fix")
+            if isinstance(fix, dict):
+                applicability = fix.get("applicability")
+                if applicability == "safe":
+                    safe_fixable += 1
+                elif applicability == "unsafe":
+                    unsafe_fixable += 1
+
+        top_rules = [{"code": code, "count": count} for code, count in rule_counts.most_common(10)]
+        return {
+            "lint_violations": len(lint_items),
+            "format_violations": len(format_items),
+            "total_violations": len(lint_items) + len(format_items),
+            "safe_fixable_count": safe_fixable,
+            "unsafe_fixable_count": unsafe_fixable,
+            "top_rules": top_rules,
+            "directory_counts": dict(directory_counts.most_common(10)),
+        }
+
+
+    def main() -> int:
+        api_key = os.environ.get("LOGBREW_SERVER_API_KEY", "").strip()
+        if not api_key:
+            sys.stderr.write("LOGBREW_SERVER_API_KEY is unset; skipping Ruff CI telemetry export.\n")
+            return 0
+
+        default_dir = Path(tempfile.gettempdir())
+        lint_items = load_diagnostics(
+            os.environ.get("RUFF_CHECK_REPORT", str(default_dir / "ruff-check.json"))
+        )
+        format_items = load_diagnostics(
+            os.environ.get("RUFF_FORMAT_REPORT", str(default_dir / "ruff-format.json"))
+        )
+        check_exit = int(os.environ.get("RUFF_CHECK_EXIT_CODE", "0"))
+        format_exit = int(os.environ.get("RUFF_FORMAT_EXIT_CODE", "0"))
+        summary = summarize_diagnostics(lint_items, format_items, Path.cwd())
+        failed = check_exit != 0 or format_exit != 0 or int(summary["total_violations"]) > 0
+
+        meta = {
+            **summary,
+            "check_exit_code": check_exit,
+            "format_exit_code": format_exit,
+            "commit_sha": os.environ.get("GITHUB_SHA", "local"),
+            "run_id": os.environ.get("GITHUB_RUN_ID", "local"),
+        }
+
+        client = LogBrewClient.create(api_key=api_key, transport=HttpTransport())
+        logger = logging.getLogger("ruff.ci")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = LogBrewLoggingHandler(client)
+        logger.addHandler(handler)
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+        try:
+            if failed:
+                logger.error("ci.ruff_failed", extra=meta)
+            else:
+                logger.info("ci.ruff_completed", extra=meta)
+
+            client.metric(
+                f"evt_metric_{uuid.uuid4().hex[:12]}",
+                now,
+                {
+                    "name": "ruff.ci.violations",
+                    "kind": "gauge",
+                    "value": int(summary["total_violations"]),
+                    "unit": "count",
+                    "temporality": "instant",
+                    "metadata": meta,
+                },
+            )
+
+            if failed:
+                err = RuntimeError(
+                    f"Ruff CI failed with {summary['lint_violations']} lint and "
+                    f"{summary['format_violations']} format violation(s)"
+                )
+                attrs = create_issue_attributes_from_exception(
+                    err,
+                    mechanism="ruff.ci",
+                    metadata=meta,
+                )
+                client.issue(f"evt_issue_{uuid.uuid4().hex[:12]}", now, attrs)
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+            client.shutdown()
+        return 0
+
+
+    if __name__ == "__main__":
+        raise SystemExit(main())
+    ```
+
+    ```yaml .github/workflows/ruff-ci.yml
+    name: Ruff CI
+    on:
+      push:
+        branches: [main]
+      pull_request:
+        branches: [main]
+    jobs:
+      ruff:
+        runs-on: ubuntu-latest
+        permissions:
+          contents: read
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-python@v5
+            with:
+              python-version: "3.13"
+          - run: python3 -m pip install "ruff==0.17.8" "logbrew-sdk>=0.1.38"
+          - name: Run Ruff lint and format checks
+            id: ruff_ci
+            shell: bash
+            run: |
+              set +e
+              ruff check --output-format json --output-file "$RUNNER_TEMP/ruff-check.json" .
+              check_exit=$?
+              ruff check --output-format github .
+              ruff format --check --output-format json . > "$RUNNER_TEMP/ruff-format.json"
+              format_exit=$?
+              ruff format --check --output-format github .
+              echo "check_exit=$check_exit" >> "$GITHUB_OUTPUT"
+              echo "format_exit=$format_exit" >> "$GITHUB_OUTPUT"
+          - name: Report Ruff CI summary to LogBrew
+            if: always()
+            env:
+              LOGBREW_SERVER_API_KEY: ${{ secrets.LOGBREW_SERVER_API_KEY }}
+              LOGBREW_SERVICE_NAME: billing-api
+              LOGBREW_ENVIRONMENT: ci
+              LOGBREW_RELEASE: billing-api@${{ github.sha }}
+              RUFF_CHECK_REPORT: ${{ runner.temp }}/ruff-check.json
+              RUFF_FORMAT_REPORT: ${{ runner.temp }}/ruff-format.json
+              RUFF_CHECK_EXIT_CODE: ${{ steps.ruff_ci.outputs.check_exit }}
+              RUFF_FORMAT_EXIT_CODE: ${{ steps.ruff_ci.outputs.format_exit }}
+            run: python3 scripts/report_ruff_ci.py
+          - name: Enforce Ruff CI exit status
+            if: steps.ruff_ci.outputs.check_exit != '0' || steps.ruff_ci.outputs.format_exit != '0'
+            run: exit 1
+    ```
+
+    ```python tests/test_ruff_ci_telemetry.py
+    from __future__ import annotations
+
+    import logging
+    from pathlib import Path
+
+    from logbrew_sdk import LogBrewClient, LogBrewLoggingHandler, RecordingTransport
+
+    from scripts.report_ruff_ci import summarize_diagnostics
+
+
+    def test_ruff_summary_strips_absolute_runner_paths() -> None:
+        root = Path("/home/runner/work/billing-api/billing-api")
+        lint_items = [
+            {
+                "code": "F401",
+                "name": "unused-import",
+                "filename": str(root / "services" / "orders.py"),
+                "severity": "error",
+                "fix": {"applicability": "safe"},
+            }
+        ]
+        format_items = [
+            {
+                "code": "unformatted",
+                "name": "unformatted",
+                "filename": str(root / "services" / "orders.py"),
+                "severity": "error",
+                "fix": {"applicability": "safe"},
+            }
+        ]
+        summary = summarize_diagnostics(lint_items, format_items, root)
+
+        transport = RecordingTransport.always_accept()
+        client = LogBrewClient.create(
+            api_key="lbw_ingest_test_placeholder",
+            transport=transport,
+            automatic_delivery=False,
+        )
+        logger = logging.getLogger("ruff.ci.test")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = LogBrewLoggingHandler(client)
+        logger.addHandler(handler)
+        try:
+            logger.error("ci.ruff_failed", extra=summary)
+            preview = client.preview_json()
+            assert "/home/runner" not in preview
+            assert "F401" in preview
+            assert summary["directory_counts"] == {"services": 2}
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+            client.shutdown()
+    ```
+
+    </CodeGroup>
+
+    `ruff check --output-format json` and `ruff format --check --output-format json` emit JSON arrays containing `code`, `name`, `filename`, `location`, `end_location`, `message`, `severity`, `noqa_row`, `url`, `cell`, and `fix`.
+  </Step>
+
+  <Step title="Run Ruff locally and test JSON report delivery">
+    Apply safe fixes and formatting locally, then generate both JSON reports and send one test summary to LogBrew:
+
+    ```bash
+    ruff check --fix .
+    ruff format .
+    set +e
+    ruff check --output-format json --output-file /tmp/ruff-check.json .
+    RUFF_CHECK_EXIT_CODE=$?
+    ruff format --check --output-format json . > /tmp/ruff-format.json
+    RUFF_FORMAT_EXIT_CODE=$?
+    set -e
+    RUFF_CHECK_REPORT=/tmp/ruff-check.json \
+    RUFF_FORMAT_REPORT=/tmp/ruff-format.json \
+    RUFF_CHECK_EXIT_CODE="$RUFF_CHECK_EXIT_CODE" \
+    RUFF_FORMAT_EXIT_CODE="$RUFF_FORMAT_EXIT_CODE" \
+      python3 scripts/report_ruff_ci.py
+    ```
+
+    **Checkpoint:** `/tmp/ruff-check.json` and `/tmp/ruff-format.json` each contain a JSON array (empty `[]` when clean, or objects with `code`, `name`, `filename`, `severity`, and `fix` on failure), and `scripts/report_ruff_ci.py` exits `0` after flushing `ci.ruff_completed` or `ci.ruff_failed` with `lint_violations`, `format_violations`, `safe_fixable_count`, `top_rules`, and `directory_counts`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Safe capture, path hygiene, and CI key boundaries</h2>
+
+Ruff JSON diagnostics include full `filename` paths and raw edit replacements under `fix.edits`. Strip absolute runner directories, omit `fix.edits` content from logs, and keep ingest keys off untrusted fork pull requests. See [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Releases](/concepts/releases), and [Alerting](/guides/alerting).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Relative directory buckets | Convert `filename` with `relative_bucket()` instead of logging raw paths | Removes `/home/runner/work/...` and local developer home directories before telemetry leaves CI. |
+| Allowlisted diagnostic metadata | Send `lint_violations`, `format_violations`, `safe_fixable_count`, `top_rules`, and `directory_counts` | Keeps `fix.edits` source snippets, `message` variable names, and CI environment values out of LogBrew logs. |
+| Isolated report output path | Write JSON reports to `$RUNNER_TEMP/ruff-check.json` and `$RUNNER_TEMP/ruff-format.json` | Prevents generated JSON artifacts from polluting git status or checked workspace directories. |
+| Fork-safe CI key handling | Return early in `scripts/report_ruff_ci.py` when `LOGBREW_SERVER_API_KEY` is empty | Lets external fork pull requests run `ruff check` and `ruff format --check` annotations without failing on missing secrets. |
+
+- **Pair CI checks with deploy markers.** When the same commit passes Ruff checks and deploys, record the release with the [GitHub Action](/guides/github-action) using the same `LOGBREW_RELEASE` (`billing-api@${{ github.sha }}`).
+- **Track `safe_fixable_count` before expanding rule sets.** Query `top_rules` and `safe_fixable_count` across merges before adding stricter `select` prefixes such as `B` (flake8-bugbear) or `S` (flake8-bandit) in `pyproject.toml`.
+- **Verify zero-PII payloads offline.** Run `tests/test_ruff_ci_telemetry.py` with `RecordingTransport.always_accept()` and `client.preview_json()` to confirm no runner paths or secrets appear in `ci.ruff_completed` or `ci.ruff_failed` batches.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify CI diagnostics with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Inspect Ruff CI logs, issues, and releases with the CLI">
+    Verify project readiness, Ruff CI run summaries, failing check issues, and release correlation with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service billing-api --search "ci.ruff_completed" --since 24h --json
+    logbrew read logs --service billing-api --search "ci.ruff_failed" --since 24h --json
+    logbrew read issues --project "$LOGBREW_PROJECT_ID" --release "$LOGBREW_RELEASE" --service billing-api --since 24h --json
+    logbrew read releases --project "$LOGBREW_PROJECT_ID" --environment ci --service billing-api --since 24h --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (`api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, `logs`), `logbrew read logs` displays `lint_violations`, `format_violations`, `safe_fixable_count`, `top_rules`, and `directory_counts`, and `logbrew read issues` lists any failed `ruff.ci` run under the exact commit `release`.
+  </Step>
+
+  <Step title="Triage recurring Ruff CI failures with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `metrics_list`, `issues_list`, `issues_investigate`, and `releases_list`:
+
+    ```text
+    In my billing-api LogBrew project, review ci.ruff_completed and ci.ruff_failed logs from the last 7 days. Rank the most frequent rule codes in top_rules and directory_counts, check whether ruff.ci.violations climbed across recent releases, and list any open ruff.ci issues. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `ruff format --check --output-file` exits `2` with `unexpected argument` | `ruff format` prints JSON to stdout and does not support `--output-file`. | Redirect stdout with `ruff format --check --output-format json . > "$RUNNER_TEMP/ruff-format.json"`. |
+| `ruff format --check` fails in CI after passing locally | Local laptops and CI runners installed different minor versions of `ruff`. | Pin an exact version such as `ruff==0.17.8` in `pyproject.toml` and your CI workflow. |
+| `ruff check --fix` leaves violations such as `F841` unresolved | Violations with `fix.applicability` set to `"unsafe"` are skipped unless requested. | Inspect the remaining diagnostics manually or review diffs with `ruff check --diff --unsafe-fixes .`. |
+| `ruff check` flags `assert` (`S101`) inside test files | Enabling the `S` rule prefix applies `S101` to `pytest` test modules by default. | Add `"tests/**/*.py" = ["S101"]` under `[tool.ruff.lint.per-file-ignores]` in `pyproject.toml`. |
+| `E501` line-length errors conflict with `ruff format` | `ruff format` wraps lines using `line-length`, while `E501` checks long comments and strings separately. | Add `"E501"` to `ignore` under `[tool.ruff.lint]` and let `ruff format` own line wrapping. |
+| Failed Ruff CI runs never appear in LogBrew | The workflow halted on exit code `1` before running the reporter script, or events did not flush. | Capture `check_exit` and `format_exit` with `set +e`, run `scripts/report_ruff_ci.py` with `if: always()`, call `client.shutdown()` in `finally:`, and fail in the final step. |
+
+Related docs: [Python logging](/guides/python-logging), [Send Python logs](/guides/send-python-logs), [pytest](/guides/pytest), [Poetry](/guides/poetry), [Pydantic](/guides/pydantic), [FastAPI](/guides/fastapi), [GitHub Action](/guides/github-action), [Biome](/guides/biome), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Releases](/concepts/releases), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Python logging guide](https://logbrew.co/en/guides/python-logging), [How to fix production errors](https://logbrew.co/en/how-to-fix-errors), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
