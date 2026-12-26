@@ -1,0 +1,320 @@
+---
+title: "Pemantauan cron job Linux, log, dan peringatan"
+sidebarTitle: "Cron job"
+description: "Pantau cron job dan crontab Linux dengan kunci flock, kode keluar, log stderr, OTLP/HTTP, peringatan jadwal terlewat, CLI, dan MCP."
+---
+
+<section>
+
+LogBrew adalah platform observabilitas untuk pengembang dan agen pemrograman, dengan paket gratis yang lapang tanpa kartu.
+
+Tim Linux mengandalkan `cron` dan `crontab` untuk pencadangan, sinkronisasi tagihan, pembaruan sertifikat, dan tugas pembersihan. Saat tugas terjadwal gagal karena `PATH` minimal, karakter `%` tanpa escape, perubahan izin, atau eksekusi tumpang tindih, `crond` berhenti diam-diam atau membuang keluaran ke surat lokal yang tidak terbaca. Panduan ini membungkus perintah terjadwal dalam skrip shell POSIX dengan perlindungan tumpang tindih `flock`, menangkap kode keluar, durasi, serta potongan stderr yang disamarkan, mengirim log terstruktur ke LogBrew melalui OTLP/HTTP (`POST https://api.logbrew.co/v1/logs`) atau `systemd` `journald`, lalu memasangkannya dengan aturan peringatan `event_count` dan `quiet_period` untuk kegagalan dan jadwal terlewat.
+
+| Sinyal cron | Pola yang disarankan | Tujuan LogBrew | Yang ditangkap |
+| --- | --- | --- | --- |
+| Status dan durasi | Wrapper POSIX mengirim JSON OTLP/HTTP ke `POST https://api.logbrew.co/v1/logs` | `logs` (`INFO` dan `ERROR`) | `exit_code` bukan nol, `duration_ms`, `job_name`, dan `host.name` di setiap eksekusi |
+| Tumpang tindih dilewati | File kunci non-pemblokiran `flock -n` per tugas | `logs` (`WARN`) | Eksekusi lambat yang menabrak jadwal `*/5 * * * *` berikutnya alih-alih menumpuk proses ganda |
+| Potongan stderr dan stdout terbatas | File sementara disaring `grep` dan dibatasi 400 byte | `logs` (`ERROR`) | Biner `PATH` hilang, galat sintaks, dan jejak galat tanpa membocorkan rahasia |
+| Jadwal terlewat dan daemon berhenti | Aturan peringatan `quiet_period` dan `event_count` (`/api/projects/{project_id}/alert-rules`) | `alert_rule` (email, push, webhook, peristiwa MCP) | Host mati, `crond` berhenti, crontab berubah, atau kegagalan berulang |
+
+- **Cegah tumpang tindih diam-diam:** tahan kunci non-pemblokiran `flock -n` per nama tugas agar pencadangan yang macet mencatat `cron.skipped_overlap` dan keluar bersih tanpa memicu pekerja ganda.
+- **Hindari ketergantungan check-in tertutup:** kirim log JSON OTLP/HTTP standar langsung dari POSIX `sh` atau lewat pengiriman `journald` OpenTelemetry Collector, lalu pasangkan dengan peringatan bawaan `quiet_period`.
+- **Jauhkan rahasia dari log cron:** muat `LOGBREW_INGEST_KEY` dari file lingkungan `0600` milik root, samarkan baris kredensial sebelum mengirim `output_tail`, dan verifikasi setiap tugas lewat CLI LogBrew serta MCP terkelola.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Sebelum memulai</h2>
+
+- Gunakan host Linux yang menjalankan `cron` atau `crond` (Debian, Ubuntu, RHEL, AlmaLinux, atau Alpine) dengan `flock` (`util-linux`) dan `curl` terpasang, atau timer `systemd` yang diteruskan dengan OpenTelemetry Collector Contrib `0.167.0`.
+- Buat proyek dan kunci ingest `server` (`lbw_ingest_...`) dengan [LogBrew CLI](/id/guides/cli) (`v0.1.102`). Kunci ingest `sdk` atau `cli` juga bekerja; kunci `read` hanya dapat membaca telemetri. Lihat [Jenis kunci proyek](/id/guides/verify-setup#project-key-kinds).
+- Simpan `LOGBREW_INGEST_KEY` dalam file `0600` milik root di `/etc/logbrew/cron.env`. Jangan pernah meletakkan kunci di baris `crontab` atau repositori kode.
+
+```bash
+sudo install -d -m 700 -o root -g root /etc/logbrew
+logbrew projects create ops-cron --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/ops-cron.server" --json
+printf 'LOGBREW_INGEST_KEY=%s\nLOGBREW_ENVIRONMENT=production\n' \
+  "$(tr -d '\r\n' < "$HOME/.logbrew/ops-cron.server")" \
+  | sudo tee /etc/logbrew/cron.env >/dev/null
+sudo chmod 600 /etc/logbrew/cron.env
+export LOGBREW_PROJECT_ID="<project_id>"
+```
+
+Simpan `$HOME/.logbrew/ops-cron.server` di luar kontrol versi, atau hapus salinan lokal setelah `/etc/logbrew/cron.env` terpasang di host.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Bungkus cron job dengan flock, kode keluar, dan OTLP/HTTP</h2>
+
+Bungkus setiap perintah terjadwal dengan satu skrip POSIX bersama agar setiap host mencatat `service.name`, `exit_code`, `duration_ms`, dan potongan galat bersih secara konsisten sambil mempertahankan kode keluar asli.
+
+<Steps>
+  <Step title="Pasang wrapper cron POSIX">
+    Simpan `/usr/local/bin/run-cron-logged.sh` dan beri izin eksekusi (`sudo chmod 755 /usr/local/bin/run-cron-logged.sh`). Skrip menerima nama tugas diikuti perintah yang dijalankan, mencegah tumpang tindih dengan `flock -n`, menulis entri syslog lokal lewat `logger`, dan mengirim log JSON OTLP/HTTP ke `POST https://api.logbrew.co/v1/logs` saat `LOGBREW_INGEST_KEY` diatur.
+
+    ```sh /usr/local/bin/run-cron-logged.sh
+    #!/bin/sh
+    set -eu
+
+    if [ "$#" -lt 2 ]; then
+      printf 'usage: %s <job-name> <command> [args...]\n' "$0" >&2
+      exit 64
+    fi
+
+    JOB_NAME="$1"
+    shift
+
+    case "$JOB_NAME" in
+      *[!A-Za-z0-9._-]*|"")
+        printf 'invalid job name: %s\n' "$JOB_NAME" >&2
+        exit 64
+        ;;
+    esac
+
+    if [ -r /etc/logbrew/cron.env ]; then
+      set -a
+      . /etc/logbrew/cron.env
+      set +a
+    fi
+
+    ENV_NAME="${LOGBREW_ENVIRONMENT:-production}"
+    HOST_NAME="$(hostname -s 2>/dev/null || uname -n)"
+    SERVICE_NAME="cron-${JOB_NAME}"
+    LOCK_DIR="${CRON_LOCK_DIR:-/tmp}"
+    LOCK_FILE="${LOCK_DIR}/cron-${JOB_NAME}.lock"
+
+    json_escape() {
+      printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+    }
+
+    send_otlp_log() {
+      EVENT_NAME="$1"
+      SEV_TEXT="$2"
+      SEV_NUM="$3"
+      SYSLOG_PRI="$4"
+      EXIT_VAL="$5"
+      DUR_VAL="$6"
+      TAIL_VAL="$7"
+
+      logger -t "cron.${JOB_NAME}" -p "user.${SYSLOG_PRI}" \
+        "event=${EVENT_NAME} job=${JOB_NAME} exit_code=${EXIT_VAL} duration_ms=${DUR_VAL}" 2>/dev/null || true
+
+      if [ -z "${LOGBREW_INGEST_KEY:-}" ]; then
+        return 0
+      fi
+
+      NOW_NS="$(date +%s)000000000"
+      ESC_TAIL="$(json_escape "$TAIL_VAL")"
+      ESC_HOST="$(json_escape "$HOST_NAME")"
+      ESC_ENV="$(json_escape "$ENV_NAME")"
+
+      PAYLOAD="$(printf '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"%s"}},{"key":"deployment.environment.name","value":{"stringValue":"%s"}},{"key":"host.name","value":{"stringValue":"%s"}}]},"scopeLogs":[{"scope":{"name":"cron.wrapper"},"logRecords":[{"timeUnixNano":"%s","severityNumber":%s,"severityText":"%s","body":{"stringValue":"%s"},"attributes":[{"key":"cron.job","value":{"stringValue":"%s"}},{"key":"cron.exit_code","value":{"intValue":"%s"}},{"key":"cron.duration_ms","value":{"intValue":"%s"}},{"key":"cron.output_tail","value":{"stringValue":"%s"}}]}]}]}]}' \
+        "$SERVICE_NAME" "$ESC_ENV" "$ESC_HOST" "$NOW_NS" "$SEV_NUM" "$SEV_TEXT" \
+        "$EVENT_NAME" "$JOB_NAME" "$EXIT_VAL" "$DUR_VAL" "$ESC_TAIL")"
+
+      curl --fail --silent --show-error --max-time 5 \
+        -X POST "https://api.logbrew.co/v1/logs" \
+        -H "Content-Type: application/json" \
+        -H "x-logbrew-key: ${LOGBREW_INGEST_KEY}" \
+        -d "$PAYLOAD" >/dev/null || true
+    }
+
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      send_otlp_log "cron.skipped_overlap" "WARN" 13 "warning" 0 0 "previous run still holds lock"
+      exit 0
+    fi
+
+    OUT_FILE="$(mktemp)"
+    trap 'rm -f "$OUT_FILE"' EXIT
+
+    START_S="$(date +%s)"
+    EXIT_CODE=0
+    "$@" >"$OUT_FILE" 2>&1 || EXIT_CODE=$?
+    END_S="$(date +%s)"
+    DURATION_MS=$(( (END_S - START_S) * 1000 ))
+
+    if [ "$EXIT_CODE" -ne 0 ]; then
+      SAFE_TAIL="$( (grep -Evi '(authorization|api[_-]?key|cookie|password|secret|token|lbw_ingest_)[[:space:]]*[:=]' "$OUT_FILE" || true) | tr -cd '\11\12\40-\176' | tail -c 400 )"
+      send_otlp_log "cron.failed" "ERROR" 17 "err" "$EXIT_CODE" "$DURATION_MS" "$SAFE_TAIL"
+      exit "$EXIT_CODE"
+    fi
+
+    send_otlp_log "cron.succeeded" "INFO" 9 "info" 0 "$DURATION_MS" ""
+    ```
+
+    Wrapper menambahkan `|| true` pada panggilan `curl` agar gangguan jaringan sementara tidak mengubah kode keluar tugas asli, sementara `logger` menyimpan catatan lokal di `journald` atau `/var/log/syslog`.
+  </Step>
+
+  <Step title="Jadwalkan tugas di crontab atau timer systemd">
+    Atur `SHELL`, `PATH`, dan `MAILTO=""` di bagian atas `crontab -e`, gunakan jalur absolut untuk interpreter (`python3`, `node`, `php`), dan escape karakter `%` literal menjadi `\%` agar `cron` tidak memotong baris ke stdin. Jika host memakai `systemd`, gunakan unit `.timer` dengan `Persistent=true` dan kirim log melalui [systemd / journald](/id/guides/systemd).
+
+    <CodeGroup>
+
+    ```cron /etc/cron.d/ops-jobs
+    SHELL=/bin/sh
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    MAILTO=""
+
+    # Run billing sync every 5 minutes (minute hour day-of-month month day-of-week)
+    */5 * * * * root /usr/local/bin/run-cron-logged.sh billing-sync /usr/bin/python3 /opt/jobs/sync_billing.py
+
+    # Run nightly PostgreSQL backup at 02:00 UTC with escaped % date tokens
+    0 2 * * * root /usr/local/bin/run-cron-logged.sh pg-backup /usr/local/bin/pg-backup.sh "$(date +\%Y-\%m-\%d)"
+
+    # Run weekly cleanup every Sunday at 03:30 UTC
+    30 3 * * 0 root /usr/local/bin/run-cron-logged.sh cache-prune /usr/bin/node /opt/jobs/prune-cache.mjs
+    ```
+
+    ```ini /etc/systemd/system/billing-sync.timer
+    [Unit]
+    Description=Run billing sync every 5 minutes
+
+    [Timer]
+    OnCalendar=*:0/5
+    Persistent=true
+    Unit=billing-sync.service
+
+    [Install]
+    WantedBy=timers.target
+    ```
+
+    ```ini /etc/systemd/system/billing-sync.service
+    [Unit]
+    Description=Billing sync job with LogBrew wrapper
+
+    [Service]
+    Type=oneshot
+    EnvironmentFile=/etc/logbrew/cron.env
+    ExecStart=/usr/local/bin/run-cron-logged.sh billing-sync /usr/bin/python3 /opt/jobs/sync_billing.py
+    ```
+
+    </CodeGroup>
+
+    Ekspresi crontab lima kolom mengikuti `minute (0-59) hour (0-23) day-of-month (1-31) month (1-12) day-of-week (0-7)`. Jadwal umum meliputi `*/5 * * * *` (setiap 5 menit), `*/15 * * * *` (setiap 15 menit), `0 * * * *` (`@hourly`), dan `0 0 * * *` (`@daily`).
+  </Step>
+
+  <Step title="Konfigurasi aturan peringatan kegagalan dan jadwal terlewat">
+    Pasangkan wrapper dengan 2 aturan peringatan proyek melalui `/api/projects/{project_id}/alert-rules`: aturan `event_count` yang aktif saat ada log `error` dari `cron-billing-sync`, dan aturan `quiet_period` yang aktif jika `cron-billing-sync` berhenti melapor selama `15` menit (rentang valid: `5` hingga `1440` menit).
+
+    ```bash
+    # Alert when a cron job exits non-zero
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      -H "Content-Type: application/json" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/alert-rules" \
+      -d '{
+        "name": "Billing sync cron failure",
+        "kind": "event_count",
+        "environment": "production",
+        "service": "cron-billing-sync",
+        "level": "error",
+        "threshold": 1,
+        "window_minutes": 15,
+        "recipients": {
+          "project_members": true,
+          "members": [],
+          "teams": []
+        }
+      }'
+
+    # Alert when a 5-minute cron job misses runs for 15 minutes
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      -H "Content-Type: application/json" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/alert-rules" \
+      -d '{
+        "name": "Billing sync missed run",
+        "kind": "quiet_period",
+        "environment": "production",
+        "service": "cron-billing-sync",
+        "window_minutes": 15,
+        "recipients": {
+          "project_members": true,
+          "members": [],
+          "teams": []
+        }
+      }'
+    ```
+
+    Arahkan peringatan yang aktif ke Slack, Discord, Microsoft Teams, webhook bertanda tangan HMAC, ringkasan email, push iOS, atau peristiwa MCP (`alert_rule.fired`). Lihat [Peringatan](/id/guides/alerting).
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Penangkapan aman, penyamaran PII, dan cron job kontainer</h2>
+
+Tugas pemeliharaan terjadwal sering membaca kredensial basis data, kunci API, dan ekspor pelanggan. Jauhkan rahasia dari argumen perintah dan batasi keluaran galat sebelum meninggalkan host. Lihat [Penyamaran log](/id/guides/safe-capture) dan [Logging terstruktur](/id/concepts/structured-logging).
+
+| Kontrol | Pengaturan atau pola | Mengapa penting |
+| --- | --- | --- |
+| File lingkungan milik root (`0600`) | Muat `LOGBREW_INGEST_KEY` dari `/etc/logbrew/cron.env` | Menjaga kunci ingest keluar dari `crontab -l`, daftar proses (`ps aux`), dan `/var/log/syslog`. |
+| Potongan disamarkan dan dibatasi | Hapus kode ANSI, buang baris rahasia, dan batasi `cron.output_tail` 400 byte | Menjaga diagnostik tetap terbaca sambil mencegah token, cookie, dan dump besar masuk ke log. |
+| Kunci non-pemblokiran `flock -n` | Satu file kunci per `JOB_NAME` | Mencegah eksekusi lambat menumpuk proses serentak dan menghabiskan memori atau koneksi. |
+| OTLP/HTTP langsung atau Collector | Kirim ke `POST https://api.logbrew.co/v1/logs` atau kirim `journald` dengan Collector `0.167.0` | Berjalan di kontainer Alpine minimal tanpa daemon agen atau memusatkan jurnal host dengan [OpenTelemetry Collector](/id/guides/opentelemetry-collector). |
+
+- **Kontainer Docker:** jalankan `run-cron-logged.sh` di kontainer worker atau sidecar khusus, pasang `/etc/logbrew/cron.env` hanya-baca dari pengelola rahasia Anda, dan kumpulkan log dengan [Docker](/id/guides/docker).
+- **Kubernetes CronJobs:** bungkus `command` kontainer dengan `run-cron-logged.sh` (atur `concurrencyPolicy: Forbid` pada manifes `CronJob`) dan kirim `LOGBREW_INGEST_KEY` dari `Secret` Kubernetes. Lihat [Kubernetes](/id/guides/kubernetes).
+- **Pemusatan log host:** jika host sudah mengirim log `systemd` melalui [Pemantauan Linux](/id/guides/linux-monitoring) atau [Syslog](/id/guides/syslog), biarkan `logger` aktif pada wrapper agar jurnal lokal dan log OTLP langsung memakai nama tugas yang sama.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifikasi pengiriman dengan CLI dan MCP</h2>
+
+<Steps>
+  <Step title="Uji eksekusi berhasil serta gagal dan kueri dengan CLI">
+    Picu satu eksekusi berhasil dan satu kegagalan terkendali, lalu periksa kesiapan dan rekaman terstruktur dengan [LogBrew CLI](/id/guides/cli) (`v0.1.102`):
+
+    ```bash
+    /usr/local/bin/run-cron-logged.sh billing-sync /bin/true
+    /usr/local/bin/run-cron-logged.sh billing-sync /bin/sh -c 'echo disk_full >&2; exit 2' || true
+
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service cron-billing-sync --since 15m --json
+    logbrew read logs --service cron-billing-sync --level error --since 24h --json
+    logbrew read issues --service cron-billing-sync --since 24h --json
+    ```
+
+    **Titik periksa:** `logbrew doctor` melaporkan `ready`, `logbrew read logs` mengembalikan rekaman `cron.succeeded` (`INFO`) dan `cron.failed` (`ERROR`) dengan `cron.job`, `cron.exit_code`, `cron.duration_ms`, serta `cron.output_tail` di `metadata`, dan kegagalan terkendali menampilkan `exit_code: 2` bersama `disk_full`.
+  </Step>
+
+  <Step title="Analisis cron job gagal atau terlewat dengan MCP terkelola">
+    Hubungkan agen pemrograman AI apa pun ke `https://logbrew.co/mcp` untuk memeriksa tugas terjadwal dengan `logs_list`, `issues_list`, `metrics_list`, dan `traces_list`, serta berlangganan `alert_rule.fired` lewat peristiwa MCP:
+
+    ```text
+    In my ops-cron LogBrew project, list all cron.failed and cron.skipped_overlap logs from the last 24 hours grouped by cron.job and host.name, highlight jobs whose cron.duration_ms doubled compared to the prior week, and check whether any quiet_period alert fired. Do not change code yet.
+    ```
+
+    Lihat [Hubungkan agen AI dengan MCP](/id/guides/mcp) untuk otorisasi OAuth dan cakupan proyek hanya-baca.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Pemecahan masalah</h2>
+
+| Gejala | Penyebab | Perbaikan |
+| --- | --- | --- |
+| Perintah berjalan di shell interaktif tetapi gagal di `crontab` | `crond` memakai `PATH` minimal, melewati profil shell, atau menganggap `%` tanpa escape sebagai baris baru. | Atur `PATH` di atas `crontab`, pakai jalur biner absolut, dan escape `%` literal menjadi `\%`. |
+| Peringatan `cron.skipped_overlap` berulang di setiap siklus | Eksekusi sebelumnya melebihi interval jadwal dan masih menahan deskriptor `flock`. | Periksa `cron.duration_ms` di log LogBrew, tambahkan GNU `timeout` pada perintah, atau lebarkan interval jadwal. |
+| Wrapper berjalan mulus tetapi tidak ada log masuk ke LogBrew | `/etc/logbrew/cron.env` tidak dapat dibaca pengguna cron, `LOGBREW_INGEST_KEY` adalah kunci `read`, atau HTTPS keluar diblokir. | Pastikan kunci ingest `server`, `sdk`, atau `cli` aktif (`lbw_ingest_...`), periksa izin file, dan uji `POST https://api.logbrew.co/v1/logs` dengan `curl`. |
+| Peringatan `quiet_period` tidak pernah aktif | Nilai `service` aturan tidak cocok dengan `service.name` (`cron-<job_name>`), atau tugas tidak mengirim peristiwa dalam 7 hari terakhir. | Jalankan `logbrew read logs --project "$LOGBREW_PROJECT_ID" --since 1h --json`, salin nilai `service` persis, dan pastikan minimal satu peristiwa terbaru tiba. |
+| `journalctl -u cron` lokal kosong di RHEL atau AlmaLinux | Debian dan Ubuntu memakai `cron.service` (`/var/log/syslog`), sedangkan RHEL dan AlmaLinux memakai `crond.service` (`/var/log/cron`). | Periksa `journalctl -u crond` di RHEL/AlmaLinux atau `journalctl -u cron` di Debian/Ubuntu, lalu teruskan jurnal lewat [systemd / journald](/id/guides/systemd). |
+| Kredensial atau jejak galat panjang muncul di log cron | Perintah berjalan tanpa wrapper atau mencetak rahasia di luar pola kunci-nilai. | Arahkan setiap entri `crontab` lewat `run-cron-logged.sh` dan hapus argumen sensitif dari perintah terjadwal. |
+
+Dokumentasi terkait: [systemd / journald](/id/guides/systemd), [Pemantauan Linux](/id/guides/linux-monitoring), [Peringatan](/id/guides/alerting), [Docker](/id/guides/docker), [Kubernetes](/id/guides/kubernetes), [Syslog](/id/guides/syslog), [OpenTelemetry Collector](/id/guides/opentelemetry-collector), [Kirim data OpenTelemetry](/id/guides/opentelemetry), [Penyamaran log](/id/guides/safe-capture), [Logging terstruktur](/id/concepts/structured-logging), [Verifikasi pengaturan](/id/guides/verify-setup), [Gunakan CLI](/id/guides/cli), dan [Hubungkan agen AI dengan MCP](/id/guides/mcp).
+
+Selengkapnya di logbrew.co: [Panduan peringatan](https://logbrew.co/en/guides/alerting), [Contoh format log terstruktur](https://logbrew.co/en/guides/log-format), [Panduan MCP vs CLI](https://logbrew.co/en/guides/mcp-vs-cli), dan [Harga LogBrew](https://logbrew.co/en/pricing).
+
+</section>
