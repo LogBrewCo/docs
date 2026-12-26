@@ -1,0 +1,493 @@
+---
+title: "Go pgx PostgreSQL プールメトリクス・スロークエリ・エラー追跡"
+sidebarTitle: "Go pgx"
+description: "Go jackc/pgx/v5 の pgx.QueryTracer と pgxpool.Stat 指標を LogBrew へ送信し、バインド PII を漏らさず pgconn.PgError の SQLSTATE を分類、client.PreviewJSON() と CLI や MCP で調査します。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティプラットフォームであり、クレジットカード不要の寛大な無料枠を提供しています。
+
+Go サービスでは `database/sql` のオーバーヘッドを避け、直接
+[PostgreSQL](/ja/guides/postgresql) へ接続するために
+`github.com/jackc/pgx/v5`（`v5.14.0`）と `pgxpool` を利用します。本番環境ではプール枯渇、デッドロック、ロックタイムアウト、スロークエリがリクエスト失敗まで気づかれにくく、単純なクエリログでは
+`data.Args` や `pgconn.PgError.Detail` の行データがログへ漏れてしまいます。本ガイドでは
+`pgx.QueryTracer`、`pgxpool.Stat`、`pgconn.PgError` の SQLSTATE 分類、および
+`logbrew.DatabaseOperationWithLogBrewSpan()` を
+`github.com/LogBrewCo/sdk/go/logbrew`（`v0.2.7`）と連携させ、生のバインド値を含めずにスロークエリ、失敗クエリ、プールメトリクスを LogBrew へ送信します。
+
+| pgx シグナル | 推奨パターン | 送信先 | 取得できる内容 |
+| --- | --- | --- | --- |
+| スロークエリと失敗 SQL | `client.LogContext()` と `client.IssueContext()` を呼ぶ独自 `pgx.QueryTracer` | `logs`、`issues` | パラメータ化 `$1` SQL、`duration_ms`、`param_count`、`sqlstate`、有効な `traceId`（バインド値なし） |
+| リクエスト連動の DB スパン | リポジトリ処理に `logbrew.DatabaseOperationWithLogBrewSpan()` を適用 | `traces` | `net/http`、[Go Gin](/ja/guides/gin)、Asynq に紐づく子 `postgresql` スパン |
+| プール飽和メトリクス | `pool.Stat()` を定期取得し `client.MetricContext()` を呼ぶ有界ティッカー | `metrics` | `AcquiredConns()`、`IdleConns()`、`EmptyAcquireCount()`、`EmptyAcquireWaitTime()`、`CanceledAcquireCount()` |
+| テストでの PII 非漏洩検証 | `go test` 内で `logbrew.NewClient()` と `client.PreviewJSON()` を使用 | ローカルテスト | ダミーの `data.Args` と `pgErr.Detail` がバッチに含まれないことを検証 |
+
+- **SQL テンプレートと引数数だけを記録し、`data.Args` は記録しません。** メールアドレスやトークン、顧客データをテレメトリから除外するため、整形済み `data.SQL` と `len(data.Args)` のみを残します。
+- **`pgconn.PgError` は `Detail` ではなく `SQLState()` で分類します。** PostgreSQL の `DETAIL` 文字列には衝突した列値が含まれる場合があります。代わりに `pgErr.SQLState()`、`pgErr.TableName`、`pgErr.ConstraintName` を記録します。
+- **`SIGTERM` で `pgxpool.Pool` と `*logbrew.Client` の両方を終了処理します。** Go は `SIGTERM` 時に `defer` を実行しないため、プロセス終了前にプールを閉じて `client.Shutdown(nil)` を呼びます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>事前準備</h2>
+
+- Go `1.26.0` 以上（`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` は `go.mod` に `go 1.26.0` が必要）と `github.com/jackc/pgx/v5`（`v5.14.0`）を用意します。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキー（`lbw_ingest_...`）を作成します。SDK 送信には `sdk` キーも使え、`read` キーは読み取り専用です。詳細は [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。
+- `LOGBREW_SERVER_API_KEY` と `DATABASE_URL` はシークレット管理ツールまたは `0600` ファイルに保存し、ソース管理へ含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+```
+
+Go SDK と `pgx/v5` を追加します。
+
+```bash
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/jackc/pgx/v5/pgxpool@v5.14.0
+```
+
+`logbrew.Config.APIKey` が空の場合、`NewClient`、`NewAutomaticClient`、`NewPersistentAutomaticClient` は自動で `LOGBREW_SERVER_API_KEY` を読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>pgx.QueryTracer と pgxpool を計装する</h2>
+
+`pgxpool.Config.ConnConfig.Tracer` に独自の `pgx.QueryTracer` を設定すると、すべての `Query`、`QueryRow`、`Exec` 呼び出しで実行時間と PostgreSQL エラー分類を自動記録できます。`client.LogContext()` と `client.IssueContext()` は `ctx` から有効なトレースを読むため、`NewHTTPHandlerWithOptions()`、[Go Gin](/ja/guides/gin)、`DatabaseOperationWithLogBrewSpan()` 内のクエリは `traceId` と `spanId` を自動で引き継ぎます。
+
+<Steps>
+  <Step title="SQLSTATE 分類付きの PII 安全な QueryTracer を追加する">
+    `pgx_tracer.go` と `pool.go` を保存します。`TraceQueryStart` は整形した SQL テンプレートと引数数だけを保持します。`TraceQueryEnd` は `pgx.ErrNoRows` を除外し、しきい値を超えたクエリに `pgx.query.slow` 警告を、DB エラーに `pgx.query.failed` ログとグループ化課題を送信します。
+
+    <CodeGroup>
+
+    ```go pgx_tracer.go
+    package db
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5"
+    	"github.com/jackc/pgx/v5/pgconn"
+    )
+
+    type queryTraceKey struct{}
+
+    type queryTraceState struct {
+    	sql       string
+    	argCount  int
+    	startedAt time.Time
+    }
+
+    type LogBrewQueryTracer struct {
+    	Client             *logbrew.Client
+    	SlowQueryThreshold time.Duration
+    	DatabaseName       string
+    	seq                atomic.Uint64
+    }
+
+    func sanitizeSQLTemplate(raw string) string {
+    	collapsed := strings.Join(strings.Fields(raw), " ")
+    	if len(collapsed) > 300 {
+    		return collapsed[:300]
+    	}
+    	return collapsed
+    }
+
+    func classifySQLState(err error) (code, category, table, constraint string) {
+    	var pgErr *pgconn.PgError
+    	if !errors.As(err, &pgErr) {
+    		switch {
+    		case errors.Is(err, context.DeadlineExceeded):
+    			return "TIMEOUT", "client_timeout", "", ""
+    		case errors.Is(err, context.Canceled):
+    			return "CANCELED", "client_canceled", "", ""
+    		default:
+    			return "UNKNOWN", "driver_error", "", ""
+    		}
+    	}
+    	code = pgErr.SQLState()
+    	switch code {
+    	case "23505":
+    		category = "unique_violation"
+    	case "23503":
+    		category = "foreign_key_violation"
+    	case "40P01":
+    		category = "deadlock_detected"
+    	case "40001":
+    		category = "serialization_failure"
+    	case "57014":
+    		category = "query_canceled"
+    	case "53300":
+    		category = "too_many_connections"
+    	default:
+    		category = "postgres_error"
+    	}
+    	// Never read pgErr.Detail because it can echo conflicting column values.
+    	return code, category, pgErr.TableName, pgErr.ConstraintName
+    }
+
+    func (t *LogBrewQueryTracer) TraceQueryStart(
+    	ctx context.Context,
+    	_ *pgx.Conn,
+    	data pgx.TraceQueryStartData,
+    ) context.Context {
+    	state := queryTraceState{
+    		sql:       sanitizeSQLTemplate(data.SQL),
+    		argCount:  len(data.Args),
+    		startedAt: time.Now(),
+    	}
+    	return context.WithValue(ctx, queryTraceKey{}, state)
+    }
+
+    func (t *LogBrewQueryTracer) TraceQueryEnd(
+    	ctx context.Context,
+    	_ *pgx.Conn,
+    	data pgx.TraceQueryEndData,
+    ) {
+    	if t.Client == nil {
+    		return
+    	}
+    	state, ok := ctx.Value(queryTraceKey{}).(queryTraceState)
+    	if !ok {
+    		return
+    	}
+    	elapsed := time.Since(state.startedAt)
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+    	if data.Err != nil {
+    		if errors.Is(data.Err, pgx.ErrNoRows) {
+    			return
+    		}
+    		sqlState, category, table, constraint := classifySQLState(data.Err)
+    		meta := map[string]any{
+    			"db_system":   "postgresql",
+    			"db_name":     t.DatabaseName,
+    			"sql":         state.sql,
+    			"duration_ms": elapsed.Milliseconds(),
+    			"param_count": state.argCount,
+    			"sqlstate":    sqlState,
+    			"category":    category,
+    		}
+    		if table != "" {
+    			meta["table_name"] = table
+    		}
+    		if constraint != "" {
+    			meta["constraint_name"] = constraint
+    		}
+    		_ = t.Client.LogContext(ctx, fmt.Sprintf("pgx_log_%d", t.seq.Add(1)), now, logbrew.LogAttributes{
+    			Message:  "pgx.query.failed",
+    			Level:    "error",
+    			Logger:   "pgx",
+    			Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			data.Err,
+    			"pgx query failed: "+category,
+    			"pgx.query",
+    			true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = t.Client.IssueContext(ctx, fmt.Sprintf("pgx_iss_%d", t.seq.Add(1)), now, attrs)
+    		}
+    		return
+    	}
+
+    	threshold := t.SlowQueryThreshold
+    	if threshold <= 0 {
+    		threshold = 200 * time.Millisecond
+    	}
+    	if elapsed < threshold {
+    		return
+    	}
+    	_ = t.Client.LogContext(ctx, fmt.Sprintf("pgx_slow_%d", t.seq.Add(1)), now, logbrew.LogAttributes{
+    		Message: "pgx.query.slow",
+    		Level:   "warn",
+    		Logger:  "pgx",
+    		Metadata: map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       t.DatabaseName,
+    			"sql":           state.sql,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"param_count":   state.argCount,
+    			"command_tag":   data.CommandTag.String(),
+    			"rows_affected": data.CommandTag.RowsAffected(),
+    		},
+    	})
+    }
+    ```
+
+    ```go pool.go
+    package db
+
+    import (
+    	"context"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5/pgxpool"
+    )
+
+    func OpenPool(ctx context.Context, connString string, client *logbrew.Client) (*pgxpool.Pool, error) {
+    	cfg, err := pgxpool.ParseConfig(connString)
+    	if err != nil {
+    		return nil, err
+    	}
+    	cfg.MaxConns = 25
+    	cfg.MinConns = 5
+    	cfg.MaxConnLifetime = time.Hour
+    	cfg.MaxConnLifetimeJitter = 5 * time.Minute
+    	cfg.MaxConnIdleTime = 30 * time.Minute
+    	cfg.ConnConfig.Tracer = &LogBrewQueryTracer{
+    		Client:             client,
+    		SlowQueryThreshold: 200 * time.Millisecond,
+    		DatabaseName:       cfg.ConnConfig.Database,
+    	}
+    	return pgxpool.NewWithConfig(ctx, cfg)
+    }
+
+    func FindOrderStatus(ctx context.Context, pool *pgxpool.Pool, client *logbrew.Client, orderID string) (string, error) {
+    	const query = "SELECT status FROM orders WHERE id = $1"
+    	return logbrew.DatabaseOperationWithLogBrewSpan(
+    		ctx,
+    		client,
+    		"find order status",
+    		func(spanCtx context.Context) (string, error) {
+    			var status string
+    			err := pool.QueryRow(spanCtx, query, orderID).Scan(&status)
+    			return status, err
+    		},
+    		logbrew.DatabaseOperationConfig{
+    			System:            "postgresql",
+    			OperationKind:     "select",
+    			DatabaseName:      "orders",
+    			StatementTemplate: query,
+    		},
+    	)
+    }
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="SIGTERM 時にプールを閉じて LogBrew をフラッシュする">
+    `main.go` で `signal.NotifyContext` を使い `os.Interrupt` と `syscall.SIGTERM` を捕捉し、HTTP サーバー停止後に `pool.Close()`、続いて `client.Shutdown(nil)` を呼び出して末尾のログ・課題・メトリクスを送り切ります。`net/http` と `log/slog` の全体構成は [Go SDK](/ja/guides/go) を参照してください。
+
+    **確認ポイント:** ステージング環境で `200` ms を超えるクエリまたは制約違反を実行します。LogBrew にパラメータ化 `$1` SQL、`duration_ms`、`param_count`、`sqlstate` を持つ `pgx.query.slow` または `pgx.query.failed` が届き、`postgresql` スパンに紐づいて生のバインド値が一切含まれないことを確認できます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>pgxpool メトリクス出力と PII 非漏洩テスト</h2>
+
+プールの飽和はタイムアウト発生前に数値へ表れます。空き接続待ちが増えると `EmptyAcquireCount()` と `EmptyAcquireWaitTime()` が増加し、待機中に期限切れになると `CanceledAcquireCount()` が増えます。有界ティッカーから `pool.Stat()` を `client.MetricContext()` へ送信し、`client.PreviewJSON()` でバインド値が漏れないことをオフライン検証します。
+
+<CodeGroup>
+
+```go pool_metrics.go
+package db
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func StartPoolMetrics(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	client *logbrew.Client,
+	dbName string,
+	interval time.Duration,
+) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	var seq atomic.Uint64
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stat := pool.Stat()
+				now := time.Now().UTC().Format(time.RFC3339Nano)
+				meta := map[string]any{"db_system": "postgresql", "db_name": dbName}
+				emit := func(name, kind, unit, temporality string, value float64) {
+					_ = client.MetricContext(ctx, fmt.Sprintf("pgx_met_%d", seq.Add(1)), now, logbrew.MetricAttributes{
+						Name:        name,
+						Kind:        kind,
+						Value:       value,
+						Unit:        unit,
+						Temporality: temporality,
+						Metadata:    meta,
+					})
+				}
+				emit("pgxpool.connections.acquired", "gauge", "connections", "instant", float64(stat.AcquiredConns()))
+				emit("pgxpool.connections.idle", "gauge", "connections", "instant", float64(stat.IdleConns()))
+				emit("pgxpool.connections.max", "gauge", "connections", "instant", float64(stat.MaxConns()))
+				emit("pgxpool.empty_acquire.count", "counter", "1", "cumulative", float64(stat.EmptyAcquireCount()))
+				emit("pgxpool.empty_acquire.wait_ms", "counter", "ms", "cumulative", float64(stat.EmptyAcquireWaitTime().Milliseconds()))
+				emit("pgxpool.canceled_acquire.count", "counter", "1", "cumulative", float64(stat.CanceledAcquireCount()))
+			}
+		}
+	}()
+}
+```
+
+```go pgx_tracer_test.go
+package db
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func TestLogBrewQueryTracerRedactsBindAndDetailValues(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	tracer := &LogBrewQueryTracer{
+		Client:             client,
+		SlowQueryThreshold: time.Millisecond,
+		DatabaseName:       "orders",
+	}
+
+	const secretBind = "SYNTHETIC_SECRET_BIND_VALUE"
+	const secretDetail = "SYNTHETIC_DETAIL_EMAIL"
+
+	ctx := tracer.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+		SQL:  "INSERT INTO orders (email, total_cents) VALUES ($1, $2)",
+		Args: []any{secretBind, 4200},
+	})
+	tracer.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{
+		Err: &pgconn.PgError{
+			Severity:       "ERROR",
+			Code:           "23505",
+			Message:        "duplicate key value violates unique constraint",
+			Detail:         "Key (email)=(" + secretDetail + ") already exists.",
+			TableName:      "orders",
+			ConstraintName: "orders_email_key",
+		},
+	})
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	if !strings.Contains(preview, "pgx.query.failed") || !strings.Contains(preview, "23505") {
+		t.Fatalf("expected pgx.query.failed with sqlstate 23505 in batch: %s", preview)
+	}
+	if strings.Contains(preview, secretBind) || strings.Contains(preview, secretDetail) {
+		t.Fatalf("sensitive bind or detail value leaked into telemetry batch")
+	}
+}
+```
+
+</CodeGroup>
+
+| 対策 | 設定またはパターン | 重要な理由 |
+| --- | --- | --- |
+| パラメータ化 SQL のみ | 整形済み `data.SQL` と `len(data.Args)` を記録 | メールアドレスや API キー、バインド値を LogBrew ログから除外します。 |
+| 生の `Detail` ではなく SQLSTATE | `pgErr.SQLState()`、`TableName`、`ConstraintName` を取得 | `pgErr.Detail` の行値を写さずに一意制約違反・デッドロック・タイムアウトを分類します。 |
+| 正常な空結果の除外 | `TraceQueryEnd` で `errors.Is(data.Err, pgx.ErrNoRows)` を除外 | 通常の `404` やキャッシュミスで不要なエラー課題が作られるのを防ぎます。 |
+| 有界なプールメトリクス | 30 秒ごとに `pool.Stat()` を送信し `ctx.Done()` で停止 | 高カーディナリティなイベント洪水なしに接続枯渇を早期検知します。 |
+| オフラインマスキング検証 | `client.PreviewJSON()` にダミー値が無いことを CI で検証 | デプロイ前に誤った PII ログ出力を検知します。 |
+
+LogBrew はサーバー側でも `authorization`、`cookie`、`password`、`secret`、`api_key`、`*token` キーを自動マスクします。詳細は [安全なデータ収集](/ja/guides/safe-capture) と [構造化ログ](/ja/concepts/structured-logging) を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI・ライブテール・MCP で受信を確認する</h2>
+
+<Steps>
+  <Step title="logbrew doctor を実行する">
+    API 接続、認証、プロジェクトアクセス、取り込み準備を確認します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **確認ポイント:** `logbrew doctor` が `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry`、`logs` の全チェック合格を報告します。
+  </Step>
+
+  <Step title="pgx スロークエリログ・プールメトリクス・トレース・課題を読む">
+    `pgx.query.slow` と `pgx.query.failed` を検索し、`pgxpool` メトリクスと紐づくトレースを確認するか、[ライブテール](/ja/guides/live-tail) でエラーをリアルタイム監視します。
+
+    ```bash
+    logbrew read logs --service orders-api --search "pgx.query" --since 15m --json
+    logbrew read metrics --name pgxpool.connections.acquired --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **確認ポイント:** `logbrew read logs` にパラメータ化 SQL と `sqlstate` 付きの `pgx.query.slow` / `pgx.query.failed` が返り、`logbrew read metrics` に `pgxpool.connections.acquired`、`logbrew read traces` に HTTP リクエストへ紐づく `postgresql` スパンが表示されます。
+  </Step>
+
+  <Step title="ホスト型 MCP でスロークエリとプール枯渇を調査する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーへ接続すると、全 40 個のホスト型 MCP ツール（読み取り 28、書き込み 9、破壊的操作 3）を利用できます。初期ツール（`projects_list`、`issues_list`、`issues_investigate`）は即時ロードされ、`logs_list`、`traces_list`、`metrics_list` はオンデマンドで読み込まれます。
+
+    ```text
+    In my orders-api LogBrew project, group pgx.query.slow and pgx.query.failed logs from the last 24 hours by sql template and sqlstate, compare timestamps against pgxpool.empty_acquire.count and pgxpool.canceled_acquire.count spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープは [MCP で AI エージェントを接続する](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| プールクエリで `pgx.QueryTracer` が呼ばれない | `pgxpool.NewWithConfig()` の後に `cfg.ConnConfig.Tracer` を設定したか、`pgxpool.New()` を使っている。 | `pgxpool.ParseConfig()` で解析し、`cfg.ConnConfig.Tracer` を設定してから `pgxpool.NewWithConfig()` でプールを開きます。 |
+| クエリ失敗ログに生のメールやシークレットが出る | `data.Args` を記録したか、`pgErr.Detail` をメタデータへコピーした。 | 整形済み `data.SQL`、`len(data.Args)`、`pgErr.SQLState()`、`TableName`、`ConstraintName` のみを記録し、`client.PreviewJSON()` で確認します。 |
+| 通常の 0 件検索でエラー課題が作られる | `TraceQueryEnd` が `pgx.ErrNoRows` を DB 障害として扱っている。 | ログ・課題送信の前に `errors.Is(data.Err, pgx.ErrNoRows)` なら早期リターンします。 |
+| `pgx.query.slow` ログに `traceId` と `spanId` が無い | リクエストやスパンのコンテキストではなく `context.Background()` を渡している。 | すべての `pool.Query` / `pool.QueryRow` へ `r.Context()` または `DatabaseOperationWithLogBrewSpan()` の `spanCtx` を渡します。 |
+| トラフィック増加時に `pgxpool.empty_acquire.count` が増える | スロークエリや未クローズの `pgx.Rows` が `MaxConns` を占有している。 | 必ず `defer rows.Close()` を呼び、インデックスでクエリを最適化し、PostgreSQL 上限に合わせて `cfg.MaxConns` を調整します。 |
+| コンテナ停止時に末尾のログやメトリクスが欠落する | Go は `SIGTERM` 時に `defer` を実行しない。 | `signal.NotifyContext` で `SIGTERM` を受け、HTTP サーバー停止と `pool.Close()` の後に `client.Shutdown(nil)` を呼びます。 |
+
+関連ドキュメント: [Go SDK](/ja/guides/go)、[Go Gin](/ja/guides/gin)、[Go slog](/ja/guides/slog)、[PostgreSQL](/ja/guides/postgresql)、[安全なデータ収集](/ja/guides/safe-capture)、[構造化ログ](/ja/concepts/structured-logging)、[アラート](/ja/guides/alerting)、[ライブテール](/ja/guides/live-tail)、[OpenTelemetry (OTLP)](/ja/guides/opentelemetry)、[Kysely](/ja/guides/kysely)、[Prisma](/ja/guides/prisma)、[Drizzle ORM](/ja/guides/drizzle)、[SQLAlchemy](/ja/guides/sqlalchemy)、[SDK 連携](/ja/guides/sdk-ingestion)、[セットアップの確認](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続する](/ja/guides/mcp)。
+
+logbrew.co の関連ページ: [構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、[Trace ID 伝播ガイド](https://logbrew.co/en/guides/trace-id)、[LogBrew のログ管理](https://logbrew.co/en/logs)、[LogBrew 料金プラン](https://logbrew.co/en/pricing)。
+
+</section>
