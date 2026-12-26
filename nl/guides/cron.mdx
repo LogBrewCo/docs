@@ -1,0 +1,320 @@
+---
+title: "Linux cronjob-monitoring, logs en waarschuwingen"
+sidebarTitle: "Cronjobs"
+description: "Monitor Linux-cronjobs en crontabs met flock-vergrendeling, exitcodes, stderr-logs, OTLP/HTTP-invoer, meldingen voor gemiste runs, CLI en MCP."
+---
+
+<section>
+
+LogBrew is een observability-platform voor ontwikkelaars en coding-agents, met een ruim gratis abonnement zonder betaalkaart.
+
+Linux-teams vertrouwen op `cron` en `crontab` voor back-ups, facturatiesynchronisaties, certificaatvernieuwingen en opschoontaken. Wanneer een geplande taak faalt door een minimaal `PATH`, een niet-geëscaped `%`-teken, gewijzigde rechten of overlappende runs, stopt `crond` geruisloos of belandt de uitvoer in ongelezen lokale mail. Deze gids wikkelt geplande opdrachten in een POSIX-shellscript met `flock`-bescherming tegen overlap, legt exitcodes, looptijd en opgeschoonde stderr-fragmenten vast, stuurt gestructureerde logs naar LogBrew via OTLP/HTTP (`POST https://api.logbrew.co/v1/logs`) of `systemd` `journald`, en combineert ze met `event_count`- en `quiet_period`-waarschuwingsregels voor fouten en gemiste runs.
+
+| Cron-signaal | Aanbevolen patroon | LogBrew-bestemming | Wat het opvangt |
+| --- | --- | --- | --- |
+| Runstatus en duur | POSIX-wrapper die OTLP/HTTP-JSON verstuurt naar `POST https://api.logbrew.co/v1/logs` | `logs` (`INFO` en `ERROR`) | Niet-nul `exit_code`, `duration_ms`, `job_name` en `host.name` bij elke geplande run |
+| Overgeslagen overlappingen | Niet-blokkerend `flock -n`-vergrendelingsbestand per taak | `logs` (`WARN`) | Trage runs die het volgende `*/5 * * * *`-interval overlappen in plaats van dubbele processen op te stapelen |
+| Begrensde stderr- en stdout-staart | Tijdelijk bestand gefilterd met `grep` en begrensd tot 400 bytes | `logs` (`ERROR`) | Ontbrekende `PATH`-binaries, syntaxisfouten en tracebacks zonder geheimen te lekken |
+| Gemiste runs en gestopte daemons | `quiet_period`- en `event_count`-waarschuwingsregels (`/api/projects/{project_id}/alert-rules`) | `alert_rule` (e-mail, push, webhooks, MCP Events) | Uitgevallen hosts, gestopte `crond`, gewijzigde crontabs of herhaalde taakfouten |
+
+- **Voorkom stille overlappingen:** gebruik een niet-blokkerende `flock -n`-vergrendeling per taaknaam zodat een vastgelopen back-up `cron.skipped_overlap` logt en netjes afsluit in plaats van dubbele workers te starten.
+- **Vermijd propriëtaire check-in-afhankelijkheid:** verstuur standaard OTLP/HTTP-JSON-logs rechtstreeks vanuit POSIX `sh` of via OpenTelemetry Collector `journald`-doorvoer en koppel ze aan native `quiet_period`-meldingen.
+- **Houd geheimen uit cron-logs:** laad `LOGBREW_INGEST_KEY` uit een `0600`-omgevingsbestand van root, maskeer regels met inloggegevens vóór het versturen van `output_tail` en controleer elke taak via de LogBrew CLI en gehoste MCP.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Voordat je begint</h2>
+
+- Gebruik een Linux-host met `cron` of `crond` (Debian, Ubuntu, RHEL, AlmaLinux of Alpine) met `flock` (`util-linux`) en `curl`, of `systemd`-timers doorgestuurd met OpenTelemetry Collector Contrib `0.167.0`.
+- Maak een project en een `server` ingest-sleutel (`lbw_ingest_...`) met de [LogBrew CLI](/nl/guides/cli) (`v0.1.102`). Een `sdk`- of `cli` ingest-sleutel werkt ook; een `read`-sleutel kan alleen telemetrie lezen. Zie [Typen projectsleutels](/nl/guides/verify-setup#project-key-kinds).
+- Bewaar `LOGBREW_INGEST_KEY` in een `0600`-bestand van root op `/etc/logbrew/cron.env`. Zet nooit sleutels in `crontab`-regels of versiebeheer.
+
+```bash
+sudo install -d -m 700 -o root -g root /etc/logbrew
+logbrew projects create ops-cron --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/ops-cron.server" --json
+printf 'LOGBREW_INGEST_KEY=%s\nLOGBREW_ENVIRONMENT=production\n' \
+  "$(tr -d '\r\n' < "$HOME/.logbrew/ops-cron.server")" \
+  | sudo tee /etc/logbrew/cron.env >/dev/null
+sudo chmod 600 /etc/logbrew/cron.env
+export LOGBREW_PROJECT_ID="<project_id>"
+```
+
+Bewaar `$HOME/.logbrew/ops-cron.server` buiten versiebeheer of verwijder de lokale kopie zodra `/etc/logbrew/cron.env` op de host staat.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Wikkel cronjobs in flock, exitcodes en OTLP/HTTP</h2>
+
+Wikkel elke geplande opdracht in één gedeeld POSIX-shellscript zodat elke host consistente `service.name`, `exit_code`, `duration_ms` en opgeschoonde foutfragmenten vastlegt met behoud van de oorspronkelijke exitcode.
+
+<Steps>
+  <Step title="Installeer de POSIX cron-wrapper">
+    Sla `/usr/local/bin/run-cron-logged.sh` op en maak het uitvoerbaar (`sudo chmod 755 /usr/local/bin/run-cron-logged.sh`). Het script verwacht een taaknaam gevolgd door de uit te voeren opdracht, voorkomt overlap met `flock -n`, schrijft een lokale syslog-regel met `logger` en verstuurt een OTLP/HTTP-JSON-log naar `POST https://api.logbrew.co/v1/logs` zodra `LOGBREW_INGEST_KEY` is ingesteld.
+
+    ```sh /usr/local/bin/run-cron-logged.sh
+    #!/bin/sh
+    set -eu
+
+    if [ "$#" -lt 2 ]; then
+      printf 'usage: %s <job-name> <command> [args...]\n' "$0" >&2
+      exit 64
+    fi
+
+    JOB_NAME="$1"
+    shift
+
+    case "$JOB_NAME" in
+      *[!A-Za-z0-9._-]*|"")
+        printf 'invalid job name: %s\n' "$JOB_NAME" >&2
+        exit 64
+        ;;
+    esac
+
+    if [ -r /etc/logbrew/cron.env ]; then
+      set -a
+      . /etc/logbrew/cron.env
+      set +a
+    fi
+
+    ENV_NAME="${LOGBREW_ENVIRONMENT:-production}"
+    HOST_NAME="$(hostname -s 2>/dev/null || uname -n)"
+    SERVICE_NAME="cron-${JOB_NAME}"
+    LOCK_DIR="${CRON_LOCK_DIR:-/tmp}"
+    LOCK_FILE="${LOCK_DIR}/cron-${JOB_NAME}.lock"
+
+    json_escape() {
+      printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+    }
+
+    send_otlp_log() {
+      EVENT_NAME="$1"
+      SEV_TEXT="$2"
+      SEV_NUM="$3"
+      SYSLOG_PRI="$4"
+      EXIT_VAL="$5"
+      DUR_VAL="$6"
+      TAIL_VAL="$7"
+
+      logger -t "cron.${JOB_NAME}" -p "user.${SYSLOG_PRI}" \
+        "event=${EVENT_NAME} job=${JOB_NAME} exit_code=${EXIT_VAL} duration_ms=${DUR_VAL}" 2>/dev/null || true
+
+      if [ -z "${LOGBREW_INGEST_KEY:-}" ]; then
+        return 0
+      fi
+
+      NOW_NS="$(date +%s)000000000"
+      ESC_TAIL="$(json_escape "$TAIL_VAL")"
+      ESC_HOST="$(json_escape "$HOST_NAME")"
+      ESC_ENV="$(json_escape "$ENV_NAME")"
+
+      PAYLOAD="$(printf '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"%s"}},{"key":"deployment.environment.name","value":{"stringValue":"%s"}},{"key":"host.name","value":{"stringValue":"%s"}}]},"scopeLogs":[{"scope":{"name":"cron.wrapper"},"logRecords":[{"timeUnixNano":"%s","severityNumber":%s,"severityText":"%s","body":{"stringValue":"%s"},"attributes":[{"key":"cron.job","value":{"stringValue":"%s"}},{"key":"cron.exit_code","value":{"intValue":"%s"}},{"key":"cron.duration_ms","value":{"intValue":"%s"}},{"key":"cron.output_tail","value":{"stringValue":"%s"}}]}]}]}]}' \
+        "$SERVICE_NAME" "$ESC_ENV" "$ESC_HOST" "$NOW_NS" "$SEV_NUM" "$SEV_TEXT" \
+        "$EVENT_NAME" "$JOB_NAME" "$EXIT_VAL" "$DUR_VAL" "$ESC_TAIL")"
+
+      curl --fail --silent --show-error --max-time 5 \
+        -X POST "https://api.logbrew.co/v1/logs" \
+        -H "Content-Type: application/json" \
+        -H "x-logbrew-key: ${LOGBREW_INGEST_KEY}" \
+        -d "$PAYLOAD" >/dev/null || true
+    }
+
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      send_otlp_log "cron.skipped_overlap" "WARN" 13 "warning" 0 0 "previous run still holds lock"
+      exit 0
+    fi
+
+    OUT_FILE="$(mktemp)"
+    trap 'rm -f "$OUT_FILE"' EXIT
+
+    START_S="$(date +%s)"
+    EXIT_CODE=0
+    "$@" >"$OUT_FILE" 2>&1 || EXIT_CODE=$?
+    END_S="$(date +%s)"
+    DURATION_MS=$(( (END_S - START_S) * 1000 ))
+
+    if [ "$EXIT_CODE" -ne 0 ]; then
+      SAFE_TAIL="$( (grep -Evi '(authorization|api[_-]?key|cookie|password|secret|token|lbw_ingest_)[[:space:]]*[:=]' "$OUT_FILE" || true) | tr -cd '\11\12\40-\176' | tail -c 400 )"
+      send_otlp_log "cron.failed" "ERROR" 17 "err" "$EXIT_CODE" "$DURATION_MS" "$SAFE_TAIL"
+      exit "$EXIT_CODE"
+    fi
+
+    send_otlp_log "cron.succeeded" "INFO" 9 "info" 0 "$DURATION_MS" ""
+    ```
+
+    De wrapper zet `|| true` achter de `curl`-aanroep zodat een tijdelijke netwerkstoring nooit de exitstatus van de onderliggende taak verandert, terwijl `logger` een lokaal record bewaart in `journald` of `/var/log/syslog`.
+  </Step>
+
+  <Step title="Plan taken in crontab of systemd-timers">
+    Stel `SHELL`, `PATH` en `MAILTO=""` in bovenaan `crontab -e`, gebruik absolute paden voor interpreters (`python3`, `node`, `php`) en escape letterlijke `%`-tekens als `\%` zodat `cron` de regel niet splitst naar stdin. Gebruikt je host `systemd`, maak dan een `.timer`-unit met `Persistent=true` en stuur logs door via [systemd / journald](/nl/guides/systemd).
+
+    <CodeGroup>
+
+    ```cron /etc/cron.d/ops-jobs
+    SHELL=/bin/sh
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    MAILTO=""
+
+    # Run billing sync every 5 minutes (minute hour day-of-month month day-of-week)
+    */5 * * * * root /usr/local/bin/run-cron-logged.sh billing-sync /usr/bin/python3 /opt/jobs/sync_billing.py
+
+    # Run nightly PostgreSQL backup at 02:00 UTC with escaped % date tokens
+    0 2 * * * root /usr/local/bin/run-cron-logged.sh pg-backup /usr/local/bin/pg-backup.sh "$(date +\%Y-\%m-\%d)"
+
+    # Run weekly cleanup every Sunday at 03:30 UTC
+    30 3 * * 0 root /usr/local/bin/run-cron-logged.sh cache-prune /usr/bin/node /opt/jobs/prune-cache.mjs
+    ```
+
+    ```ini /etc/systemd/system/billing-sync.timer
+    [Unit]
+    Description=Run billing sync every 5 minutes
+
+    [Timer]
+    OnCalendar=*:0/5
+    Persistent=true
+    Unit=billing-sync.service
+
+    [Install]
+    WantedBy=timers.target
+    ```
+
+    ```ini /etc/systemd/system/billing-sync.service
+    [Unit]
+    Description=Billing sync job with LogBrew wrapper
+
+    [Service]
+    Type=oneshot
+    EnvironmentFile=/etc/logbrew/cron.env
+    ExecStart=/usr/local/bin/run-cron-logged.sh billing-sync /usr/bin/python3 /opt/jobs/sync_billing.py
+    ```
+
+    </CodeGroup>
+
+    Crontab-expressies met vijf velden volgen `minute (0-59) hour (0-23) day-of-month (1-31) month (1-12) day-of-week (0-7)`. Veelgebruikte schema's zijn `*/5 * * * *` (elke 5 minuten), `*/15 * * * *` (elke 15 minuten), `0 * * * *` (`@hourly`) en `0 0 * * *` (`@daily`).
+  </Step>
+
+  <Step title="Stel waarschuwingsregels in voor fouten en gemiste runs">
+    Koppel de wrapper aan 2 waarschuwingsregels via `/api/projects/{project_id}/alert-rules`: een `event_count`-regel die afgaat bij elke `error`-log van `cron-billing-sync`, en een `quiet_period`-regel die afgaat als `cron-billing-sync` `15` minuten niets meldt (geldig bereik: `5` tot `1440` minuten).
+
+    ```bash
+    # Alert when a cron job exits non-zero
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      -H "Content-Type: application/json" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/alert-rules" \
+      -d '{
+        "name": "Billing sync cron failure",
+        "kind": "event_count",
+        "environment": "production",
+        "service": "cron-billing-sync",
+        "level": "error",
+        "threshold": 1,
+        "window_minutes": 15,
+        "recipients": {
+          "project_members": true,
+          "members": [],
+          "teams": []
+        }
+      }'
+
+    # Alert when a 5-minute cron job misses runs for 15 minutes
+    curl -sS -X POST \
+      -H "Authorization: Bearer $LOGBREW_TOKEN" \
+      -H "Content-Type: application/json" \
+      "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/alert-rules" \
+      -d '{
+        "name": "Billing sync missed run",
+        "kind": "quiet_period",
+        "environment": "production",
+        "service": "cron-billing-sync",
+        "window_minutes": 15,
+        "recipients": {
+          "project_members": true,
+          "members": [],
+          "teams": []
+        }
+      }'
+    ```
+
+    Stuur geactiveerde meldingen naar Slack, Discord, Microsoft Teams, HMAC-ondertekende webhooks, e-mailoverzichten, iOS-push of MCP Events (`alert_rule.fired`). Zie [Alerting](/nl/guides/alerting).
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Veilige vastlegging, PII-maskering en container-cronjobs</h2>
+
+Geplande onderhoudstaken lezen vaak databasegegevens, API-sleutels en klantexports. Houd geheimen buiten opdrachtargumenten en begrens foutuitvoer voordat deze de host verlaat. Zie [Log-redactie](/nl/guides/safe-capture) en [Gestructureerde logging](/nl/concepts/structured-logging).
+
+| Maatregel | Instelling of patroon | Waarom dit telt |
+| --- | --- | --- |
+| Omgevingsbestand van root (`0600`) | Laad `LOGBREW_INGEST_KEY` uit `/etc/logbrew/cron.env` | Houdt ingest-sleutels uit `crontab -l`, proceslijsten (`ps aux`) en `/var/log/syslog`. |
+| Gemaskeerde begrensde staart | Verwijder ANSI-codes, sla geheimregels over en beperk `cron.output_tail` tot 400 bytes | Houdt foutdiagnose leesbaar terwijl tokens, cookies en grote dumps buiten logs blijven. |
+| Niet-blokkerende `flock -n`-vergrendeling | Eén vergrendelingsbestand per `JOB_NAME` | Voorkomt dat trage runs gelijktijdige processen opstapelen en geheugen of verbindingen uitputten. |
+| Direct OTLP/HTTP of Collector | Verstuur naar `POST https://api.logbrew.co/v1/logs` of stuur `journald` via Collector `0.167.0` | Werkt op minimale Alpine-containers zonder daemon of centraliseert host-journals met [OpenTelemetry Collector](/nl/guides/opentelemetry-collector). |
+
+- **Docker-containers:** draai `run-cron-logged.sh` in aparte worker-containers of sidecars, koppel `/etc/logbrew/cron.env` alleen-lezen vanuit je secret manager en verzamel containerlogs met [Docker](/nl/guides/docker).
+- **Kubernetes CronJobs:** wikkel het container-`command` in `run-cron-logged.sh` (met `concurrencyPolicy: Forbid` in het `CronJob`-manifest) en geef `LOGBREW_INGEST_KEY` door vanuit een Kubernetes `Secret`. Zie [Kubernetes](/nl/guides/kubernetes).
+- **Host-logcentralisatie:** stuurt je host al `systemd`-logs via [Linux-monitoring](/nl/guides/linux-monitoring) of [Syslog](/nl/guides/syslog), houd dan `logger` actief in de wrapper zodat lokale journals en directe OTLP-logs dezelfde taaknaam delen.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifieer aflevering met CLI en MCP</h2>
+
+<Steps>
+  <Step title="Test succesvolle en mislukte runs en lees met de CLI">
+    Start één geslaagde run en één gecontroleerde fout, en controleer vervolgens de status en gestructureerde records met de [LogBrew CLI](/nl/guides/cli) (`v0.1.102`):
+
+    ```bash
+    /usr/local/bin/run-cron-logged.sh billing-sync /bin/true
+    /usr/local/bin/run-cron-logged.sh billing-sync /bin/sh -c 'echo disk_full >&2; exit 2' || true
+
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service cron-billing-sync --since 15m --json
+    logbrew read logs --service cron-billing-sync --level error --since 24h --json
+    logbrew read issues --service cron-billing-sync --since 24h --json
+    ```
+
+    **Controlepunt:** `logbrew doctor` meldt `ready`, `logbrew read logs` geeft zowel `cron.succeeded` (`INFO`) als `cron.failed` (`ERROR`) met `cron.job`, `cron.exit_code`, `cron.duration_ms` en `cron.output_tail` in `metadata`, en de gecontroleerde fout toont `exit_code: 2` met `disk_full`.
+  </Step>
+
+  <Step title="Onderzoek mislukte of gemiste cronjobs met gehoste MCP">
+    Verbind een AI-coding-agent met `https://logbrew.co/mcp` om geplande taken te inspecteren met `logs_list`, `issues_list`, `metrics_list` en `traces_list`, en abonneer op `alert_rule.fired` via MCP Events:
+
+    ```text
+    In my ops-cron LogBrew project, list all cron.failed and cron.skipped_overlap logs from the last 24 hours grouped by cron.job and host.name, highlight jobs whose cron.duration_ms doubled compared to the prior week, and check whether any quiet_period alert fired. Do not change code yet.
+    ```
+
+    Zie [Verbind een AI-agent met MCP](/nl/guides/mcp) voor OAuth-autorisatie en alleen-lezen projectbereik.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Problemen oplossen</h2>
+
+| Symptoom | Oorzaak | Oplossing |
+| --- | --- | --- |
+| Opdracht werkt in interactieve shell maar faalt in `crontab` | `crond` gebruikt een minimaal `PATH`, slaat shellprofielen over of ziet een niet-geëscaped `%` als nieuwe regel. | Zet `PATH` bovenaan `crontab`, gebruik absolute paden en escape letterlijke `%` als `\%`. |
+| `cron.skipped_overlap`-waarschuwingen herhalen zich elk interval | De vorige run duurde langer dan het interval en houdt de `flock`-bestandsdescriptor vast. | Bekijk `cron.duration_ms` in LogBrew-logs, voeg GNU `timeout` toe rond de opdracht of verruim het interval. |
+| Wrapper draait foutloos maar er komen geen logs aan in LogBrew | `/etc/logbrew/cron.env` is onleesbaar voor de cron-gebruiker, `LOGBREW_INGEST_KEY` is een `read`-sleutel of uitgaand HTTPS is geblokkeerd. | Controleer een actieve `server`-, `sdk`- of `cli` ingest-sleutel (`lbw_ingest_...`), bestandsrechten en test `POST https://api.logbrew.co/v1/logs` met `curl`. |
+| `quiet_period`-melding gaat nooit af | De regel-`service` komt niet overeen met `service.name` (`cron-<job_name>`), of de taak stuurde de afgelopen 7 dagen niets. | Voer `logbrew read logs --project "$LOGBREW_PROJECT_ID" --since 1h --json` uit, kopieer de exacte `service`-waarde en bevestig minstens één recent event. |
+| Lokale `journalctl -u cron` is leeg op RHEL of AlmaLinux | Debian en Ubuntu gebruiken `cron.service` (`/var/log/syslog`), terwijl RHEL en AlmaLinux `crond.service` (`/var/log/cron`) gebruiken. | Controleer `journalctl -u crond` op RHEL/AlmaLinux of `journalctl -u cron` op Debian/Ubuntu en stuur journals door via [systemd / journald](/nl/guides/systemd). |
+| Inloggegevens of lange stacktraces verschijnen in cron-logs | De opdracht draaide zonder wrapper of printte geheimen buiten sleutel-waardepatronen. | Leid elke `crontab`-regel door `run-cron-logged.sh` en verwijder gevoelige argumenten uit geplande opdrachten. |
+
+Gerelateerde documentatie: [systemd / journald](/nl/guides/systemd), [Linux-monitoring](/nl/guides/linux-monitoring), [Alerting](/nl/guides/alerting), [Docker](/nl/guides/docker), [Kubernetes](/nl/guides/kubernetes), [Syslog](/nl/guides/syslog), [OpenTelemetry Collector](/nl/guides/opentelemetry-collector), [OpenTelemetry-gegevens verzenden](/nl/guides/opentelemetry), [Log-redactie](/nl/guides/safe-capture), [Gestructureerde logging](/nl/concepts/structured-logging), [Verifieer je installatie](/nl/guides/verify-setup), [De CLI gebruiken](/nl/guides/cli) en [Verbind een AI-agent met MCP](/nl/guides/mcp).
+
+Meer op logbrew.co: [Alerting-gids](https://logbrew.co/en/guides/alerting), [Voorbeelden van gestructureerde logs](https://logbrew.co/en/guides/log-format), [MCP vs CLI-gids](https://logbrew.co/en/guides/mcp-vs-cli) en [LogBrew-prijzen](https://logbrew.co/en/pricing).
+
+</section>
