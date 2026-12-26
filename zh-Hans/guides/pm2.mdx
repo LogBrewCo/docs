@@ -1,0 +1,433 @@
+---
+title: "PM2 Node.js 进程管理、集群日志与告警"
+sidebarTitle: "PM2"
+description: "配置 PM2 Node.js 集群 JSON 日志、独立 Worker 文件、@logbrew/node SIGINT 优雅退出刷新、Fluent Bit 与 OpenTelemetry Collector OTLP/HTTP 转发、max_memory_restart 重启循环告警及 CLI 和 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程代理的可观测性平台，提供无需绑卡的慷慨免费额度。
+
+Node.js 团队使用 `pm2` (`7.1.4`) 管理集群模式 API 和后台 Worker（[Node.js 日志](/zh-Hans/guides/node-logging)与 [Express 日志](/zh-Hans/guides/express-logging)），实现零停机重载和故障自动重启。生产规模下常见四类故障：合并后的纯文本 stdout 日志掩盖了崩溃的 `NODE_APP_INSTANCE` Worker 并丢失 ISO 时间戳；`pm2 reload` 与 `pm2 restart` 会发送 `SIGINT` 并在 `kill_timeout` 后发送 `SIGKILL`，若退出前未刷新缓冲批次就会丢失最后一批日志；`max_memory_restart` 触发的 OOM 终止和崩溃循环在磁盘上静默重复却无告警；直接输出环境变量或请求头会把密钥泄漏到 `~/.pm2/logs`。本指南整合 `ecosystem.config.cjs`、每 Worker 初始化 `@logbrew/node` (`0.1.40`) 与 `SIGINT` 退出刷新、通过 [Fluent Bit](/zh-Hans/guides/fluent-bit) 或 [OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector) 将 JSON 日志发送至 `https://api.logbrew.co/v1/logs`、重启循环告警规则以及 CLI 与 MCP 排查流程。
+
+| PM2 信号 | 推荐方案 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 集群 Worker 日志与崩溃 | 为每个 Worker 带 `NODE_APP_INSTANCE` 初始化 `createLogBrewNodeClient()`，并启用 `installLogBrewProcessErrorCapture()` 和 `installLogBrewPinoInstrumentation()` | `logs`、`issues` | 未捕获异常、未处理 Promise 拒绝以及带 Worker 标签的结构化 Pino 日志 |
+| 零停机重载与退出 | 设置 `wait_ready: true`、`kill_timeout: 5000`，并在 `SIGINT` / `SIGTERM` 处理器中调用 `await client.shutdown()` | `logs`、`issues`、`traces` | 在 PM2 终止排空中的 Worker 之前完整刷新最后一批日志和错误 |
+| 磁盘上的 PM2 JSON 文件 | 设置 `log_type: "json"`、`merge_logs: false`，使用 Fluent Bit 或 OpenTelemetry Collector 追踪 `/var/log/pm2/*.log` 并发送到 `https://api.logbrew.co/v1/logs` | `logs` | 无需修改旧应用代码即可采集守护进程输出、原生崩溃和 Worker stdout |
+| 崩溃循环与 OOM 重启 | 在 `/api/projects/{project_id}/alert-rules` 创建 `event_count` 和 `quiet_period` 规则 | 告警、MCP 事件 | 反复出现的 `max_memory_restart` 终止、重启激增和停滞的 PM2 守护进程 |
+
+- **按 Worker 拆分 JSON 日志：** 设置 `log_type: "json"`、`log_date_format: "YYYY-MM-DDTHH:mm:ss.SSSZ"` 与 `merge_logs: false`，让每个集群实例将带 UTC 时间戳的有效 JSON 行写入独立文件。
+- **使用 `pm2 reload` 实现零停机发布：** `pm2 restart` 会同时结束所有 Worker，而 `pm2 reload` 会在每个新 Worker 调用 `process.send("ready")` 后逐个替换，并让旧 Worker 在 `kill_timeout` 内完成排空。
+- **持久化进程并限制磁盘占用：** 执行 `pm2 startup systemd` 和 `pm2 save`，配合 [systemd / journald](/zh-Hans/guides/systemd) 在主机重启后通过 `pm2 resurrect` 恢复进程，并安装 `pm2-logrotate` 防止日志占满磁盘。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Node.js `18.19` 及以上版本，搭配 `pm2` (`7.1.4`)、`@logbrew/node` (`0.1.40`)、`@logbrew/sdk` (`0.1.60`) 和 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`)。
+- 使用 CLI 创建项目与 `server` 接入密钥，并将其保存在仅所有者可读的文件中。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 通过主机环境变量、密钥管理器或 systemd `EnvironmentFile` 注入 `LOGBREW_SERVER_API_KEY`。切勿将接入密钥或数据库凭据硬编码到 `ecosystem.config.cjs` 中。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create api-server \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/api-server.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/api-server.server")"
+export LOGBREW_SERVICE_NAME="api-server"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="api-server@1.0.0"
+```
+
+全局安装 PM2 并将 LogBrew Node.js 依赖添加到服务中：
+
+```bash
+npm install -g pm2
+npm install @logbrew/node @logbrew/sdk pino
+```
+
+代码中省略配置时，`createLogBrewNodeClient()` 会自动读取 `LOGBREW_SERVER_API_KEY`、`LOGBREW_ENVIRONMENT` 和 `LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 ecosystem.config.cjs 与每 Worker SIGINT 刷新</h2>
+
+<Steps>
+  <Step title="编写 ecosystem.config.cjs 并为每个 PM2 Worker 接入埋点">
+    在 `ecosystem.config.cjs` 中配置集群模式、JSON 日志、按 Worker 分离日志文件（`merge_logs: false`）、内存上限和重载超时。配合 `src/server.mjs` 为每个 Worker 创建带 `NODE_APP_INSTANCE` 标签的 `createLogBrewNodeClient()`，捕获未处理进程崩溃并在 `kill_timeout` 到期前通过 `SIGINT` 完整刷新缓冲数据。
+
+    <CodeGroup>
+
+    ```js ecosystem.config.cjs
+    module.exports = {
+      apps: [
+        {
+          name: "api-server",
+          script: "./src/server.mjs",
+          exec_mode: "cluster",
+          instances: "max",
+          log_type: "json",
+          log_date_format: "YYYY-MM-DDTHH:mm:ss.SSSZ",
+          merge_logs: false,
+          out_file: "/var/log/pm2/api-server-out.log",
+          error_file: "/var/log/pm2/api-server-error.log",
+          wait_ready: true,
+          listen_timeout: 5000,
+          kill_timeout: 5000,
+          max_memory_restart: "512M",
+          max_restarts: 10,
+          min_uptime: "10s",
+          restart_delay: 2000,
+          env_production: {
+            NODE_ENV: "production",
+            LOGBREW_ENVIRONMENT: "production",
+            LOGBREW_SERVICE_NAME: "api-server",
+          },
+        },
+      ],
+    };
+    ```
+
+    ```js src/server.mjs
+    import http from "node:http";
+    import pino from "pino";
+    import {
+      createLogBrewNodeClient,
+      installLogBrewPinoInstrumentation,
+      installLogBrewProcessErrorCapture,
+    } from "@logbrew/node";
+
+    const instanceId = process.env.NODE_APP_INSTANCE ?? "0";
+    const serviceName = process.env.LOGBREW_SERVICE_NAME ?? "api-server";
+
+    const client = createLogBrewNodeClient({
+      context: {
+        schemaVersion: 1,
+        resource: {
+          service: { name: serviceName },
+          deployment: {
+            environment: process.env.LOGBREW_ENVIRONMENT ?? "production",
+            release: process.env.LOGBREW_RELEASE ?? "api-server@1.0.0",
+          },
+        },
+        tags: {
+          pm2_instance: instanceId,
+          pm2_exec_mode: process.env.exec_mode ?? "cluster",
+        },
+      },
+    });
+
+    installLogBrewProcessErrorCapture({ client, flushTimeoutMs: 2000 });
+    installLogBrewPinoInstrumentation({
+      client,
+      metadata: { pm2_instance: instanceId },
+    });
+
+    const logger = pino({
+      level: "info",
+      redact: [
+        "password",
+        "token",
+        "secret",
+        "req.headers.authorization",
+        "req.headers.cookie",
+      ],
+    });
+
+    const server = http.createServer((req, res) => {
+      logger.info({ method: req.method, path: req.url, pm2_instance: instanceId }, "request handled");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, instance: instanceId }));
+    });
+
+    const port = Number(process.env.PORT ?? 3000);
+    server.listen(port, () => {
+      client.log({
+        message: "pm2 worker ready",
+        level: "info",
+        logger: "pm2.lifecycle",
+        metadata: { pm2_instance: instanceId, pid: process.pid, port },
+      });
+      if (typeof process.send === "function") {
+        process.send("ready");
+      }
+    });
+
+    let shuttingDown = false;
+    async function shutdown(signal) {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      client.log({
+        message: "pm2 worker draining",
+        level: "info",
+        logger: "pm2.lifecycle",
+        metadata: { pm2_instance: instanceId, pid: process.pid, signal },
+      });
+      await client.flush();
+      server.close(async () => {
+        await client.shutdown();
+        process.exit(0);
+      });
+    }
+
+    process.on("SIGINT", () => void shutdown("SIGINT"));
+    process.on("SIGTERM", () => void shutdown("SIGTERM"));
+    ```
+
+    </CodeGroup>
+
+    对于需要请求 Span 与 `http.server.duration` 指标的 Express 路由，请参考 [Express 日志](/zh-Hans/guides/express-logging)，将共享的 `client` 传入 `logbrewMiddleware({ client, captureRequestMetrics: true })` 和 `logbrewErrorHandler({ client })`。
+  </Step>
+
+  <Step title="启动集群、保存进程列表并测试零停机重载">
+    创建日志目录，按生产配置启动集群，为主机重启保存进程列表并验证滚动重载：
+
+    ```bash
+    sudo install -d -m 755 -o "$USER" /var/log/pm2
+    pm2 start ecosystem.config.cjs --env production
+    pm2 save
+    pm2 startup systemd
+    pm2 reload api-server
+    pm2 list
+    ```
+
+    **检查点：** `pm2 list` 显示所有 `api-server` 集群 Worker 均为 `online` 且拥有独立 `id`，同时 LogBrew 收到带 `pm2_instance`（`0`、`1`...）标签的 `pm2 worker ready` 与 `pm2 worker draining` 记录，重载过程零丢失。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 Fluent Bit 或 OpenTelemetry Collector 转发 PM2 JSON 日志</h2>
+
+如果还希望在不修改应用代码的情况下采集 PM2 守护进程输出、原生崩溃信息或旧服务日志，可追踪 `/var/log/pm2/*.log` JSON 文件并将 OTLP/HTTP 批次直接发送到 `https://api.logbrew.co/v1/logs`：
+
+<CodeGroup>
+
+```yaml fluent-bit.yaml
+service:
+  flush: 1
+  log_level: info
+
+pipeline:
+  inputs:
+    - name: tail
+      tag: pm2.api
+      path: /var/log/pm2/api-server-*.log
+      db: /var/lib/fluent-bit/tail-pm2.db
+      parser: json
+      read_from_head: false
+      mem_buf_limit: 50MB
+      processors:
+        logs:
+          - name: opentelemetry_envelope
+          - name: content_modifier
+            context: otel_resource_attributes
+            action: upsert
+            key: service.name
+            value: api-server
+          - name: content_modifier
+            context: otel_resource_attributes
+            action: upsert
+            key: deployment.environment.name
+            value: production
+
+  outputs:
+    - name: opentelemetry
+      match: "pm2.*"
+      host: api.logbrew.co
+      port: 443
+      logs_uri: /v1/logs
+      tls: on
+      tls.verify: on
+      compress: gzip
+      batch_size: 1000
+      log_response_payload: true
+      logs_body_key: $message
+      logs_body_key_attributes: true
+      logs_severity_text_message_key: $type
+      header:
+        - Authorization Bearer ${LOGBREW_INGEST_KEY}
+```
+
+```yaml otel-collector.yaml
+receivers:
+  file_log:
+    include:
+      - /var/log/pm2/api-server-*.log
+    start_at: end
+    include_file_path: true
+    operators:
+      - type: json_parser
+        timestamp:
+          parse_from: attributes.timestamp
+          layout: "%Y-%m-%dT%H:%M:%S.%LZ"
+    resource:
+      service.name: api-server
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 20
+  resource:
+    attributes:
+      - key: deployment.environment.name
+        value: production
+        action: insert
+
+exporters:
+  otlp_http/logbrew:
+    endpoint: https://api.logbrew.co
+    compression: gzip
+    headers:
+      x-logbrew-key: ${env:LOGBREW_INGEST_KEY}
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      queue_size: 1000
+      batch:
+        flush_timeout: 1s
+        max_size: 4096
+
+service:
+  pipelines:
+    logs:
+      receivers: [file_log]
+      processors: [memory_limiter, resource]
+      exporters: [otlp_http/logbrew]
+```
+
+</CodeGroup>
+
+- **遵守 OTLP/HTTP 限制：** LogBrew 接受单批解压后不超过 `4 MiB`、记录数不超过 `16,384` 条的 OTLP/HTTP 请求（仅 `gzip`，不支持 `zstd` 或 gRPC）。参见 [Fluent Bit](/zh-Hans/guides/fluent-bit) 与 [OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)。
+- **轮转磁盘上的 PM2 日志文件：** 安装 `pm2-logrotate` 限制 `/var/log/pm2/` 体积，同时 Fluent Bit 的 `db` 文件或 Collector 游标会准确跟踪轮转偏移：
+
+```bash
+pm2 install pm2-logrotate
+pm2 set pm2-logrotate:max_size 50M
+pm2 set pm2-logrotate:retain 7
+pm2 set pm2-logrotate:compress true
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>为重启循环与 OOM 设置告警并脱敏密钥</h2>
+
+通过[告警](/zh-Hans/guides/alerting) API 组合针对 Worker 崩溃激增的 `event_count` 规则与针对 PM2 守护进程停滞的 `quiet_period` 规则：
+
+```bash
+curl -sS -X POST \
+  -H "Authorization: Bearer $LOGBREW_TOKEN" \
+  -H "Content-Type: application/json" \
+  "https://api.logbrew.co/api/projects/$LOGBREW_PROJECT_ID/alert-rules" \
+  -d '{
+    "name": "PM2 api-server restart or error burst",
+    "kind": "event_count",
+    "environment": "production",
+    "service": "api-server",
+    "level": "error",
+    "threshold": 5,
+    "window_minutes": 10,
+    "recipients": {
+      "project_members": true,
+      "members": [],
+      "teams": []
+    }
+  }'
+```
+
+再为 `"service": "api-server"` 创建一条 `"kind": "quiet_period"`、`"window_minutes": 15` 的规则，以检测 PM2 守护进程退出或主机启动失败。
+
+- **不要在 `ecosystem.config.cjs` 和磁盘日志中写入密钥：** 从密钥管理器或 systemd `EnvironmentFile`（`0600`）加载 `LOGBREW_SERVER_API_KEY`、数据库密码和签名密钥，不要把密钥提交到 `ecosystem.config.cjs` 的 `env_production` 字段。
+- **采集阶段即脱敏 PII 与凭据：** 在 Pino `redact` 中配置 `authorization`、`cookie`、`password`、`token` 和 `secret`，除排查安全堆栈外保持 `includeErrorStack: false`，并叠加 LogBrew 服务端脱敏。参见[安全采集](/zh-Hans/guides/safe-capture)。
+- **将主机指标与进程遥测关联：** 配合 [Linux 监控](/zh-Hans/guides/linux-monitoring) 采集 Linux CPU、内存与 Swap 压力，确认 `max_memory_restart` 终止源于 Node.js 堆内存泄漏还是整机内存耗尽。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、Live Tail 和 MCP 验证投递</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认认证、项目配置与接入状态正常：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="查看 PM2 Worker 日志、问题与 Live Tail">
+    使用 [Live tail](/zh-Hans/guides/live-tail) 查看集群生命周期事件、Worker 崩溃和实时入站日志：
+
+    ```bash
+    logbrew read logs --service api-server --search "pm2 worker" --since 15m --json
+    logbrew read issues --service api-server --since 24h --json
+    logbrew watch logs --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回带独立 `pm2_instance` 和 `pid` 字段的 `pm2 worker ready` 与 `pm2 worker draining` 条目，`logbrew read issues` 列出未捕获的 Worker 异常，`logbrew watch logs` 以 NDJSON 实时流式输出新记录。
+  </Step>
+
+  <Step title="使用 MCP 排查 PM2 重启循环与 OOM 终止">
+    将任意编程代理连接到托管 LogBrew MCP 服务器 `https://logbrew.co/mcp`，即可使用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性操作）。入口工具（`projects_list`、`issues_list` 和 `issues_investigate`）立即加载，`logs_list`、`traces_list` 和 `metrics_list` 按需加载：
+
+    ```text
+    In my production LogBrew project, find api-server PM2 worker crashes, restart bursts, and draining logs from the last 60 minutes, group them by pm2_instance and error type, and identify which worker hit max_memory_restart or uncaught exceptions first. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参见[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| `pm2 reload` 或 `pm2 restart` 时最后几条日志丢失 | SDK 队列尚未刷新完成，PM2 在 `kill_timeout` 后发送了 `SIGKILL`。 | 将 `kill_timeout: 5000` 设为 5 秒或更高，在 `SIGINT` 与 `SIGTERM` 中关闭服务器并在 `process.exit(0)` 前等待 `client.flush()` 和 `client.shutdown()`。 |
+| `pm2 reload` 每个 Worker 卡住 5 秒 | 启用了 `wait_ready: true`，但应用从未调用 `process.send("ready")`。 | 在 `server.listen()` 回调中调用 `if (typeof process.send === "function") process.send("ready")`，或移除 `wait_ready`。 |
+| `~/.pm2/logs` 或 `/var/log/pm2` 占满磁盘 | PM2 默认不轮转日志文件。 | 安装 `pm2-logrotate` 并限制 `max_size`、`retain` 和 `compress`。 |
+| 集群日志缺少 Worker 标识或 JSON 行被拆断 | `merge_logs: true` 在未启用 JSON 格式时将多个 Worker 合并进了 1 个文件。 | 设置 `log_type: "json"`、`log_date_format: "YYYY-MM-DDTHH:mm:ss.SSSZ"`、`merge_logs: false`，并在 `createLogBrewNodeClient()` 中添加 `NODE_APP_INSTANCE` 标签。 |
+| Worker 因 `max_memory_restart` 反复重启 | 堆泄漏或无界缓存超过 `512M` 限制。 | 创建 `event_count` 告警规则，按 `pm2_instance` 查看退出前日志并分析堆增长后再调整上限。 |
+| 主机重启后 PM2 进程列表消失 | 未执行 `pm2 startup` 或 `pm2 save` 生成 `~/.pm2/dump.pm2`。 | 运行 `pm2 startup systemd`（执行其输出的命令），并在每次变更进程后运行 `pm2 save`，确保开机时 `pm2 resurrect` 生效。 |
+| Fluent Bit 或 Collector 返回 `401`、`400` 或 `413` | 密钥类型错误（用了 `read` 而非 `server`）、使用了 `zstd` 压缩，或单批超过 4 MiB / 16,384 条记录。 | 改用 `server`、`sdk` 或 `cli` 接入密钥（`lbw_ingest_...`），保持 OTLP/HTTP 与 `compression: gzip`，并调小 `batch_size` 或 `max_size`。 |
+
+相关文档：[Node.js 日志](/zh-Hans/guides/node-logging)、[Express 日志](/zh-Hans/guides/express-logging)、
+[Pino](/zh-Hans/guides/pino)、[Winston](/zh-Hans/guides/winston)、[Bun](/zh-Hans/guides/bun)、
+[Fluent Bit](/zh-Hans/guides/fluent-bit)、[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、
+[发送 OpenTelemetry 数据](/zh-Hans/guides/opentelemetry)、[Linux 监控](/zh-Hans/guides/linux-monitoring)、
+[systemd / journald](/zh-Hans/guides/systemd)、[告警](/zh-Hans/guides/alerting)、
+[安全采集](/zh-Hans/guides/safe-capture)、[Live tail](/zh-Hans/guides/live-tail)、
+[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli)
+与[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[Pino 日志指南](https://logbrew.co/en/guides/pino-logger)、
+[告警指南](https://logbrew.co/en/guides/alerting)、
+[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、
+[LogBrew 日志管理](https://logbrew.co/en/logs)
+与[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
