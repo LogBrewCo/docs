@@ -1,0 +1,416 @@
+---
+title: "Kysely の SQL ログ・遅延クエリ・エラー監視"
+sidebarTitle: "Kysely"
+description: "@logbrew/node と Kysely の log(event) フックでバインド値 PII を漏らさず遅延 SQL クエリとエラーを記録し、PostgreSQL や Better Auth のマイグレーション失敗を CLI やホスト型 MCP で迅速に調査する手順。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティプラットフォームで、クレジットカード不要の寛大な無料枠を備えています。
+
+[PostgreSQL](/ja/guides/postgresql)（`pg` `8.23.1`）上で Kysely（`kysely` `0.29.10`）を使う TypeScript バックエンドは、`Selectable`・`Insertable`・`Updateable`・`Generated` のコンパイル時型検査と `kysely-codegen`・`kysely-ctl` を活用します。それでも本番の SQL 運用では死角が生じます。`event.query.parameters` を出力すると顧客メールやトークン、機密値がそのままログに漏れ、遅延ページネーションや空の `where("id", "in", [])` 条件はレイテンシ悪化まで気付かれず、短命な `Migrator.migrateToLatest()` や Better Auth との `DEFAULT_MIGRATION_TABLE` バージョン不整合は DDL エラーを報告する前にプロセスが終了します。本ガイドでは Kysely 標準の `log(event)` フック、`instrumentLogBrewPgClient()`、`Migrator` エラー捕捉を `@logbrew/node`（`0.1.40`）および `@logbrew/sdk`（`0.1.60`）で連携させ、生のバインド値を一切送らずに遅延 SQL テンプレート、失敗トランザクション、マイグレーションエラーを LogBrew へ届けます。
+
+| Kysely シグナル | 推奨パターン | 送信先 | 検知対象 |
+| --- | --- | --- | --- |
+| 遅延・失敗 SQL クエリ | `captureLogBrewLog()` と `getActiveLogBrewTrace()` を呼ぶ `log(event)` コールバック | `logs`, `traces` | 生のバインド値を含まないパラメータ化 `event.query.sql`、`duration_ms`、`param_count`、`pg_code`、有効な `trace_id` |
+| PostgreSQL ドライバースパン | `PostgresDialect` に渡す `pg.Pool` への `instrumentLogBrewPgClient(pool, ...)` | `traces` | 実行中リクエストトレースに紐づく `db.operation.name`、`rowCount`、`durationMs` 付き `postgresql` 子スパン |
+| スキーマと Better Auth のマイグレーション | `createIssueAttributesFromError()` と `logbrew.shutdown()` を備えた `Migrator.migrateToLatest()` ラッパー | `logs`, `issues` | CI やデプロイ時の `DEFAULT_MIGRATION_TABLE` エクスポート不整合、DDL 失敗、ロックタイムアウト |
+| CI での PII ゼロ検証 | `createLogBrewNodeClient({ serverApiKey, automaticDelivery: false })` と `client.previewJson()` | ローカルテスト | ダミーのバインド値が `kysely.query.slow` や `kysely.query.failed` バッチに含まれないことを証明 |
+
+- **`event.query.parameters` ではなくパラメータ化 SQL を記録する:** `event.query.sql`・`event.queryDurationMillis`・`event.query.parameters.length` のみを記録し、バインド値をテレメトリから除外します。
+- **`log(event)` と `instrumentLogBrewPgClient()` を併用する:** `instrumentLogBrewPgClient()` が `pg.Pool` 上で `postgresql` 子スパンを生成し、`log(event)` が `kysely.query.slow` と `kysely.query.failed` の構造化ログを送ります。
+- **短命なマイグレーションジョブは `finally` でフラッシュする:** `migrator.migrateToLatest()` 後に `await db.destroy()` と `await logbrew.shutdown()` を呼び、コンテナ終了前に課題を送信します。
+
+</section>
+
+<section>
+
+<h2 noAnchor>事前準備</h2>
+
+- Node.js `20` 以上と TypeScript、`kysely`（`0.29.10`）、`pg`（`8.23.1`）、`@logbrew/node`（`0.1.40`）、`@logbrew/sdk`（`0.1.60`）を用意します。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキーを作成し、所有者専用ファイルへ保存します。詳しくは [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。
+- `LOGBREW_SERVER_API_KEY` と `DATABASE_URL` はシークレットマネージャーまたはローカル `0600` ファイルで管理し、ソース管理へは含めません。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders"
+```
+
+Kysely、`pg`、LogBrew パッケージをインストールします。
+
+```bash
+npm install kysely pg @logbrew/node @logbrew/sdk
+```
+
+Bun プロジェクトでは `bun add` で同じパッケージを追加できます。`createLogBrewNodeClient()` で `serverApiKey` を省略すると、`@logbrew/node` は `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT`、`LOGBREW_RELEASE` を自動読み込みします。
+
+</section>
+
+<section>
+
+<h2 noAnchor>バインド値を漏らさず Kysely log(event) を計装する</h2>
+
+Kysely の `log(event)` コールバックは `event.query.sql`（`$1`、`$2` などのプレースホルダ付き SQL）、`event.query.parameters`（生のバインド値）、`event.queryDurationMillis` を受け取ります。整形した SQL テンプレート、実行時間、パラメータ数、構造化 PostgreSQL エラーコードのみを記録して機密値の混入を防ぎます。
+
+<Steps>
+  <Step title="PII 安全な Kysely クライアントと計装済み pg プールを作成する">
+    `Generated`・`Selectable`・`Insertable`・`Updateable` 型定義を `src/db-types.ts` に保存し、共通の `@logbrew/node` クライアント、`pg.Pool` スパン計装、Kysely の `log(event)` ハンドラを `src/db.ts` に配置します。
+
+    <CodeGroup>
+
+    ```ts src/db-types.ts
+    import type { Generated, Insertable, Selectable, Updateable } from "kysely";
+
+    export interface OrdersTable {
+      id: Generated<number>;
+      account_id: string;
+      status: "pending" | "paid" | "failed";
+      total_cents: number;
+      created_at: Generated<Date>;
+    }
+
+    export interface Database {
+      orders: OrdersTable;
+    }
+
+    export type OrderRow = Selectable<OrdersTable>;
+    export type NewOrder = Insertable<OrdersTable>;
+    export type OrderPatch = Updateable<OrdersTable>;
+    ```
+
+    ```ts src/db.ts
+    import { Kysely, PostgresDialect, type LogEvent } from "kysely";
+    import { Pool } from "pg";
+    import {
+      captureLogBrewLog,
+      createLogBrewNodeClient,
+      getActiveLogBrewTrace,
+      instrumentLogBrewPgClient
+    } from "@logbrew/node";
+    import type { LogBrewClient } from "@logbrew/sdk";
+    import type { Database } from "./db-types";
+
+    export const logbrew = createLogBrewNodeClient();
+    const SLOW_QUERY_MS = 200;
+
+    export function sanitizeSqlTemplate(sqlText: string): string {
+      return sqlText.replaceAll(/\s+/gu, " ").trim().slice(0, 300);
+    }
+
+    function extractPgCode(error: unknown): string {
+      if (typeof error === "object" && error !== null && "code" in error) {
+        const code = (error as { code?: unknown }).code;
+        if (typeof code === "string" && code.length > 0) return code;
+      }
+      return "UNKNOWN";
+    }
+
+    export function createKyselyLogger(
+      client: LogBrewClient,
+      slowQueryMs: number = SLOW_QUERY_MS
+    ): (event: LogEvent) => void {
+      return (event: LogEvent) => {
+        const sql = sanitizeSqlTemplate(event.query.sql);
+        const durationMs = Math.round(event.queryDurationMillis);
+        const paramCount = event.query.parameters.length;
+        const trace = getActiveLogBrewTrace();
+        const traceMeta = trace ? { trace_id: trace.traceId } : {};
+
+        // Never log event.query.parameters; emit parameterized SQL and count only.
+        if (event.level === "error") {
+          const errorName = event.error instanceof Error ? event.error.name : "SqlError";
+          captureLogBrewLog(client, {
+            message: "kysely.query.failed",
+            level: "error",
+            logger: "kysely",
+            metadata: {
+              sql,
+              duration_ms: durationMs,
+              param_count: paramCount,
+              error_name: errorName,
+              pg_code: extractPgCode(event.error),
+              ...traceMeta
+            }
+          });
+          return;
+        }
+
+        if (event.queryDurationMillis >= slowQueryMs) {
+          captureLogBrewLog(client, {
+            message: "kysely.query.slow",
+            level: "warn",
+            logger: "kysely",
+            metadata: {
+              sql,
+              duration_ms: durationMs,
+              param_count: paramCount,
+              ...traceMeta
+            }
+          });
+        }
+      };
+    }
+
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+    export const pgTracing = instrumentLogBrewPgClient(pool, {
+      client: logbrew,
+      databaseName: "orders",
+      metadata: { component: "kysely-pool" }
+    });
+
+    export const db = new Kysely<Database>({
+      dialect: new PostgresDialect({ pool }),
+      log: createKyselyLogger(logbrew)
+    });
+    ```
+
+    </CodeGroup>
+
+    `extractPgCode()` は `23505` や `57014` のような PostgreSQL エラーコードのみを記録し、競合するカラム値を含み得る生の `DETAIL` 文字列をログへコピーしません。
+  </Step>
+
+  <Step title="空の IN 配列防御・トランザクション・安全なシャットダウンを実装する">
+    クエリ前に空の `where("id", "in", [])` を防ぎ、`db.transaction().execute(...)` で複数更新をまとめ、`SIGTERM` 時にバッファをフラッシュする `src/orders.ts` を保存します。
+
+    ```ts src/orders.ts
+    import { db, logbrew } from "./db";
+    import type { OrderRow } from "./db-types";
+
+    export async function findOrdersByIds(ids: readonly number[]): Promise<OrderRow[]> {
+      if (ids.length === 0) return [];
+      return db
+        .selectFrom("orders")
+        .selectAll()
+        .where("id", "in", ids)
+        .orderBy("created_at", "desc")
+        .limit(100)
+        .execute();
+    }
+
+    export async function markOrderPaid(orderId: number): Promise<void> {
+      await db.transaction().execute(async (trx) => {
+        await trx
+          .updateTable("orders")
+          .set({ status: "paid" })
+          .where("id", "=", orderId)
+          .executeTakeFirstOrThrow();
+      });
+    }
+
+    process.once("SIGTERM", async () => {
+      await db.destroy();
+      await logbrew.shutdown();
+    });
+    ```
+
+    **チェックポイント:** ステージングで `200` ms 超のクエリまたは制約違反を実行します。生のバインド値を含まず、`$1` パラメータ化 SQL、`duration_ms`、`param_count`、および `postgresql` 子スパンと紐づいた `kysely.query.slow` または `kysely.query.failed` が LogBrew に届きます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>PostgreSQL と Better Auth のマイグレーションエラーを追跡する</h2>
+
+Kysely のマイグレーションはデプロイや CI で `Migrator`（`kysely`）または `kysely-ctl` を通じて実行されます。Kysely `0.29` と [Better Auth](/ja/guides/better-auth) を併用する場合、`node_modules` に異なるまたは重複した `kysely` バージョンが混在すると `DEFAULT_MIGRATION_TABLE` のインポート失敗や DDL 起動エラーが起きます。`migrator.migrateToLatest()` を `logbrew.issue()` と `finally` 内の `logbrew.shutdown()` で包み、`client.previewJson()` を使ってローカルでパラメータ非漏洩を検証します。
+
+<CodeGroup>
+
+```bash Run migrations
+LOGBREW_RELEASE="orders-api@1.0.1" npx tsx scripts/migrate.ts
+```
+
+```ts scripts/migrate.ts
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { DEFAULT_MIGRATION_TABLE, FileMigrationProvider, Migrator } from "kysely";
+import { captureLogBrewLog } from "@logbrew/node";
+import { createIssueAttributesFromError } from "@logbrew/sdk";
+import { db, logbrew } from "../src/db";
+
+async function runMigrations(): Promise<void> {
+  const migrator = new Migrator({
+    db,
+    provider: new FileMigrationProvider({
+      fs,
+      path,
+      migrationFolder: path.join(process.cwd(), "migrations")
+    })
+  });
+
+  const started = Date.now();
+  const { error, results } = await migrator.migrateToLatest();
+  const failedNames: string[] = [];
+
+  for (const item of results ?? []) {
+    if (item.status === "Success") {
+      captureLogBrewLog(logbrew, {
+        message: "kysely.migration.applied",
+        level: "info",
+        logger: "kysely-migrator",
+        metadata: { migration_name: item.migrationName, direction: item.direction }
+      });
+    } else if (item.status === "Error") {
+      failedNames.push(item.migrationName);
+      captureLogBrewLog(logbrew, {
+        message: "kysely.migration.failed",
+        level: "error",
+        logger: "kysely-migrator",
+        metadata: { migration_name: item.migrationName, direction: item.direction }
+      });
+    }
+  }
+
+  if (error) {
+    const err = error instanceof Error ? error : new Error("Kysely migration failed");
+    logbrew.issue(
+      createIssueAttributesFromError(err, {
+        mechanism: "kysely.migration",
+        handled: true,
+        metadata: {
+          migration_table: DEFAULT_MIGRATION_TABLE,
+          duration_ms: Date.now() - started,
+          failed_migrations: failedNames.join(",") || "unknown"
+        }
+      })
+    );
+    throw err;
+  }
+}
+
+try {
+  await runMigrations();
+} finally {
+  await db.destroy();
+  await logbrew.shutdown();
+}
+```
+
+```ts tests/kysely-privacy.test.ts
+import assert from "node:assert/strict";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { createKyselyLogger } from "../src/db";
+
+const client = createLogBrewNodeClient({
+  serverApiKey: "lbw_ingest_example",
+  automaticDelivery: false
+});
+
+const logger = createKyselyLogger(client, 0);
+const secretBind = "SYNTHETIC_SECRET_BIND_VALUE";
+
+logger({
+  level: "query",
+  queryDurationMillis: 245,
+  query: {
+    sql: "SELECT id FROM orders WHERE account_id = $1",
+    parameters: [secretBind],
+    query: { kind: "SelectQueryNode" }
+  }
+} as Parameters<typeof logger>[0]);
+
+const preview = client.previewJson();
+assert.equal(preview.includes("kysely.query.slow"), true);
+assert.equal(preview.includes("SELECT id FROM orders WHERE account_id = $1"), true);
+assert.equal(preview.includes(secretBind), false);
+client.purgePendingEvents();
+```
+
+</CodeGroup>
+
+| プライバシー・信頼性対策 | 設定またはパターン | 目的 |
+| --- | --- | --- |
+| パラメータ化 SQL のみ記録 | `event.query.sql` と `event.query.parameters.length` を記録 | メール・API キー・バインド値を LogBrew ログから除外します。 |
+| 構造化 PostgreSQL エラーコード | `extractPgCode()` で `error_name` と `pg_code` を記録 | `DETAIL` のカラム値を漏らさず制約違反やタイムアウト原因を把握します。 |
+| 空の `IN` 配列ガード | `.where("id", "in", ids)` の前に `ids.length === 0` で早期リターン | ページネーション処理での不正述語や予期しないエラーを防ぎます。 |
+| 単一 `kysely` バージョン固定 | Better Auth アダプタと単一の `kysely`（`0.29.10`）解決を統一 | 認証・スキーマ初期化時の `DEFAULT_MIGRATION_TABLE` エクスポート失敗を防ぎます。 |
+| ローカルドライラン検証 | CI で `client.previewJson()` にダミー値が無いことを検証 | マージ前に意図しないパラメータ記録を検出します。 |
+
+LogBrew はサーバー側でも `authorization`、`cookie`、`password`、`secret`、`api_key`、`*token` のメタデータキーを自動マスクします。詳しくは [安全なキャプチャ](/ja/guides/safe-capture) と [構造化ロギング](/ja/concepts/structured-logging) を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI・ライブテール・MCP で配信を確認する</h2>
+
+<Steps>
+  <Step title="logbrew doctor を実行する">
+    API 接続、認証、プロジェクト権限、取り込み準備を確認します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **チェックポイント:** `logbrew doctor` が `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry`、`logs` の全チェック成功を返します。
+  </Step>
+
+  <Step title="Kysely の遅延ログ・トレース・マイグレーション課題を読む">
+    遅延 SQL テンプレート、クエリエラー、関連 PostgreSQL スパン、マイグレーション課題を取得するか、[ライブテール](/ja/guides/live-tail) でリアルタイム確認します。
+
+    ```bash
+    logbrew read logs --service orders-api --search "kysely.query" --since 15m --json
+    logbrew read logs --service orders-api --search "kysely.migration" --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read trace "<trace_id>" --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --json
+    ```
+
+    **チェックポイント:** `logbrew read logs` が生のバインド値なしでパラメータ化 `sql`・`duration_ms`・`param_count` を含む `kysely.query.slow` と `kysely.query.failed` を返し、`logbrew read trace` が HTTP リクエスト配下の `postgresql` 子スパンを表示します。
+  </Step>
+
+  <Step title="ホスト型 MCP で遅延 SQL とマイグレーション失敗を調査する">
+    任意のコーディングエージェントを `https://logbrew.co/mcp` の LogBrew MCP サーバーに接続し、全 40 個のツール（読み取り 28、書き込み 9、破壊的操作 3）を利用できます。初期ツール（`projects_list`、`issues_list`、`issues_investigate`）は即時利用でき、`logs_list`、`traces_list`、`metrics_list` はオンデマンドで読み込まれます。
+
+    ```text
+    In my orders-api LogBrew project, group kysely.query.slow and kysely.query.failed logs from the last 24 hours by sql template and pg_code, link the slowest queries to their traces, and check whether any kysely.migration issues fired after the last release. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープは [MCP で AI エージェントを接続する](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| SQL ログに生のメール・パスワード・トークンが出る | `event.query.parameters` や `event.error` の `DETAIL` をそのまま出力している。 | `event.query.sql`、`event.query.parameters.length`、`error_name`、`pg_code` のみを送信し、`client.previewJson()` で検証します。 |
+| Better Auth で `DEFAULT_MIGRATION_TABLE` エクスポートエラーが出る | ロックファイル内でアプリと Better Auth アダプタが異なる・重複した `kysely` を解決している。 | ワークスペース全体で単一の `kysely`（`0.29.10`）に固定し、再インストール後に `migrator.migrateToLatest()` を実行します。 |
+| 空の `where("id", "in", [])` で予期しないエラーが起きる | `in` に空配列を渡すと不正な SQL 述語が生成される。 | `.where("id", "in", ids)` の実行前に配列が空なら早期リターンします。 |
+| `kysely.query.slow` ログに `trace_id` が付かない | 計装された HTTP リクエストスコープ外で Kysely が実行されている。 | ルートハンドラより前に `@logbrew/node` HTTP ミドルウェアまたはフレームワーク連携を登録します。 |
+| CI で失敗した `Migrator.migrateToLatest()` が LogBrew に届かない | バッファ内のログと課題が送信される前に単発スクリプトが終了した。 | `finally` ブロックで `await db.destroy()` と `await logbrew.shutdown()` を呼びます。 |
+| 大量クエリでログ枠をすぐ消費する | 遅延クエリだけでなく全 `event.level === "query"` をログ出力している。 | `event.queryDurationMillis >= SLOW_QUERY_MS` で `query` を絞り込み、スパン計測は `instrumentLogBrewPgClient()` に任せます。 |
+
+関連ドキュメント: [PostgreSQL](/ja/guides/postgresql)、[Node.js ロギング](/ja/guides/node-logging)、
+[Better Auth](/ja/guides/better-auth)、[安全なキャプチャ](/ja/guides/safe-capture)、
+[Prisma](/ja/guides/prisma)、[Drizzle ORM](/ja/guides/drizzle)、
+[SQLAlchemy](/ja/guides/sqlalchemy)、[Zod](/ja/guides/zod)、
+[NestJS](/ja/guides/nestjs)、[Bun](/ja/guides/bun)、
+[構造化ロギング](/ja/concepts/structured-logging)、[アラート](/ja/guides/alerting)、
+[ライブテール](/ja/guides/live-tail)、[SDK 統合](/ja/guides/sdk-ingestion)、
+[セットアップの検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、
+[MCP で AI エージェントを接続する](/ja/guides/mcp)。
+
+logbrew.co の関連ページ: [構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、
+[Pino ロガーガイド](https://logbrew.co/en/guides/pino-logger)、
+[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>
