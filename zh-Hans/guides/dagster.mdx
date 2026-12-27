@@ -1,0 +1,724 @@
+---
+title: "Python Dagster 日志、链路追踪与错误监控"
+sidebarTitle: "Dagster"
+description: "使用 logbrew-sdk 0.1.38 监控 Python Dagster 1.13 资产、op 与作业。通过 LogBrewResource、@success_hook、@failure_hook 传递 W3C traceparent、记录低基数耗时直方图与脱敏运行日志。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程智能体的可观测性平台，提供慷慨的免费额度，无需绑卡。
+
+Python [Dagster](https://dagster.io/)（`1.13.35`）数据平台会在本地运行、传感器与子进程工作器中编排 `@asset` 物化与 `@op` 作业。若缺少显式埋点，`materialize()` 与作业运行会丢失来自上游 [FastAPI](/zh-Hans/guides/fastapi) 或调度器的 W3C `traceparent` 标签，步骤执行会与父级运行 Span 断开，`context.log` 和 `get_dagster_logger()` 会输出未脱敏的邮箱与异常密钥，`LogBrewClient` 默认的根操作记录处理器会采集传播出来的 Dagster 失败日志，而临时 `RetryRequested` 重试也可能在次数耗尽前产生重复告警噪音。结合 `LogBrewResource(ConfigurableResource)`、`@success_hook` 与 `@failure_hook`、`observe_asset` 与 `observe_op`、挂载到 `context.log` 和 `dagster.builtin` 的脱敏 `DagsterLogBrewHandler`，以及设置 `breadcrumbs=False` 的 `logbrew-sdk`（`0.1.38`），即可将每次运行、资产与 op 串联到同一 `traceId`，记录低基数耗时直方图 `dagster.run.duration_ms`、`dagster.asset.duration_ms` 与 `dagster.op.duration_ms`，以 `warning` 级别记录临时重试且不产生问题，并在最终步骤失败时打开 `1` 条脱敏问题。
+
+| Dagster 信号 | 推荐方案 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 运行、资产与 op 链路 | 在 `LogBrewResource.setup_for_execution` 读取 `context.run.tags["traceparent"]`；通过 `observe_asset` 和 `observe_op` 将子 Span 挂载到运行 Span | 链路追踪、日志 | 贯穿 `materialize()`、作业、重试、钩子与运行日志的调用方 `traceId` |
+| 运行与步骤耗时 | 在 `LogBrewResource.teardown_after_execution`、`observe_asset`、`logbrew_success_hook` 和 `logbrew_failure_hook` 记录耗时直方图 | 指标、链路追踪 | 通过 `dagster.run.duration_ms`、`dagster.asset.duration_ms` 和 `dagster.op.duration_ms` 定位慢步骤且避免 `run_id` 基数膨胀 |
+| 重试与最终失败分离 | 当 `retry_number < max_retries` 时发出 `0` 问题的 `warning`（`dagster.asset.retrying` 或 `dagster.op.retrying`）；最终失败时打开 `1` 条脱敏问题 | 日志、问题 | 无告警噪音的重试可见性，以及每个根因资产或 op 失败去重后的 `1` 条问题 |
+| 运行日志与 PII 脱敏 | 将 `DagsterLogBrewHandler` 挂载到 `context.log` 和 `dagster.builtin`（复制记录、清空 `exc_info`、脱敏消息）并设置 `breadcrumbs=False` | 日志、问题 | 附带 `traceId` 采集 `context.log` 与 `get_dagster_logger()`，同时拦截 `Authorization`、`Bearer`、密码、邮箱和数据库 URL |
+| 进程安全与刷盘 | 按 PID 懒加载 `LogBrewClient`，步骤与钩子结束后执行 `runtime.flush()`，在 `teardown_after_execution` 调用 `end_run()`，退出时调用 `runtime.shutdown()` | 日志、链路追踪、指标、问题 | 在 fork 或新启动的 Dagster 工作进程中安全复发 HTTP 客户端并在退出前刷空批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请使用 Python `3.10` 或更高版本、`dagster`（`1.13.35`）和 `logbrew-sdk`（`0.1.38`）。使用 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目与 `server` 写入密钥。密钥权限范围请参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。将 `LOGBREW_SERVER_API_KEY` 保存在密钥管理器、Dagster `EnvVar("LOGBREW_SERVER_API_KEY")` 配置或仅所有者可读的 `0600` 文件中，切勿提交到版本库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create analytics-pipelines \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/analytics-pipelines.server" \
+  --json
+python3 -m pip install "dagster>=1.13.35" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/analytics-pipelines.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，`logbrew-sdk` 会自动从环境变量读取 `LOGBREW_SERVER_API_KEY`。临时测试运行可设置 `DAGSTER_DISABLE_TELEMETRY=1` 以保持 Dagster 离线。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Dagster 资源、钩子与链路传递</h2>
+
+保存 `pyproject.toml`、`observability.py` 和 `pipelines.py`，然后运行 `python3 pipelines.py` 执行资产物化与 op 作业。
+
+- **贯穿运行、资产与 op 的 W3C `traceparent`：** `LogBrewResource.setup_for_execution` 读取 `context.run.tags.get("traceparent")`（使用 `context.run` 而非已弃用的 `context.dagster_run`），缺失时回退到 `get_active_logbrew_trace()`，并按 `run_id` 保存运行链路。每个 `@asset` 或 `@op` 内的 `logbrew.observe_asset(context)` 与 `logbrew.observe_op(context)` 会创建隶属于运行 Span 的子 Span 并绑定 `use_logbrew_trace(trace)`。
+- **`RetryRequested` 与最终 `@failure_hook`、`@success_hook`：** 步骤在 `context.retry_number < max_retries` 条件下抛出 `dg.RetryRequested(max_retries=N)` 时，`observe_step` 会发出 `0` 问题的 `warning` 日志（`dagster.asset.retrying` 或 `dagster.op.retrying`）并重新抛出，让 Dagster 调度重试。发生最终失败时，`logbrew_failure_hook`（带钩子的作业）或 `observe_asset`（无钩子的 `materialize()` 调用）会记录 `1` 条脱敏问题，标记 `run_id` 失败以便 `teardown_after_execution` 准确上报 `status="error"`，并按 `(run_id, step_name)` 去重。
+- **`context.log` 与 `dagster.builtin` 脱敏日志：** `DagsterLogBrewHandler` 在步骤执行期间挂载到 `context.log`，并常驻挂载到 `dagster.builtin` 以捕获 `get_dagster_logger()`。它会复制每条 `LogRecord` 以免干扰 Dagster 控制台与事件日志处理器，附加 `traceId` 和 `spanId`，在脱敏邮箱前先对完整消息扫描密钥，清空 `record.args`、`record.exc_info` 和 `record.exc_text`，再交由 `LogBrewLoggingHandler` 发送。向 `LogBrewClient.create(...)` 传入 `breadcrumbs=False` 可防止默认根操作记录处理器收集未脱敏的 Dagster 失败日志。
+- **低基数耗时直方图与干净退出：** `end_run`、`observe_step` 与钩子会发送 `dagster.run.duration_ms`（`job_name`、`status`）、`dagster.asset.duration_ms` 与 `dagster.op.duration_ms`（`job_name`、`step_name`、`status`），不在指标元数据中写入 `run_id`。每个步骤和钩子都会调用 `runtime.flush()`，入口脚本则在 `finally` 中调用 `runtime.shutdown()`。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "analytics-pipelines"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "dagster>=1.13.35",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python observability.py
+from __future__ import annotations
+
+import copy
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator
+
+import dagster as dg
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+DAGSTER_VERSION = "1.13.35"
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|redis://\S+|postgres(?:ql)?://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    if SECRET_PATTERN.search(raw):
+        return "[redacted]"
+    first_line = raw.splitlines()[0].strip()
+    return EMAIL_PATTERN.sub("[redacted-email]", first_line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class DagsterLogBrewHandler(logging.Handler):
+    def __init__(self, runtime_ref: LogBrewDagsterRuntime, delegate: LogBrewLoggingHandler) -> None:
+        super().__init__(level=delegate.level)
+        self._runtime = runtime_ref
+        self._delegate = delegate
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            clean = copy.copy(record)
+            trace = get_active_logbrew_trace()
+            if trace is None:
+                meta = getattr(clean, "dagster_meta", None)
+                run_id = meta.get("run_id") if isinstance(meta, dict) else getattr(clean, "run_id", None)
+                if run_id:
+                    trace = self._runtime.get_run_trace(str(run_id))
+            if trace is not None:
+                clean.traceId = trace.trace_id
+                clean.spanId = trace.span_id
+            raw_msg = clean.getMessage()
+            if isinstance(getattr(clean, "dagster_meta", None), dict):
+                orig = clean.dagster_meta.get("orig_message")
+                if isinstance(orig, str) and orig:
+                    raw_msg = orig
+            clean.msg = sanitize_text(raw_msg)
+            clean.args = ()
+            clean.exc_info = None
+            clean.exc_text = None
+            if hasattr(clean, "dagster_meta"):
+                delattr(clean, "dagster_meta")
+            self._delegate.emit(clean)
+        except Exception:
+            self.handleError(record)
+
+
+class LogBrewDagsterRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "analytics-pipelines",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self._lock = threading.Lock()
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: DagsterLogBrewHandler | None = None
+        self._runs: dict[str, tuple[Any, float, str]] = {}
+        self._steps: dict[tuple[str, str], tuple[Any, float]] = {}
+        self._failed_runs: set[str] = set()
+        self._reported_steps: set[tuple[str, str]] = set()
+
+    @property
+    def client(self) -> LogBrewClient:
+        if self._client is None or self._pid != os.getpid():
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    @property
+    def handler(self) -> DagsterLogBrewHandler:
+        self.start()
+        assert self._handler is not None
+        return self._handler
+
+    def start(self) -> None:
+        pid = os.getpid()
+        with self._lock:
+            if self._client is not None and self._pid == pid:
+                return
+            context: TelemetryContext = {
+                "schemaVersion": 1,
+                "resource": {
+                    "service": {"name": self.service_name, "version": self.service_version},
+                    "framework": {"name": "dagster", "version": DAGSTER_VERSION},
+                    "deployment": {
+                        "environment": self.environment,
+                        "release": f"{self.service_name}@{self.service_version}",
+                    },
+                },
+            }
+            self._client = LogBrewClient.create(
+                api_key=self.api_key,
+                context=context,
+                transport=HttpTransport(endpoint=self.events_endpoint),
+                breadcrumbs=False,
+            )
+            delegate = LogBrewLoggingHandler(
+                self._client,
+                level=logging.INFO,
+                include_exception_text=False,
+                metadata={"source": "dagster.log", "framework": "dagster"},
+            )
+            self._handler = DagsterLogBrewHandler(self, delegate)
+            builtin = logging.getLogger("dagster.builtin")
+            if self._handler not in builtin.handlers:
+                builtin.addHandler(self._handler)
+            self._pid = pid
+
+    def flush(self) -> None:
+        if self._client is not None and self._pid == os.getpid():
+            self._client.flush()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._handler is not None:
+                builtin = logging.getLogger("dagster.builtin")
+                if self._handler in builtin.handlers:
+                    builtin.removeHandler(self._handler)
+            if self._client is not None and self._pid == os.getpid():
+                self._client.shutdown()
+            self._handler = None
+            self._client = None
+            self._pid = None
+            self._runs.clear()
+            self._steps.clear()
+            self._failed_runs.clear()
+            self._reported_steps.clear()
+
+    def get_run_trace(self, run_id: str) -> Any | None:
+        with self._lock:
+            entry = self._runs.get(run_id)
+        return entry[0] if entry is not None else None
+
+    def begin_run(self, run_id: str, job_name: str, tags: dict[str, str] | None = None) -> Any:
+        self.start()
+        raw_tp = (tags or {}).get("traceparent")
+        if raw_tp is None:
+            active = get_active_logbrew_trace()
+            if active is not None:
+                raw_tp = create_traceparent(trace_id=active.trace_id, span_id=active.span_id)
+        try:
+            trace = create_logbrew_trace_context(raw_tp)
+        except Exception:
+            trace = create_logbrew_trace_context()
+        with self._lock:
+            self._runs[run_id] = (trace, time.perf_counter(), job_name)
+        return trace
+
+    def end_run(self, run_id: str, *, failed: bool = False) -> None:
+        with self._lock:
+            entry = self._runs.pop(run_id, None)
+            was_failed = run_id in self._failed_runs
+            self._failed_runs.discard(run_id)
+            self._reported_steps = {k for k in self._reported_steps if k[0] != run_id}
+        if entry is None:
+            self.flush()
+            return
+        status = "error" if (failed or was_failed) else "ok"
+        trace, started, job_name = entry
+        duration_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 2)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        self.client.span(
+            f"dg_run_span_{ev_id}",
+            now,
+            span_attributes_from_trace_context(
+                trace,
+                name=f"dagster.run {job_name}",
+                status=status,
+                duration_ms=duration_ms,
+                metadata={
+                    "source": "dagster.run",
+                    "framework": "dagster",
+                    "job_name": job_name,
+                    "run_id": run_id,
+                    "status": status,
+                },
+            ),
+        )
+        self.client.metric(
+            f"dg_run_dur_{ev_id}",
+            now,
+            {
+                "name": "dagster.run.duration_ms",
+                "description": "Dagster job or materialization run duration.",
+                "kind": "histogram",
+                "value": duration_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"job_name": job_name, "status": status},
+            },
+        )
+        self.flush()
+
+    def _start_step_trace(self, run_id: str, step_name: str) -> Any:
+        parent = self.get_run_trace(run_id) or get_active_logbrew_trace()
+        if parent is not None:
+            tp = create_traceparent(trace_id=parent.trace_id, span_id=parent.span_id)
+            trace = create_logbrew_trace_context(tp)
+        else:
+            trace = create_logbrew_trace_context()
+        with self._lock:
+            self._steps[(run_id, step_name)] = (trace, time.perf_counter())
+        return trace
+
+    def _consume_step(self, run_id: str, step_name: str) -> tuple[Any, float]:
+        with self._lock:
+            entry = self._steps.pop((run_id, step_name), None)
+            run_entry = self._runs.get(run_id)
+        if entry is not None:
+            trace, started = entry
+            return trace, round(max(0.0, (time.perf_counter() - started) * 1000.0), 2)
+        if run_entry is not None:
+            parent = run_entry[0]
+            tp = create_traceparent(trace_id=parent.trace_id, span_id=parent.span_id)
+            return create_logbrew_trace_context(tp), 0.0
+        return create_logbrew_trace_context(), 0.0
+
+    def _emit_step(
+        self,
+        *,
+        kind: str,
+        step_name: str,
+        run_id: str,
+        job_name: str,
+        trace: Any,
+        duration_ms: float,
+        status: str,
+        retry_number: int = 0,
+    ) -> None:
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        self.client.span(
+            f"dg_step_span_{ev_id}",
+            now,
+            span_attributes_from_trace_context(
+                trace,
+                name=f"dagster.{kind} {step_name}",
+                status="ok" if status == "ok" else "error",
+                duration_ms=duration_ms,
+                metadata={
+                    "source": f"dagster.{kind}",
+                    "framework": "dagster",
+                    "job_name": job_name,
+                    "step_name": step_name,
+                    "run_id": run_id,
+                    "retry_number": retry_number,
+                    "status": status,
+                },
+            ),
+        )
+        self.client.metric(
+            f"dg_step_dur_{ev_id}",
+            now,
+            {
+                "name": f"dagster.{kind}.duration_ms",
+                "description": f"Dagster {kind} execution duration.",
+                "kind": "histogram",
+                "value": duration_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"job_name": job_name, "step_name": step_name, "status": status},
+            },
+        )
+
+    def _emit_terminal_failure(
+        self,
+        *,
+        kind: str,
+        step_name: str,
+        run_id: str,
+        job_name: str,
+        exc: BaseException,
+        retry_number: int = 0,
+    ) -> None:
+        with self._lock:
+            self._failed_runs.add(run_id)
+            if (run_id, step_name) in self._reported_steps:
+                return
+            self._reported_steps.add((run_id, step_name))
+        trace, duration_ms = self._consume_step(run_id, step_name)
+        self._emit_step(
+            kind=kind,
+            step_name=step_name,
+            run_id=run_id,
+            job_name=job_name,
+            trace=trace,
+            duration_ms=duration_ms,
+            status="error",
+            retry_number=retry_number,
+        )
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": f"dagster.{kind}",
+            "framework": "dagster",
+            "job_name": job_name,
+            "step_name": step_name,
+            "run_id": run_id,
+            "errorType": type(exc).__name__,
+            "terminal": True,
+            "traceId": trace.trace_id,
+            "spanId": trace.span_id,
+        }
+        with use_logbrew_trace(trace):
+            self.client.log(
+                f"dg_step_err_{ev_id}",
+                now,
+                {"message": f"dagster.{kind}.failed", "level": "error", "logger": "dagster.builtin", "metadata": meta},
+            )
+            self.client.issue(
+                f"dg_step_iss_{ev_id}",
+                now,
+                create_issue_attributes_from_exception(
+                    exc,
+                    title=f"{type(exc).__name__}: {step_name}",
+                    message=sanitize_text(str(exc)) or "[redacted]",
+                    mechanism=f"dagster.{kind}",
+                    handled=False,
+                    metadata=meta,
+                ),
+            )
+        self.flush()
+
+    @contextmanager
+    def observe_step(
+        self,
+        context: dg.AssetExecutionContext | dg.OpExecutionContext,
+        *,
+        kind: str = "asset",
+        use_hooks: bool = False,
+    ) -> Iterator[Any]:
+        run_id = context.run.run_id
+        job_name = context.run.job_name
+        step_name = context.op_def.name
+        retry_number = int(getattr(context, "retry_number", 0) or 0)
+        trace = self._start_step_trace(run_id, step_name)
+        log_handler = self.handler
+        attached = False
+        if log_handler not in context.log.handlers:
+            context.log.addHandler(log_handler)
+            attached = True
+        with use_logbrew_trace(trace):
+            try:
+                yield trace
+            except dg.RetryRequested as retry_exc:
+                max_retries = int(retry_exc.max_retries or 0)
+                if retry_number < max_retries:
+                    step_trace, duration_ms = self._consume_step(run_id, step_name)
+                    self._emit_step(
+                        kind=kind,
+                        step_name=step_name,
+                        run_id=run_id,
+                        job_name=job_name,
+                        trace=step_trace,
+                        duration_ms=duration_ms,
+                        status="retry",
+                        retry_number=retry_number,
+                    )
+                    now, ev_id = _utc_now(), uuid.uuid4().hex
+                    self.client.log(
+                        f"dg_step_retry_{ev_id}",
+                        now,
+                        {
+                            "message": f"dagster.{kind}.retrying",
+                            "level": "warning",
+                            "logger": "dagster.builtin",
+                            "metadata": {
+                                "source": f"dagster.{kind}",
+                                "framework": "dagster",
+                                "job_name": job_name,
+                                "step_name": step_name,
+                                "run_id": run_id,
+                                "retry_number": retry_number,
+                                "max_retries": max_retries,
+                                "terminal": False,
+                                "traceId": step_trace.trace_id,
+                                "spanId": step_trace.span_id,
+                            },
+                        },
+                    )
+                    self.flush()
+                else:
+                    self._failed_runs.add(run_id)
+                    if not use_hooks:
+                        self._emit_terminal_failure(
+                            kind=kind,
+                            step_name=step_name,
+                            run_id=run_id,
+                            job_name=job_name,
+                            exc=retry_exc,
+                            retry_number=retry_number,
+                        )
+                raise
+            except BaseException as exc:
+                self._failed_runs.add(run_id)
+                if not use_hooks:
+                    self._emit_terminal_failure(
+                        kind=kind,
+                        step_name=step_name,
+                        run_id=run_id,
+                        job_name=job_name,
+                        exc=exc,
+                        retry_number=retry_number,
+                    )
+                raise
+            else:
+                if not use_hooks:
+                    with self._lock:
+                        self._reported_steps.add((run_id, step_name))
+                    step_trace, duration_ms = self._consume_step(run_id, step_name)
+                    self._emit_step(
+                        kind=kind,
+                        step_name=step_name,
+                        run_id=run_id,
+                        job_name=job_name,
+                        trace=step_trace,
+                        duration_ms=duration_ms,
+                        status="ok",
+                        retry_number=retry_number,
+                    )
+                    self.flush()
+            finally:
+                if attached and log_handler in context.log.handlers:
+                    context.log.removeHandler(log_handler)
+
+    def record_hook_success(self, context: dg.HookContext, *, kind: str = "op") -> None:
+        step_name = context.op.name
+        with self._lock:
+            if (context.run_id, step_name) in self._reported_steps:
+                return
+            self._reported_steps.add((context.run_id, step_name))
+        trace, duration_ms = self._consume_step(context.run_id, step_name)
+        self._emit_step(
+            kind=kind,
+            step_name=step_name,
+            run_id=context.run_id,
+            job_name=context.job_name,
+            trace=trace,
+            duration_ms=duration_ms,
+            status="ok",
+        )
+        self.flush()
+
+    def record_hook_failure(self, context: dg.HookContext, *, kind: str = "op") -> None:
+        step_name = context.op.name
+        exc = context.op_exception or RuntimeError(f"Dagster {kind} failed: {step_name}")
+        self._emit_terminal_failure(
+            kind=kind,
+            step_name=step_name,
+            run_id=context.run_id,
+            job_name=context.job_name,
+            exc=exc,
+        )
+
+
+runtime = LogBrewDagsterRuntime(service_name="analytics-pipelines", service_version="1.4.0")
+
+
+class LogBrewResource(dg.ConfigurableResource):
+    service_name: str = "analytics-pipelines"
+    service_version: str = "1.4.0"
+    environment: str = "production"
+    events_endpoint: str = "https://api.logbrew.co/v1/events"
+
+    def setup_for_execution(self, context: dg.InitResourceContext) -> None:
+        runtime.service_name = self.service_name
+        runtime.service_version = self.service_version
+        runtime.environment = self.environment
+        runtime.events_endpoint = self.events_endpoint
+        run = context.run
+        if run is not None:
+            runtime.begin_run(run.run_id, run.job_name, dict(run.tags))
+        else:
+            runtime.start()
+
+    def teardown_after_execution(self, context: dg.InitResourceContext) -> None:
+        run = context.run
+        if run is not None:
+            failed = False
+            if context.instance is not None:
+                latest = context.instance.get_run_by_id(run.run_id)
+                if latest is not None and latest.is_failure:
+                    failed = True
+            runtime.end_run(run.run_id, failed=failed)
+        else:
+            runtime.flush()
+
+    def observe_asset(self, context: dg.AssetExecutionContext, *, use_hooks: bool = False) -> Any:
+        return runtime.observe_step(context, kind="asset", use_hooks=use_hooks)
+
+    def observe_op(self, context: dg.OpExecutionContext, *, use_hooks: bool = True) -> Any:
+        return runtime.observe_step(context, kind="op", use_hooks=use_hooks)
+
+
+@dg.success_hook(required_resource_keys={"logbrew"})
+def logbrew_success_hook(context: dg.HookContext) -> None:
+    runtime.record_hook_success(context, kind="op")
+
+
+@dg.failure_hook(required_resource_keys={"logbrew"})
+def logbrew_failure_hook(context: dg.HookContext) -> None:
+    runtime.record_hook_failure(context, kind="op")
+```
+
+```python pipelines.py
+import dagster as dg
+from dagster import AssetExecutionContext, OpExecutionContext
+
+from observability import (
+    LogBrewResource,
+    logbrew_failure_hook,
+    logbrew_success_hook,
+    runtime,
+)
+
+
+@dg.asset
+def extract_orders(context: AssetExecutionContext, logbrew: LogBrewResource) -> str:
+    with logbrew.observe_asset(context):
+        context.log.info("orders.extracted batch_id=batch_1001 customer=ops@example.com")
+        return "extracted:batch_1001"
+
+
+@dg.asset(deps=[extract_orders])
+def sync_warehouse(context: AssetExecutionContext, logbrew: LogBrewResource) -> str:
+    with logbrew.observe_asset(context):
+        if (context.retry_number or 0) == 0:
+            context.log.warning("warehouse.timeout retry=1")
+            raise dg.RetryRequested(max_retries=1, seconds_to_wait=0)
+        dg.get_dagster_logger().info("warehouse.synced batch_id=batch_1001")
+        return "synced"
+
+
+@dg.op
+def validate_batch(context: OpExecutionContext, logbrew: LogBrewResource) -> str:
+    with logbrew.observe_op(context):
+        context.log.info("batch.validated batch_id=batch_1001")
+        return "valid"
+
+
+@dg.op
+def publish_ledger(context: OpExecutionContext, logbrew: LogBrewResource, status: str) -> str:
+    with logbrew.observe_op(context):
+        context.log.info("ledger.published status=%s", status)
+        return "published"
+
+
+@dg.job(hooks={logbrew_success_hook, logbrew_failure_hook})
+def daily_billing_ops():
+    publish_ledger(validate_batch())
+
+
+defs = dg.Definitions(
+    assets=[extract_orders, sync_warehouse],
+    jobs=[daily_billing_ops],
+    resources={"logbrew": LogBrewResource()},
+)
+
+if __name__ == "__main__":
+    try:
+        with dg.DagsterInstance.ephemeral() as instance:
+            dg.materialize(
+                [extract_orders, sync_warehouse],
+                resources={"logbrew": LogBrewResource()},
+                instance=instance,
+            )
+            defs.resolve_job_def("daily_billing_ops").execute_in_process(instance=instance)
+    finally:
+        runtime.shutdown()
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线以及通过 CLI 或 MCP 验证送达与脱敏</h2>
+
+设置 `DAGSTER_DISABLE_TELEMETRY=1`，使用 `dg.DagsterInstance.ephemeral()` 搭配绑定在 `127.0.0.1:0` 的本地 `http.server.ThreadingHTTPServer`，离线验证 `LogBrewResource`、`observe_asset`、`observe_op`、`DagsterLogBrewHandler`、`@success_hook` 与 `@failure_hook`，确保零遥测离开本机。向 `materialize()` 传入 `tags={"traceparent": "..."}`（其中资产记录合成邮箱并在成功后前触发一次临时 `RetryRequested(max_retries=1, seconds_to_wait=0)`），并向 `@job(hooks={logbrew_success_hook, logbrew_failure_hook})` 传入相同标签（其 op 重试一次后抛出包含合成 `Authorization: Bearer ...`、数据库凭据与邮箱的链式异常）。随后调用 `runtime.shutdown()`，断言所有运行、资产与 op Span 均继承上游 `traceId`，`context.log` 与 `get_dagster_logger()` 日志携带 `traceId` 且包含 `[redacted-email]` 或 `[redacted]`，临时重试仅输出 `warning`（`dagster.asset.retrying` 与 `dagster.op.retrying`）且 `0` 问题，最终 op 失败打开 `1` 条脱敏问题且 `exceptionChain.entries` 全部为 `message: "[redacted]"` 与 `messageState: "redacted"`，耗时直方图保持低基数且零密钥或邮箱泄漏。服务端脱敏规则请见 [安全采集](/zh-Hans/guides/safe-capture)。
+
+配置 `LOGBREW_SERVER_API_KEY` 并运行资产或作业后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 检查配置并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service analytics-pipelines --since 15m --json
+logbrew read logs --service analytics-pipelines --search "dagster.asset.retrying" --since 15m --json
+logbrew read metrics --name dagster.asset.duration_ms --since 15m --json
+logbrew read issues --service analytics-pipelines --since 15m --json
+```
+
+通过 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp) 将任意编程智能体连接到位于 `https://logbrew.co/mcp` 的托管 LogBrew MCP 服务，把 `dagster.asset.duration_ms` 与 `dagster.op.duration_ms` 尖峰、`dagster.asset.retrying` 告警以及聚合的 `dagster.asset` 或 `dagster.op` 问题关联回调用方 `traceId`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| `DagsterInvalidDefinitionError` 拒绝 `context: AssetExecutionContext` | `from __future__ import annotations` 会在 `@dg.asset` 或 `@dg.op` 校验前将 `context` 类型注解转为字符串。 | 在定义 `@dg.asset` 或 `@dg.op` 的模块中省略 `from __future__ import annotations`，并直接从 `dagster` 导入 `AssetExecutionContext` 与 `OpExecutionContext`。 |
+| 失败运行的 `dagster.run` Span 仍显示 `status="ok"` | `ConfigurableResource.teardown_after_execution` 的执行早于 Dagster 在存储中更新 `DagsterRun.is_failure`。 | 在 `observe_step` 和 `logbrew_failure_hook` 中记录失败的 `run_id`，让 `runtime.end_run` 准确将运行 Span 和指标标记为 `error`。 |
+| 仅挂载 `dagster.builtin` 时 `context.log` 无法到达 LogBrew | `context.log` 是直接写入运行处理器的 `DagsterLogManager` 实例，不会经由 `dagster.builtin` 传播。 | 在 `observe_step` 内将 `DagsterLogBrewHandler` 挂载到 `context.log`（并在 `finally` 移除），同时保留 `dagster.builtin` 挂载以捕获 `get_dagster_logger()`。 |
+| 最终问题的 `breadcrumbs` 或多行 Dagster 错误日志泄漏密钥 | `LogBrewClient.create(...)` 默认挂载根 `LogBrewBreadcrumbHandler`，且 Dagster 会将异常详情格式化到多行日志正文中。 | 向 `LogBrewClient.create(...)` 传入 `breadcrumbs=False`，在 `sanitize_text` 中切分行之前先扫描完整消息，并清空 `record.args`、`record.exc_info` 与 `record.exc_text`。 |
+| 临时 `RetryRequested` 重试打开重复问题 | 失败捕获逻辑未将可重试的 `RetryRequested` 与次数耗尽或最终异常区分开。 | 在 `observe_step` 中判断 `retry_number < max_retries`，仅发出 `0` 问题的 `dagster.asset.retrying` 或 `dagster.op.retrying` 警告，仅在最终失败时打开 `1` 条问题。 |
+| 每次 Dagster 运行导致指标基数持续增长 | 耗时指标元数据中附带了 `run_id`、分区键或资产负载值。 | 将 `dagster.run.duration_ms` 限制为 `job_name` 和 `status`，将 `dagster.asset.duration_ms` 与 `dagster.op.duration_ms` 限制为 `job_name`、`step_name` 和 `status`。 |
+
+相关指南：[Prefect](/zh-Hans/guides/prefect)、[Apache Airflow](/zh-Hans/guides/airflow)、[RQ](/zh-Hans/guides/rq)、[Arq](/zh-Hans/guides/arq)、[Dramatiq](/zh-Hans/guides/dramatiq)、[Celery](/zh-Hans/guides/celery)、[Temporal](/zh-Hans/guides/temporal)、[dbt Core](/zh-Hans/guides/dbt)、[FastAPI](/zh-Hans/guides/fastapi)、[Python 日志](/zh-Hans/guides/python-logging)、[Pytest](/zh-Hans/guides/pytest)、[安全采集](/zh-Hans/guides/safe-capture)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+</section>
