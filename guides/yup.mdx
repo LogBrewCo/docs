@@ -1,0 +1,317 @@
+---
+title: "Yup validation error logging and schema traces"
+sidebarTitle: "Yup"
+description: "Log Yup validation paths and rule types with @logbrew/node without leaking raw input or PII, count failures with metrics, and verify with CLI and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+TypeScript APIs, form handlers, and webhook consumers use Yup (`yup` 1.7.1) to validate untrusted objects with `object()`, `string()`, `number()`, and `schema.validate(input, { abortEarly: false, stripUnknown: true })`. Returning bare `400 Bad Request` responses hides which field broke after a client or upstream schema change. Logging a raw `ValidationError` is unsafe because Yup stores raw rejected values in `err.value`, `err.params.value`, and `err.params.originalValue`, embeds raw input inside `err.message` and `err.errors` on `typeError` failures, and copies caller-supplied unknown key names into `err.params.unknown` and `err.message` when `.noUnknown(true)` fires. This guide uses `@logbrew/node` `0.1.40`, `@logbrew/sdk` `0.1.60`, and `@logbrew/hono` `0.1.4` to log normalized dot-paths and rule types, count failures with `client.metric()`, classify request versus internal boundaries, and correlate logs with active traces without recording raw input.
+
+| Yup boundary | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Public API and webhook payloads (`request`) | `validate(input, { abortEarly: false, stripUnknown: true })` with `validateWithLogBrew()` | `logs`, `metrics`, and `traces` | Normalized dot-paths, `err.type` rule codes, safe input types, `yup.validation.failures` counters, and active `trace_id` |
+| Hono v5 HTTP routes | `logbrewHonoMiddleware()` with `routePath(c)` | `traces`, `logs`, and `issues` | Matched route templates, 400 validation warnings, request duration metrics, and unhandled 5xx exceptions |
+| Startup config and internal contracts (`config`, `internal`) | `validateWithLogBrew(..., { boundary: "internal" })` with `createIssueAttributesFromError()` | `logs`, `metrics`, and `issues` | Grouped boundary issues built from a safe error message plus active trace correlation via `getActiveLogBrewTrace()` |
+
+- **Keep raw input out of logs.** Read only `err.path`, `err.type`, and the JavaScript `typeof` of `err.params.originalValue` across `err.inner` (falling back to `[err]` when `err.inner` is empty). Never log `err.value`, `err.params.value`, `err.params.originalValue`, `err.params.unknown`, `err.message`, or `err.errors`.
+- **Normalize Yup bracket paths.** Convert bracket array indexes such as `items[0].qty` or `items[12].tags[3]` to `items.*.qty` and `items.*.tags.*` so schema drift queries group cleanly.
+- **Count and classify by boundary.** Emit a low-cardinality `yup.validation.failures` delta counter on every failure, keep untrusted `request` errors as warning logs, and promote only `config` or `internal` contract failures to issues.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js 18 or newer (or Bun) with TypeScript and `yup` 1.7.1.
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or secret manager. Never commit ingest keys to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create yup-api --kind server --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/yup-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/yup-api.server")"
+export LOGBREW_SERVICE_NAME="yup-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="yup-api@1.0.0"
+```
+
+Without `LOGBREW_SERVICE_NAME`, `@logbrew/node` reads the `name` field from your nearest `package.json`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Install and log Yup validation errors</h2>
+
+Pass `{ abortEarly: false, stripUnknown: true }` to `schema.validate()` at HTTP and webhook boundaries so Yup collects every failing field in `err.inner` and strips unexpected fields before returning the validated object. Export `logYupValidationError()` alongside `validateWithLogBrew()` so any `catch` block that handles `yup.ValidationError` emits identical allowlisted metadata, metrics, and boundary classification.
+
+<Steps>
+  <Step title="Install the packages">
+    ```bash
+    npm install yup @logbrew/sdk @logbrew/node
+    ```
+
+    In a Bun project, install the same packages with `bun add`. For a Hono v5 service (`hono` 5.0.6), also install `hono` and `@logbrew/hono` (`0.1.4`).
+  </Step>
+
+  <Step title="Build a privacy-safe helper and wire Hono or Node.js">
+    Save the reusable helper in `src/validate-yup.ts` for any Node.js, Bun, Express, Fastify, or worker handler, and wire it into a Hono v5 route in `src/hono-yup.ts`.
+
+    <CodeGroup>
+
+    ```ts src/validate-yup.ts
+    import * as yup from "yup";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+
+    export const createOrderSchema = yup
+      .object({
+        customerId: yup.string().min(1).required(),
+        email: yup.string().email().required(),
+        items: yup
+          .array(yup.object({ sku: yup.string().min(1).required(), qty: yup.number().integer().min(1).required() }).noUnknown(true))
+          .min(1)
+          .required()
+      })
+      .noUnknown(true);
+
+    export type YupBoundary = "request" | "internal" | "config";
+
+    export function normalizeYupPath(rawPath: string | undefined): string {
+      if (!rawPath || rawPath.trim() === "") return "root";
+      return rawPath.replace(/\[\d+\]/g, ".*").replace(/^\./, "");
+    }
+
+    export function safeReceivedType(err: yup.ValidationError): string {
+      const val = err.params && "originalValue" in err.params ? err.params.originalValue : err.value;
+      if (val === null) return "null";
+      if (Array.isArray(val)) return "array";
+      return typeof val === "number" && Number.isNaN(val) ? "nan" : typeof val;
+    }
+
+    export function logYupValidationError(
+      error: yup.ValidationError,
+      client: LogBrewClient,
+      meta: { schemaName: string; route: string; boundary?: YupBoundary }
+    ): void {
+      const boundary = meta.boundary ?? "request";
+      const leaves = error.inner.length > 0 ? error.inner : [error];
+      const paths = [...new Set(leaves.map((i) => normalizeYupPath(i.path)))].slice(0, 5);
+      const rules = [...new Set(leaves.map((i) => i.type ?? "unknown"))].slice(0, 5);
+      const types = [...new Set(leaves.map(safeReceivedType))].slice(0, 5);
+      const firstPath = paths[0] ?? "root";
+      const firstRule = rules[0] ?? "unknown";
+      const metadata = {
+        schema: meta.schemaName,
+        route: meta.route,
+        boundary,
+        errorCount: leaves.length,
+        firstPath,
+        firstRule,
+        paths: paths.join(","),
+        rules: rules.join(","),
+        receivedTypes: types.join(",")
+      };
+
+      captureLogBrewLog(client, {
+        message: "yup.validation.failed",
+        level: boundary === "request" ? "warn" : "error",
+        logger: "yup",
+        metadata
+      });
+
+      client.metric({
+        name: "yup.validation.failures",
+        kind: "counter",
+        value: 1,
+        unit: "1",
+        temporality: "delta",
+        metadata: { schema: meta.schemaName, route: meta.route, boundary, firstRule }
+      });
+
+      if (boundary !== "request") {
+        const safeErr = new Error(`Yup ${boundary} validation failed: ${meta.schemaName} (${firstPath}:${firstRule})`);
+        safeErr.name = "YupValidationBoundaryError";
+        client.issue(
+          createIssueAttributesFromError(safeErr, {
+            title: safeErr.message,
+            level: "error",
+            mechanism: "yup.validation",
+            trace: getActiveLogBrewTrace(),
+            fingerprint: `yup:${boundary}:${meta.schemaName}:${firstPath}:${firstRule}`,
+            metadata
+          })
+        );
+      }
+    }
+
+    export async function validateWithLogBrew<TSchema extends yup.AnySchema>(
+      schema: TSchema,
+      payload: unknown,
+      client: LogBrewClient,
+      meta: { schemaName: string; route: string; boundary?: YupBoundary; stripUnknown?: boolean }
+    ): Promise<yup.InferType<TSchema> | null> {
+      try {
+        return await schema.validate(payload, { abortEarly: false, stripUnknown: meta.stripUnknown ?? true });
+      } catch (error) {
+        if (error instanceof yup.ValidationError) {
+          logYupValidationError(error, client, meta);
+          return null;
+        }
+        throw error;
+      }
+    }
+    ```
+
+    ```ts src/hono-yup.ts
+    import { Hono } from "hono";
+    import { routePath } from "hono/route";
+    import { logbrewHonoErrorHandler, logbrewHonoMiddleware } from "@logbrew/hono";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+    import { createOrderSchema, validateWithLogBrew } from "./validate-yup.js";
+
+    const client = createLogBrewNodeClient();
+    const app = new Hono();
+
+    app.use("*", logbrewHonoMiddleware({ client, captureRequestMetrics: true }));
+    app.onError(logbrewHonoErrorHandler({ fallback: (_err, c) => c.json({ error: "internal_error" }, 500) }));
+
+    app.post("/orders", async (c) => {
+      const body: unknown = await c.req.json().catch(() => null);
+      const order = await validateWithLogBrew(createOrderSchema, body, client, {
+        schemaName: "createOrder",
+        route: `${c.req.method} ${routePath(c)}`,
+        boundary: "request"
+      });
+      if (!order) return c.json({ error: "validation_failed" }, 400);
+      return c.json({ ok: true, itemCount: order.items.length }, 201);
+    });
+
+    process.once("SIGTERM", async () => {
+      await client.shutdown();
+      process.exit(0);
+    });
+
+    export default app;
+    ```
+
+    </CodeGroup>
+
+    Start the server and send one invalid request to emit a correlated warning log and failure counter:
+
+    ```bash
+    curl -s -X POST http://127.0.0.1:3000/orders \
+      -H "Content-Type: application/json" \
+      -d '{"customerId":"cus_101","email":"not-an-email","items":[{"sku":"sku_1","qty":-2}]}'
+    ```
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Privacy controls and offline preview verification</h2>
+
+In `yup` 1.7.1, every `ValidationError` keeps raw rejected input in `err.value`, `err.params.value`, and `err.params.originalValue`. When casting fails (`typeError`, such as passing a string into `yup.number()` or `yup.object()`), Yup writes the rejected string verbatim into `err.message` and `err.errors`. When `.noUnknown(true)` rejects unexpected properties (`stripUnknown: false` or `strict: true`), Yup writes caller-supplied unknown key names into `err.params.unknown` and `err.message`. Use a flat scalar allowlist and verify your helper offline with `RecordingTransport.alwaysAccept()` and `client.previewJson()` before deploying. See [Log redaction](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Flat scalar allowlist | Log only `schema`, `route`, `boundary`, `errorCount`, `firstPath`, `firstRule`, `paths`, `rules`, and `receivedTypes` | Keeps `err.value`, `err.params.value`, `err.params.originalValue`, `err.params.unknown`, `err.message`, and `err.errors` out of telemetry. |
+| Safe boundary issues | Pass a synthetic `YupValidationBoundaryError` into `createIssueAttributesFromError()` for `internal` and `config` boundaries | Prevents raw `typeError` or `noUnknown` messages from leaking into issue titles or exception messages. |
+| Offline preview test | `createLogBrewNodeClient({ transport: RecordingTransport.alwaysAccept(), automaticDelivery: false })` with `client.previewJson()` | Proves in CI that synthetic secrets and unknown keys never appear in serialized logs, metrics, or flushed batches. |
+| Contract drift alerts | `event_count` rule on `yup.validation.failed` or threshold alert on `yup.validation.failures` in [Alerting](/guides/alerting) | Alerts your team when a client release or webhook breaks a Yup schema contract. |
+
+Run a fast offline check with Bun or Node.js to confirm that rejected values stay out of the queued and flushed LogBrew payload:
+
+```ts scripts/verify-yup-privacy.ts
+import { createLogBrewNodeClient, createLogBrewTraceContext, runWithLogBrewTrace } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import { createOrderSchema, validateWithLogBrew } from "../src/validate-yup.js";
+
+const transport = RecordingTransport.alwaysAccept();
+const client = createLogBrewNodeClient({
+  serverApiKey: "lbw_ingest_preview_only",
+  transport,
+  automaticDelivery: false
+});
+
+const result = await runWithLogBrewTrace(createLogBrewTraceContext(), () =>
+  validateWithLogBrew(
+    createOrderSchema,
+    { customerId: "cus_101", email: "SYNTHETIC_SECRET_EMAIL", items: [{ sku: "sku_1", qty: "SYNTHETIC_SECRET_NUM" }] },
+    client,
+    { schemaName: "createOrder", route: "POST /orders", boundary: "request" }
+  )
+);
+
+const preview = client.previewJson();
+const response = await client.flush();
+if (result !== null || response.statusCode !== 202 || preview.includes("SYNTHETIC_SECRET")) {
+  throw new Error("Validation helper leaked rejected input");
+}
+console.log(preview);
+```
+
+- **Fall back to `[error]` when `error.inner` is empty.** With `abortEarly: true` (Yup's default) or a single root-level failure, `error.inner` has length `0` while `error.path` and `error.type` sit on the top-level `ValidationError`.
+- **Keep custom `.test()` messages static.** Never interpolate `this.originalValue` or raw input strings into custom Yup test messages if callers or client error handlers display them.
+- **Keep 400 responses out of 5xx issue alerts.** `logbrewHonoMiddleware()` sets `captureClientErrors` to `false` by default, so `request` boundary failures stay in warning logs, request spans, and `yup.validation.failures` counters while unhandled 5xx exceptions open issues.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and inspect Yup logs, metrics, and traces">
+    Verify project readiness, warning logs, failure metrics, and correlated request spans with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service yup-api --search "yup.validation.failed" --since 15m --json
+    logbrew read metrics --service yup-api --search "yup.validation.failures" --since 15m --json
+    logbrew read traces --service yup-api --since 15m --json
+    logbrew read issues --service yup-api --since 15m --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` returns `yup.validation.failed` with `metadata.firstPath` set to `email`, `metadata.firstRule` set to `email`, `metadata.paths` set to `email,items.*.qty`, `metadata.rules` set to `email,min`, `metadata.receivedTypes` set to `string,number`, zero raw request values, and the same `traceId` as the `POST /orders` span, and `logbrew read metrics` shows `yup.validation.failures` with `value: 1`.
+  </Step>
+
+  <Step title="Investigate schema contract drift with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, and `issues_investigate`:
+
+    ```text
+    In my yup-api LogBrew project, group yup.validation.failed logs from the last 24 hours by schema, route, boundary, firstPath, and firstRule, compare against yup.validation.failures metrics, and check whether a recent release correlates with a spike. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Validation logs arrive without `trace_id` or `span_id` | `validateWithLogBrew()` ran before `logbrewHonoMiddleware()` or your HTTP middleware started the request trace. | Register `logbrewHonoMiddleware()` or HTTP request middleware before route handlers and validation hooks. |
+| Raw emails, numbers, or unknown keys appear in logs | Code logged `err.value`, `err.params`, `err.message`, `err.errors`, or passed the raw `ValidationError` directly to `createIssueAttributesFromError()`. | Log only normalized `err.path`, `err.type`, and `safeReceivedType()` scalars via `logYupValidationError()` and synthesize a safe `Error` for boundary issues. |
+| `errorCount` reports `0` or misses fields after the first failure | Caller invoked `schema.validate(payload)` without `{ abortEarly: false }` or read only `error.inner`. | Pass `{ abortEarly: false, stripUnknown: true }` and fall back to `[error]` when `error.inner` is empty. |
+| Path filters split into thousands of distinct values | Array item failures logged raw Yup bracket paths such as `items[14].qty`. | Normalize bracket indexes with `normalizeYupPath()` to `items.*.qty` before calling `captureLogBrewLog()`. |
+| Hono route metadata logs `POST undefined` on Hono v5 | Handler read `c.req.routePath` instead of importing `routePath(c)` from `hono/route`. | Import `routePath` from `hono/route` and pass `routePath(c)` into `validateWithLogBrew()`. |
+| Final validation logs vanish during deploys | The process exited on `SIGTERM` before buffered SDK events flushed. | Call `await client.shutdown()` inside a `SIGTERM` handler before exiting. |
+
+Related docs: [Zod](/guides/zod), [TypeBox](/guides/typebox), [Valibot](/guides/valibot), [ArkType](/guides/arktype), [Hono](/guides/hono), [Fastify](/guides/fastify), [Express logger](/guides/express-logging), [Node.js logging](/guides/node-logging), [Bun](/guides/bun), [Pydantic](/guides/pydantic), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Pino logger guide](https://logbrew.co/en/guides/pino-logger), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
