@@ -1,0 +1,536 @@
+---
+title: "Logging, trazas y errores en Python Dramatiq"
+sidebarTitle: "Dramatiq"
+description: "Observa workers Python Dramatiq 2.2 con logbrew-sdk 0.1.38. Traza contexto W3C, espera de cola, reintentos vs fallos finales y cierre limpio."
+---
+
+<section>
+
+LogBrew es una plataforma de observabilidad para desarrolladores y agentes de programación, con un nivel gratuito generoso y sin tarjeta.
+
+Un worker de Python [Dramatiq](https://dramatiq.io/) (`2.2.1`) procesa actores en segundo plano de forma asíncrona sobre [Redis](/es/guides/redis) o [RabbitMQ](/es/guides/rabbitmq). Sin middleware dedicado, las tareas en segundo plano pierden el `traceparent` W3C del productor, la demora en cola pasa inadvertida hasta que crece la acumulación, los fallos transitorios de `Retries` abren alertas duplicadas, los logs sin capturar de `dramatiq.worker.WorkerThread` imprimen `message.args` y `message.kwargs` sin filtrar mediante `str(message)` y el apagado del proceso descarta los lotes en búfer. Crea una subclase de `dramatiq.Middleware` con `logbrew-sdk` (`0.1.38`) para propagar `message.options["traceparent"]` y `contextvars`, registrar histogramas de baja cardinalidad `dramatiq.job.queue_wait_ms` y `dramatiq.job.duration_ms`, registrar reintentos transitorios como `warning` con `0` problemas, abrir `1` problema `dramatiq.actor` redactado en fallos terminales, gestionar `SkipMessage` limpiamente y vaciar la telemetría en `after_worker_shutdown`.
+
+| Señal de Dramatiq | Patrón recomendado | Destino | Qué captura |
+| --- | --- | --- | --- |
+| Traza de encolado y worker | `before_enqueue` guarda `message.options["traceparent"]`, `before_process_message` activa `use_logbrew_trace` y `contextvars` | Trazas, logs | `traceId` del productor enlazado entre reintentos, spans de ejecución y logs de aplicación acotados |
+| Espera de cola y duración | Histogramas `dramatiq.job.queue_wait_ms` y `dramatiq.job.duration_ms` etiquetados por `queue_name`, `actor_name` y `status` | Métricas | Retrasos de acumulación y latencia de actores sin explosión de cardinalidad por `message_id` ni cargas útiles |
+| Reintentos vs fallos terminales | Registrar el middleware con `before=Retries`; comprobar `message.failed` y `retries` frente a `max_retries` en `after_process_message` | Logs, problemas | Log `warning` (`dramatiq.job.retrying`) con `0` problemas en reintentos; log `error` y `1` problema `dramatiq.actor` agrupado al agotar intentos |
+| Mensajes omitidos | `after_skip_message` libera `use_logbrew_trace` y restablece `contextvars` | Trazas, logs, métricas | Log `warning` (`dramatiq.job.skipped`) y métrica de duración con `status="skipped"` sin fuga de contexto |
+| Limpieza de PII y argumentos | `LogBrewLoggingHandler` acotado (`propagate = False`), cero lecturas de `message.args` o `message.kwargs`, y `sanitize_text(...)` | Logs, problemas | Impide que correos de clientes, `Authorization`, `Bearer`, `api_key`, contraseñas y URLs del bróker salgan del worker |
+| Seguridad tras fork y cierre | `LogBrewDramatiqRuntime` verificado por PID, `after_process_boot` y `after_worker_shutdown` llamando a `client.shutdown()` | Logs, trazas, métricas, problemas | Un `LogBrewClient` por proceso worker y lotes HTTP finales vaciados al detenerse |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Antes de empezar</h2>
+
+Usa Python `3.10` o superior, `dramatiq[redis]` (`2.2.1`) o `dramatiq[rabbitmq]` y `logbrew-sdk` (`0.1.38`). Crea un proyecto y una clave de ingesta `server` con la [LogBrew CLI](/es/guides/cli). Consulta [Tipos de clave de proyecto](/es/guides/verify-setup#project-key-kinds) para conocer los permisos. Guarda `LOGBREW_SERVER_API_KEY` y `DRAMATIQ_REDIS_URL` en tu gestor de secretos o en un archivo `0600` solo para el propietario, fuera del control de versiones.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" \
+  --json
+python3 -m pip install "dramatiq[redis]>=2.2.1" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_ENVIRONMENT="production"
+export DRAMATIQ_REDIS_URL="redis://127.0.0.1:6379/0"
+```
+
+Si omites `api_key` en `LogBrewClient.create(...)`, el SDK lee `LOGBREW_SERVER_API_KEY` del entorno automáticamente. Si solo necesitas spans de publicación y procesamiento del bróker sin histogramas personalizados ni logs de `SkipMessage`, `logbrew-sdk` (`0.1.38`) también exporta `instrument_dramatiq_broker_with_logbrew_spans(broker, client=client)`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Conecta middleware de Dramatiq, reintentos y cierre limpio</h2>
+
+Guarda `pyproject.toml`, `observability.py` y `tasks.py`, y arranca los workers con `dramatiq tasks`.
+
+- **Orden del middleware alrededor de `Retries`:** Dramatiq ejecuta `before_process_message` en orden de registro y `after_process_message` en orden inverso. Registrar con `broker.add_middleware(middleware, before=Retries)` permite que `LogBrewDramatiqMiddleware.before_process_message` enlace `use_logbrew_trace` y `current_job_context` antes del actor, mientras que en un fallo `Retries.after_process_message` se ejecuta primero para incrementar `message.options["retries"]` y volver a encolar o llamar a `message.fail()`.
+- **`traceparent` W3C entre encolados y reintentos:** En el encolado inicial (`retries == 0`), `before_enqueue` escribe `message.options["traceparent"]` y `message.options["logbrew_enqueued_at_ms"]` desde la traza activa del productor (como una petición de [FastAPI](/es/guides/fastapi) o [Django](/es/guides/django)) y emite `dramatiq.enqueue <actor_name>`. Al volver a encolar un reintento (`retries > 0`), conserva el `traceparent` original para que todos los intentos compartan un mismo `traceId`.
+- **Reintentos vs problemas terminales en cola muerta:** Cuando un actor falla y `Retries` programa otro intento (`message.failed` es `False` y `retries < max_retries`), el middleware registra un span de error, una métrica de duración con `status="retry"` y un log `warning` (`dramatiq.job.retrying`) con `0` problemas. Cuando se agotan los reintentos o `throws` aborta la tarea (`message.failed` es `True`), emite un log `error` (`dramatiq.job.failed`) y `1` problema `dramatiq.actor` agrupado con `message=sanitize_text(str(exception)) or "[redacted]"` para mantener redactadas las entradas de `exceptionChain`.
+- **Limpieza de PII y aislamiento del logger:** Nunca serialices `message.args`, `message.kwargs` ni `str(message)` en logs, spans o etiquetas de métricas. Adjunta `LogBrewLoggingHandler` solo al logger de tu aplicación (`billing.tasks`) con `propagate = False` e `include_exception_text=False`, nunca al logger raíz, porque `dramatiq.worker.WorkerThread` registra `str(message)` al fallar un actor.
+- **Seguridad tras fork y `after_worker_shutdown`:** `LogBrewDramatiqRuntime` crea `LogBrewClient` de forma diferida por `os.getpid()` en `after_process_boot` o en el primer uso para que los workers bifurcado no hereden bloqueos del proceso padre. `after_worker_shutdown` retira el manejador y ejecuta `client.shutdown()` para enviar los lotes pendientes antes de salir.
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "billing-worker"
+version = "1.2.0"
+requires-python = ">=3.10"
+dependencies = [
+  "dramatiq[redis]>=2.2.1",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python observability.py
+from __future__ import annotations
+
+import contextvars
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import dramatiq
+from dramatiq.middleware.retries import Retries
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+DRAMATIQ_VERSION = "2.2.1"
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|redis://\S+|amqp://\S+|postgres://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+current_job_context: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "logbrew_dramatiq_job",
+    default=None,
+)
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class LogBrewDramatiqRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "billing-worker",
+        service_version: str = "1.2.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "billing.tasks",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._lock = threading.Lock()
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+
+    def get_client(self) -> LogBrewClient:
+        pid = os.getpid()
+        with self._lock:
+            if self._client is not None and self._pid == pid:
+                return self._client
+            context: TelemetryContext = {
+                "schemaVersion": 1,
+                "resource": {
+                    "service": {"name": self.service_name, "version": self.service_version},
+                    "framework": {"name": "dramatiq", "version": DRAMATIQ_VERSION},
+                    "deployment": {
+                        "environment": self.environment,
+                        "release": f"{self.service_name}@{self.service_version}",
+                    },
+                },
+            }
+            client = LogBrewClient.create(
+                api_key=self.api_key,
+                context=context,
+                transport=HttpTransport(endpoint=self.events_endpoint),
+            )
+            handler = LogBrewLoggingHandler(
+                client,
+                level=logging.INFO,
+                include_exception_text=False,
+                metadata={"source": "dramatiq.log", "framework": "dramatiq"},
+            )
+            app_logger = logging.getLogger(self.logger_name)
+            app_logger.setLevel(logging.INFO)
+            app_logger.propagate = False
+            if self._handler is not None and self._handler in app_logger.handlers:
+                app_logger.removeHandler(self._handler)
+            app_logger.addHandler(handler)
+            self._client, self._handler, self._pid = client, handler, pid
+            return client
+
+    def shutdown(self) -> None:
+        with self._lock:
+            client, handler = self._client, self._handler
+            self._client = self._handler = self._pid = None
+        if handler is not None:
+            logging.getLogger(self.logger_name).removeHandler(handler)
+        if client is not None:
+            client.shutdown()
+
+
+class LogBrewDramatiqMiddleware(dramatiq.Middleware):
+    def __init__(self, runtime: LogBrewDramatiqRuntime, *, default_max_retries: int = 3) -> None:
+        self.runtime = runtime
+        self.default_max_retries = default_max_retries
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, dict[str, Any]] = {}
+
+    def before_enqueue(self, broker: dramatiq.Broker, message: dramatiq.Message[Any], delay: int) -> None:
+        client = self.runtime.get_client()
+        options = message.options
+        retries = int(options.get("retries", 0) or 0)
+        incoming = options.get("traceparent")
+        if retries > 0 and isinstance(incoming, str) and incoming:
+            options["logbrew_enqueued_at_ms"] = int(time.time() * 1000)
+            return
+
+        active = get_active_logbrew_trace()
+        if active is not None:
+            trace = active
+        elif isinstance(incoming, str) and incoming:
+            try:
+                trace = create_logbrew_trace_context(incoming)
+            except Exception:
+                trace = create_logbrew_trace_context()
+        else:
+            trace = create_logbrew_trace_context()
+
+        options["traceparent"] = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+        options["logbrew_enqueued_at_ms"] = int(time.time() * 1000)
+        client.span(
+            f"dq_enq_{uuid.uuid4().hex}",
+            _utc_now(),
+            span_attributes_from_trace_context(
+                trace,
+                name=f"dramatiq.enqueue {message.actor_name}",
+                status="ok",
+                duration_ms=0.0,
+                metadata={
+                    "source": "dramatiq.middleware",
+                    "framework": "dramatiq",
+                    "queue_name": message.queue_name,
+                    "actor_name": message.actor_name,
+                    "message_id": message.message_id,
+                    "delay_ms": int(delay or 0),
+                },
+            ),
+        )
+
+    def before_process_message(self, broker: dramatiq.Broker, message: Any) -> None:
+        client = self.runtime.get_client()
+        incoming = message.options.get("traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming if isinstance(incoming, str) else None)
+        except Exception:
+            trace = create_logbrew_trace_context()
+
+        retries = int(message.options.get("retries", 0) or 0)
+        enqueued_ms = message.options.get("logbrew_enqueued_at_ms") or message.message_timestamp
+        queue_wait_ms = round(max(0.0, float(int(time.time() * 1000) - int(enqueued_ms))), 2)
+
+        trace_cm = use_logbrew_trace(trace)
+        trace_cm.__enter__()
+        ctx_token = current_job_context.set(
+            {
+                "trace_id": trace.trace_id,
+                "span_id": trace.span_id,
+                "queue_name": message.queue_name,
+                "actor_name": message.actor_name,
+                "message_id": message.message_id,
+                "retries": retries,
+            }
+        )
+        with self._lock:
+            self._in_flight[message.message_id] = {
+                "trace": trace,
+                "trace_cm": trace_cm,
+                "ctx_token": ctx_token,
+                "started": time.perf_counter(),
+                "retries": retries,
+                "queue_wait_ms": queue_wait_ms,
+            }
+
+        client.metric(
+            f"dq_wait_{uuid.uuid4().hex}",
+            _utc_now(),
+            {
+                "name": "dramatiq.job.queue_wait_ms",
+                "description": "Time spent in the Dramatiq queue before worker execution.",
+                "kind": "histogram",
+                "value": queue_wait_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": message.queue_name, "actor_name": message.actor_name},
+            },
+        )
+
+    def _finish_message(
+        self,
+        broker: dramatiq.Broker,
+        message: Any,
+        *,
+        skipped: bool = False,
+        exception: BaseException | None = None,
+    ) -> None:
+        with self._lock:
+            state = self._in_flight.pop(message.message_id, None)
+        if state is None:
+            return
+
+        client = self.runtime.get_client()
+        trace = state["trace"]
+        duration_ms = round((time.perf_counter() - state["started"]) * 1000.0, 2)
+        attempt_retries = int(state["retries"])
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        base_meta = {
+            "source": "dramatiq.middleware",
+            "framework": "dramatiq",
+            "queue_name": message.queue_name,
+            "actor_name": message.actor_name,
+            "message_id": message.message_id,
+            "retries": attempt_retries,
+            "queue_wait_ms": state["queue_wait_ms"],
+        }
+
+        try:
+            if skipped:
+                status = "skipped"
+                client.span(
+                    f"dq_span_{ev_id}",
+                    now,
+                    span_attributes_from_trace_context(
+                        trace,
+                        name=f"dramatiq.process {message.actor_name}",
+                        status="ok",
+                        duration_ms=duration_ms,
+                        metadata={**base_meta, "skipped": True},
+                    ),
+                )
+                client.log(
+                    f"dq_skip_{ev_id}",
+                    now,
+                    {"message": "dramatiq.job.skipped", "level": "warning", "logger": "dramatiq.middleware", "metadata": base_meta},
+                )
+            elif exception is None:
+                status = "ok"
+                client.span(
+                    f"dq_span_{ev_id}",
+                    now,
+                    span_attributes_from_trace_context(
+                        trace,
+                        name=f"dramatiq.process {message.actor_name}",
+                        status="ok",
+                        duration_ms=duration_ms,
+                        metadata=base_meta,
+                    ),
+                )
+            else:
+                has_retries_mw = any(isinstance(m, Retries) for m in broker.middleware)
+                actor = broker.get_actor(message.actor_name)
+                max_retries = message.options.get("max_retries", actor.options.get("max_retries", self.default_max_retries))
+                is_terminal = bool(getattr(message, "failed", False)) or (
+                    not has_retries_mw or (max_retries is not None and attempt_retries >= int(max_retries))
+                )
+                status = "error" if is_terminal else "retry"
+                err_meta = {**base_meta, "errorType": type(exception).__name__, "max_retries": max_retries, "terminal": is_terminal}
+                client.span(
+                    f"dq_span_{ev_id}",
+                    now,
+                    span_attributes_from_trace_context(
+                        trace,
+                        name=f"dramatiq.process {message.actor_name}",
+                        status="error",
+                        duration_ms=duration_ms,
+                        metadata=err_meta,
+                    ),
+                )
+                if is_terminal:
+                    client.log(
+                        f"dq_err_{ev_id}",
+                        now,
+                        {"message": "dramatiq.job.failed", "level": "error", "logger": "dramatiq.middleware", "metadata": err_meta},
+                    )
+                    client.issue(
+                        f"dq_iss_{ev_id}",
+                        now,
+                        create_issue_attributes_from_exception(
+                            exception,
+                            title=f"{type(exception).__name__}: {message.actor_name}",
+                            message=sanitize_text(str(exception)) or "[redacted]",
+                            mechanism="dramatiq.actor",
+                            handled=False,
+                            metadata=err_meta,
+                        ),
+                    )
+                else:
+                    client.log(
+                        f"dq_retry_{ev_id}",
+                        now,
+                        {"message": "dramatiq.job.retrying", "level": "warning", "logger": "dramatiq.middleware", "metadata": err_meta},
+                    )
+
+            client.metric(
+                f"dq_dur_{ev_id}",
+                now,
+                {
+                    "name": "dramatiq.job.duration_ms",
+                    "description": "Dramatiq actor execution duration.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {"queue_name": message.queue_name, "actor_name": message.actor_name, "status": status},
+                },
+            )
+        finally:
+            current_job_context.reset(state["ctx_token"])
+            state["trace_cm"].__exit__(None, None, None)
+
+    def after_process_message(
+        self,
+        broker: dramatiq.Broker,
+        message: Any,
+        *,
+        result: Any = None,
+        exception: BaseException | None = None,
+    ) -> None:
+        self._finish_message(broker, message, skipped=False, exception=exception)
+
+    def after_skip_message(self, broker: dramatiq.Broker, message: Any) -> None:
+        self._finish_message(broker, message, skipped=True, exception=None)
+
+    def after_process_boot(self, broker: dramatiq.Broker) -> None:
+        self.runtime.get_client()
+
+    def after_worker_shutdown(self, broker: dramatiq.Broker, worker: dramatiq.Worker) -> None:
+        self.runtime.shutdown()
+
+
+def install_logbrew_middleware(
+    broker: dramatiq.Broker,
+    runtime: LogBrewDramatiqRuntime,
+    *,
+    default_max_retries: int = 3,
+) -> LogBrewDramatiqMiddleware:
+    middleware = LogBrewDramatiqMiddleware(runtime, default_max_retries=default_max_retries)
+    if any(isinstance(item, Retries) for item in broker.middleware):
+        broker.add_middleware(middleware, before=Retries)
+    else:
+        broker.add_middleware(middleware)
+    return middleware
+```
+
+```python tasks.py
+from __future__ import annotations
+
+import logging
+import os
+
+import dramatiq
+from dramatiq.brokers.redis import RedisBroker
+from dramatiq.middleware import Retries
+
+from observability import (
+    LogBrewDramatiqRuntime,
+    current_job_context,
+    install_logbrew_middleware,
+)
+
+logger = logging.getLogger("billing.tasks")
+
+
+def build_broker(
+    *,
+    redis_url: str | None = None,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> tuple[RedisBroker, LogBrewDramatiqRuntime]:
+    runtime = LogBrewDramatiqRuntime(
+        service_name="billing-worker",
+        service_version="1.2.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+        logger_name="billing.tasks",
+    )
+    broker = RedisBroker(
+        url=redis_url or os.environ.get("DRAMATIQ_REDIS_URL", "redis://127.0.0.1:6379/0"),
+        middleware=[Retries(max_retries=3, min_backoff=1_000, max_backoff=60_000)],
+    )
+    install_logbrew_middleware(broker, runtime, default_max_retries=3)
+    dramatiq.set_broker(broker)
+    return broker, runtime
+
+
+broker, runtime = build_broker()
+
+
+@dramatiq.actor(queue_name="billing", max_retries=3)
+def sync_invoice(invoice_id: str) -> None:
+    ctx = current_job_context.get() or {}
+    logger.info("invoice.synced invoice_id=%s retry=%s", invoice_id, ctx.get("retries", 0))
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica entrega y redacción sin conexión y con CLI o MCP</h2>
+
+Prueba `LogBrewDramatiqMiddleware` sin conexión con `pytest -W error`, `dramatiq.brokers.stub.StubBroker` y `dramatiq.Worker` contra un `http.server.ThreadingHTTPServer` local en `127.0.0.1:0` para que ninguna telemetría salga de tu equipo. Encola cuatro mensajes dentro de un bloque productor `use_logbrew_trace(origin_trace)`: un actor correcto con argumentos sintéticos de correo y token, un actor transitorio que falla una vez bajo `Retries` y acierta en el reintento, un actor en cola muerta cuyos intentos se agotan lanzando cadenas sintéticas `Authorization: Bearer ...` y `password=...`, y un mensaje omitido con `SkipMessage`. Espera con `broker.join("billing", fail_fast=False)` y `worker.join()`, y luego llama a `worker.stop()` para que `after_worker_shutdown` ejecute `client.shutdown()`. Comprueba que el receptor local recibe el mismo `traceId` del productor en spans de encolado, reintentos y logs de `billing.tasks`, histogramas de baja cardinalidad `dramatiq.job.queue_wait_ms` y `dramatiq.job.duration_ms`, logs `warning` (`dramatiq.job.retrying` y `dramatiq.job.skipped`) con `0` problemas en reintentos y omisiones, exactamente `1` problema `dramatiq.actor` agrupado con `message: "[redacted]"` y `messageState: "redacted"`, y cero correos, contraseñas o argumentos filtrados. Consulta [Captura segura](/es/guides/safe-capture) para ver las reglas de redacción del servidor.
+
+Tras iniciar los workers (`dramatiq tasks`) con `LOGBREW_SERVER_API_KEY` configurado, confirma el estado y consulta la telemetría con la [LogBrew CLI](/es/guides/cli):
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-worker --since 15m --json
+logbrew read logs --service billing-worker --search "dramatiq.job.retrying" --since 15m --json
+logbrew read metrics --name dramatiq.job.duration_ms --since 15m --json
+logbrew read issues --service billing-worker --since 15m --json
+```
+
+Conecta cualquier agente de IA al servidor MCP alojado de LogBrew en `https://logbrew.co/mcp` mediante [Conectar un agente de IA con MCP](/es/guides/mcp) para correlacionar picos de `dramatiq.job.queue_wait_ms`, avisos de reintento y problemas terminales `dramatiq.actor` con el `traceId` del productor.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Solución de problemas</h2>
+
+| Síntoma | Causa | Solución |
+| --- | --- | --- |
+| Los reintentos transitorios abren problemas duplicados en LogBrew | `LogBrewDramatiqMiddleware` se ejecutó antes que `Retries.after_process_message` o ignoró `message.failed`. | Regístralo con `broker.add_middleware(middleware, before=Retries)` para que `Retries` marque `message.failed` primero en el despacho inverso de `after_process_message`. |
+| Los logs del worker filtran `message.args`, correos o tokens | `LogBrewLoggingHandler` se adjuntó al logger raíz y capturó mensajes de `dramatiq.worker.WorkerThread` que invocan `str(message)`. | Adjunta `LogBrewLoggingHandler` solo al logger de tu aplicación con `propagate = False` e `include_exception_text=False`. |
+| Los reintentos pierden el `traceId` del productor | `before_enqueue` sobrescribió `message.options["traceparent"]` cuando `Retries` volvió a encolar el mensaje. | Omite sobrescribir `traceparent` cuando `message.options.get("retries", 0) > 0` y ya existe un `traceparent` válido. |
+| `SkipMessage` deja `contextvars` obsoletos en el hilo del worker | El middleware solo limpió el estado en `after_process_message`, que Dramatiq no invoca en mensajes omitidos. | Implementa `after_skip_message` para restablecer `current_job_context` y cerrar `use_logbrew_trace`. |
+| Los últimos spans y problemas desaparecen al reiniciar o bifurcar | `LogBrewClient` se creó antes del fork o `after_worker_shutdown` no invocó `client.shutdown()`. | Crea `LogBrewClient` bajo demanda por `os.getpid()` mediante `after_process_boot` y vacíalo en `after_worker_shutdown`. |
+| La cardinalidad de métricas se dispara por tarea | Se incluyeron `message_id`, identificadores de clientes o argumentos serializados en los metadatos de métricas. | Limita las etiquetas de `dramatiq.job.queue_wait_ms` y `dramatiq.job.duration_ms` a `queue_name`, `actor_name` y `status`. |
+
+Guías relacionadas: [FastAPI](/es/guides/fastapi), [Django](/es/guides/django), [Litestar](/es/guides/litestar), [Celery](/es/guides/celery), [Solid Queue](/es/guides/solid-queue), [Redis](/es/guides/redis), [RabbitMQ](/es/guides/rabbitmq), [Logging en Python](/es/guides/python-logging), [Pytest](/es/guides/pytest), [Captura segura](/es/guides/safe-capture), [Verificar tu configuración](/es/guides/verify-setup), [Usar la CLI](/es/guides/cli) y [Conectar un agente de IA con MCP](/es/guides/mcp).
+
+</section>
