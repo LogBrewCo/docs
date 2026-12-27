@@ -1,0 +1,398 @@
+---
+title: "Alembic マイグレーションログ、フック、エラー"
+sidebarTitle: "Alembic"
+description: "Alembic の on_version_apply フック、OperationalError と CommandError 分類、終了時フラッシュを DSN や SQL PII を漏らさずに LogBrew へ送信し CLI と MCP で調査します。"
+---
+
+<section>
+
+LogBrew は、開発者とコーディングエージェント向けのオブザーバビリティプラットフォームで、クレジットカード不要の寛大な無料枠を提供しています。
+
+[PostgreSQL](/ja/guides/postgresql) や [MySQL](/ja/guides/mysql) 上で [SQLAlchemy](/ja/guides/sqlalchemy)（`2.1.10`、Python `3.10` では `2.0.x`）と Alembic（`alembic` `1.20.1`）を実行する Python サービスは、短命なデプロイジョブや init コンテナでスキーマ更新を行います。本番環境では 4 つの問題が起きやすく、キューの送信完了前にプロセスが終了すると最後のエラーが失われ、`alembic.ini` の `fileConfig()` が既定で既存 Python ロガーを無効化し、`sqlalchemy.url` や `config.get_main_option("sqlalchemy.url")` の出力が DB パスワードを漏えいさせ、データマイグレーションの生 SQL 文や `.params`・`.orig` 詳細文字列が顧客 PII を露出します。`alembic/env.py` で `context.configure(on_version_apply=...)` と `logbrew-sdk`（`0.1.38`）の `LogBrewClient`、`LogBrewLoggingHandler`、`create_issue_attributes_from_exception()`、`finally` での順序付き終了処理を組み合わせ、適用リビジョン、ロックタイムアウト、`CommandError` を認証情報や PII なしで LogBrew へ届けます。
+
+| Alembic シグナル | 推奨パターン | 送信先 | 検知対象 |
+| --- | --- | --- | --- |
+| リビジョン適用ステップ | `context.configure()` に `on_version_apply` を渡し `step.is_upgrade`、`step.is_stamp`、`step.up_revision_id`、`step.down_revision_ids` を記録 | `logs`, `metrics` | 各 upgrade・downgrade（`step.is_upgrade is False`）・stamp のリビジョン ID、head 数、`alembic.migration.steps` カウンター |
+| マイグレーション障害 | `CommandError`、`OperationalError`、`IntegrityError`、`ProgrammingError` を捕捉し `create_issue_attributes_from_exception()` を呼ぶ | `logs`, `issues`, `metrics` | 複数 head エラー、PostgreSQL ロックタイムアウト（`55P03`）、文タイムアウト（`57014`）、デッドロック（`40P01`）、制約違反を生 SQL・DSN なしで記録 |
+| 短命ジョブ終了 | `finally` で `LogBrewLoggingHandler` を外して閉じ、`pool.NullPool` を破棄して `client.shutdown()` を呼ぶ | 配信信頼性 | ジョブ終了前に最終リビジョン、`alembic.migration.duration_ms` ゲージ、エラー Issue を確実に送信 |
+| 漏えいゼロ CI 検証 | `LogBrewClient.create(automatic_delivery=False)`、`client.preview_json()`、`RecordingTransport.always_accept()` を実行 | ローカルテスト | ダミー `sqlalchemy.url` パスワードとデータ移行 SQL バインド PII が送信バッチに含まれないことを証明 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>はじめる前に</h2>
+
+- `alembic` `1.20.1` と `logbrew-sdk` `0.1.38` には Python `3.10` 以上を使います（SQLAlchemy `2.1.10` は Python `3.11+`、SQLAlchemy `2.0.x` は Python `3.10+` 対応）。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキー（`lbw_ingest_...`）を作成します。`sdk` キーも利用できますが、`read` キーは参照専用です。詳細は [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。
+- `LOGBREW_SERVER_API_KEY` と `DATABASE_URL` はシークレットマネージャーまたは `0600` ファイルに保管し、`alembic.ini` や Git には含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-migrations --runtime python --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-migrations.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-migrations.server")"
+export LOGBREW_SERVICE_NAME="billing-migrations"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-api@1.0.0"
+export DATABASE_URL="postgresql+psycopg://app:replace_me@127.0.0.1:5432/billing"
+python3 -m pip install "alembic>=1.20.1,<2" "SQLAlchemy>=2.0.0" "logbrew-sdk>=0.1.38,<0.2"
+```
+
+`LogBrewClient.create()` で `api_key` を省略すると、`logbrew-sdk` は `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT`、`LOGBREW_RELEASE` を自動で読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>alembic/env.py に on_version_apply と終了フラッシュを組み込む</h2>
+
+Alembic は各リビジョンの操作完了直後かつトランザクション確定前に、`on_version_apply` コールバックをキーワード引数のみ（`ctx`、`step`、`heads`、`run_args`）で呼び出します。`step` は `MigrationInfo` インスタンスで、`step.is_upgrade`（ダウングレード時は `False`）、`step.is_stamp`、`step.up_revision_id`、`step.up_revision_ids`、`step.down_revision_ids` を持ちます。標準の `fileConfig(config.config_file_name)` は既存ロガーを既定で無効化するため、`disable_existing_loggers=False` を指定し、`fileConfig()` の後に `LogBrewLoggingHandler` を接続し、バインド値出力を防ぐため `sqlalchemy.engine` ロガーを `WARNING` に保ちます。
+
+`sqlalchemy.url`、`config.get_main_option("sqlalchemy.url")`、`DATABASE_URL`、`exc.statement`、`exc.params`、生のドライバエラー `exc.orig` は絶対にログ出力しないでください。データマイグレーションはメールアドレスやトークンを含む行を更新することがあるため、リビジョン ID・方向・SQLSTATE・分類済みエラー名のみを記録し、無害化した `RuntimeError` から Issue を作成します。
+
+<Steps>
+  <Step title="alembic/env.py を接続しテレメトリヘルパーを追加する">
+    `alembic/env.py` を更新し、マイグレーション横に `alembic_observability.py` を保存します。単発ジョブで接続を即解放するため `pool.NullPool` を使い、複数 head で二次的な `CommandError` を避けるため `get_head_revision()` の代わりに `context.get_head_revisions()` を呼び、`finally` で必ず `telemetry.close()` を実行します。長時間の複数ステップ更新では、後続の `ALTER TABLE` がロックタイムアウトしても先行ステップを届けるため `on_version_apply` 内で `telemetry.client.flush()` を呼べます。
+
+    <CodeGroup>
+
+    ```python alembic/env.py
+    from __future__ import annotations
+    from logging.config import fileConfig
+    import os
+    from alembic import context
+    from sqlalchemy import engine_from_config, pool
+    from alembic_observability import AlembicTelemetry
+
+    config = context.config
+    if config.config_file_name is not None:
+        fileConfig(config.config_file_name, disable_existing_loggers=False)
+    target_metadata = None
+
+    def _target_heads() -> str:
+        heads = context.get_head_revisions()
+        return ",".join(heads) if isinstance(heads, tuple) and heads else str(heads or "head")
+
+    def run_migrations_online() -> None:
+        telemetry = AlembicTelemetry(db_name=os.environ.get("ALEMBIC_DB_NAME", "billing"))
+        section = dict(config.get_section(config.config_ini_section, {}))
+        # Read DSN from the environment; never log sqlalchemy.url or DATABASE_URL.
+        section["sqlalchemy.url"] = os.environ["DATABASE_URL"]
+        connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
+        target_revision = _target_heads()
+        try:
+            with connectable.connect() as connection:
+                context.configure(
+                    connection=connection,
+                    target_metadata=target_metadata,
+                    on_version_apply=telemetry.on_version_apply,
+                )
+                with context.begin_transaction():
+                    context.run_migrations()
+            telemetry.record_completed(target_revision)
+        except Exception as exc:
+            telemetry.record_failure(exc, target_revision)
+            raise
+        finally:
+            connectable.dispose()
+            telemetry.close()
+
+    run_migrations_online()
+    ```
+
+    ```python alembic_observability.py
+    from __future__ import annotations
+    from datetime import datetime, timezone
+    import logging, os, time
+    from typing import Any
+    from uuid import uuid4
+    from alembic.runtime.migration import MigrationContext, MigrationInfo
+    from alembic.util.exc import CommandError
+    from logbrew_sdk import (
+        HttpTransport, LogBrewClient, LogBrewLoggingHandler, Transport,
+        create_issue_attributes_from_exception,
+    )
+    from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError, SQLAlchemyError
+
+    PG_SQLSTATES = {
+        "55P03": "lock_not_available", "57014": "query_canceled", "40P01": "deadlock_detected",
+        "23505": "unique_violation", "23502": "not_null_violation", "23503": "foreign_key_violation",
+        "23514": "check_violation", "42701": "duplicate_column", "42P01": "undefined_table",
+    }
+
+    def _utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _sqlstate(exc: BaseException) -> str:
+        orig = getattr(exc, "orig", None)
+        for attr in ("pgcode", "sqlstate"):
+            code = getattr(orig, attr, None)
+            if isinstance(code, str) and code:
+                return code[:16]
+        return ""
+
+    def classify_alembic_error(exc: BaseException) -> dict[str, str]:
+        if isinstance(exc, CommandError):
+            return {"error_class": "alembic_command_error", "sqlstate": "ALEMBIC_CMD"}
+        code = _sqlstate(exc)
+        for cls, fallback, default_code in (
+            (OperationalError, "db_operational_error", "OPERATIONAL"),
+            (IntegrityError, "db_integrity_error", "INTEGRITY"),
+            (ProgrammingError, "db_programming_error", "PROGRAMMING"),
+        ):
+            if isinstance(exc, cls):
+                return {"error_class": PG_SQLSTATES.get(code, fallback), "sqlstate": code or default_code}
+        if isinstance(exc, SQLAlchemyError):
+            return {"error_class": "sqlalchemy_error", "sqlstate": code or "SQLALCHEMY"}
+        return {"error_class": type(exc).__name__, "sqlstate": "UNKNOWN"}
+
+    class AlembicTelemetry:
+        def __init__(self, *, db_name: str = "app", api_key: str | None = None,
+                     transport: Transport | None = None, automatic_delivery: bool | None = None) -> None:
+            self.db_name, self.started_at, self.applied_steps = db_name, time.monotonic(), []
+            self.client = LogBrewClient.create(
+                api_key=api_key or os.environ.get("LOGBREW_SERVER_API_KEY", ""),
+                transport=transport or HttpTransport(), automatic_delivery=automatic_delivery,
+            )
+            logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+            self.logger = logging.getLogger("alembic.observability")
+            self.logger.setLevel(logging.INFO)
+            self.logger.propagate = False
+            self.handler = LogBrewLoggingHandler(self.client, level=logging.INFO)
+            self.logger.addHandler(self.handler)
+
+        def on_version_apply(self, *, ctx: MigrationContext, step: MigrationInfo,
+                             heads: set[str], run_args: dict[str, Any]) -> None:
+            direction = "upgrade" if step.is_upgrade else "downgrade"
+            rev = step.up_revision_id or (step.up_revision_ids[0] if step.up_revision_ids else "base")
+            down = ",".join(step.down_revision_ids) if step.down_revision_ids else "base"
+            self.applied_steps.append(rev)
+            self.logger.info("alembic.revision.applied", extra={
+                "db_name": self.db_name, "direction": direction, "is_stamp": step.is_stamp,
+                "up_revision": rev, "down_revisions": down, "head_count": len(heads),
+                "step_index": len(self.applied_steps),
+            })
+            self.client.metric(f"evt_alembic_step_{uuid4().hex}", _utc_now(), {
+                "name": "alembic.migration.steps", "kind": "counter", "temporality": "delta",
+                "value": 1, "unit": "1",
+                "metadata": {"db_name": self.db_name, "direction": direction, "is_stamp": step.is_stamp},
+            })
+
+        def record_completed(self, target_revision: str) -> None:
+            ms = round((time.monotonic() - self.started_at) * 1000.0, 1)
+            self.logger.info("alembic.migration.completed", extra={
+                "db_name": self.db_name, "target_revision": target_revision,
+                "steps_applied": len(self.applied_steps), "duration_ms": ms,
+            })
+            self.client.metric(f"evt_alembic_dur_{uuid4().hex}", _utc_now(), {
+                "name": "alembic.migration.duration_ms", "kind": "gauge", "temporality": "instant",
+                "value": ms, "unit": "ms", "metadata": {"db_name": self.db_name, "outcome": "success"},
+            })
+
+        def record_failure(self, exc: BaseException, target_revision: str) -> None:
+            ms, info, now = round((time.monotonic() - self.started_at) * 1000.0, 1), classify_alembic_error(exc), _utc_now()
+            meta = {
+                "db_name": self.db_name, "target_revision": target_revision,
+                "last_applied_revision": self.applied_steps[-1] if self.applied_steps else "none",
+                "steps_applied": len(self.applied_steps), "duration_ms": ms,
+                "error_class": info["error_class"], "sqlstate": info["sqlstate"],
+            }
+            self.logger.error("alembic.migration.failed", extra=meta)
+            safe_exc = RuntimeError(f"Alembic migration failed: {info['error_class']} ({info['sqlstate']})")
+            self.client.issue(f"evt_alembic_issue_{uuid4().hex}", now, create_issue_attributes_from_exception(
+                safe_exc, title=f"Alembic migration failed: {info['error_class']}",
+                message=f"Migration to {target_revision} failed with {info['error_class']} ({info['sqlstate']})",
+                mechanism="alembic.migration", handled=False, metadata=meta,
+            ))
+            self.client.metric(f"evt_alembic_fail_dur_{uuid4().hex}", now, {
+                "name": "alembic.migration.duration_ms", "kind": "gauge", "temporality": "instant",
+                "value": ms, "unit": "ms", "metadata": {"db_name": self.db_name, "outcome": "error"},
+            })
+
+        def close(self) -> None:
+            self.logger.removeHandler(self.handler)
+            self.handler.close()
+            self.client.shutdown()
+    ```
+
+    </CodeGroup>
+
+    デプロイ対象のバージョンを `LOGBREW_RELEASE` に指定してマイグレーションを実行します:
+
+    ```bash
+    LOGBREW_RELEASE="billing-api@1.0.1" alembic upgrade head
+    ```
+
+    **チェックポイント:** `alembic upgrade head` 完了後、LogBrew に各適用リビジョンの `alembic.revision.applied` ログと `alembic.migration.steps` カウンター、さらに DSN や SQL パラメータを含まない `alembic.migration.completed` と `alembic.migration.duration_ms` が届きます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>オフラインでマスクを検証し alembic.ini を安全に設定する</h2>
+
+デプロイ前の CI で、`sqlalchemy.url` のパスワード、データマイグレーション SQL リテラル、`.params`、`.orig` 詳細文字列が `client.preview_json()` に一切含まれず、`telemetry.close()` が `RecordingTransport.always_accept()` へ正常にフラッシュされることを検証します。`alembic.ini` の `logger_sqlalchemy` は `WARN` のまま保ち、バインド値がコンソールや LogBrew ハンドラーへ出力されるのを防ぎます。
+
+<CodeGroup>
+
+```ini alembic.ini
+[alembic]
+script_location = alembic
+# Keep sqlalchemy.url blank in source control; inject DATABASE_URL in alembic/env.py.
+sqlalchemy.url =
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARNING
+handlers = console
+
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+```
+
+```python test_alembic_observability.py
+from __future__ import annotations
+import json
+from alembic.runtime.migration import MigrationContext, MigrationInfo
+from alembic.script.revision import RevisionMap
+from alembic.util.exc import CommandError
+from logbrew_sdk import RecordingTransport
+from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError, OperationalError
+from alembic_observability import AlembicTelemetry
+
+def test_alembic_hooks_redact_dsn_and_sql_pii() -> None:
+    transport = RecordingTransport.always_accept()
+    telemetry = AlembicTelemetry(
+        db_name="billing", api_key="lbw_ingest_test_placeholder",
+        transport=transport, automatic_delivery=False,
+    )
+    secret_dsn = "postgresql+psycopg://app:SYNTHETIC_DB_PASS@127.0.0.1:5432/billing"
+    secret_email, secret_token = "alice@example.com", "tok_migration_secret_99"
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        ctx = MigrationContext.configure(connection=conn, opts={"on_version_apply": telemetry.on_version_apply})
+        step = MigrationInfo(RevisionMap(lambda: []), True, False, "20260401_01", "20260315_01")
+        telemetry.on_version_apply(ctx=ctx, step=step, heads={"20260401_01"}, run_args={})
+
+    lock_orig = type("LockNotAvailable", (Exception,), {"pgcode": "55P03"})(f"lock timeout on {secret_dsn}")
+    telemetry.record_failure(OperationalError(f"UPDATE users SET email='{secret_email}'", {"token": secret_token}, lock_orig), "head")
+    uniq_orig = type("UniqueViolation", (Exception,), {"pgcode": "23505"})(f"Key (email)=({secret_email}) exists")
+    telemetry.record_failure(IntegrityError(f"INSERT INTO users VALUES ('{secret_email}')", {"email": secret_email}, uniq_orig), "head")
+    telemetry.record_failure(CommandError(f"Multiple head revisions for {secret_dsn}"), "head")
+
+    preview = telemetry.client.preview_json()
+    telemetry.close()
+    engine.dispose()
+
+    assert len(transport.sent_bodies) == 1
+    assert all(secret not in preview for secret in (secret_dsn, secret_email, secret_token))
+    batch = json.loads(preview)
+    assert {"log", "metric", "issue"} <= {e["type"] for e in batch["events"]}
+    classes = {e["attributes"].get("metadata", {}).get("error_class") for e in batch["events"] if e["type"] == "issue"}
+    assert classes == {"lock_not_available", "unique_violation", "alembic_command_error"}
+```
+
+</CodeGroup>
+
+| 対策 | 設定またはパターン | 重要な理由 |
+| --- | --- | --- |
+| DSN 除外 | `alembic.ini` の `sqlalchemy.url` は空にし、`env.py` で `os.environ["DATABASE_URL"]` を読み込みログ出力しない | DB ユーザー名とパスワードのログ・Issue・Git への漏えいを防ぎます。 |
+| SQL・バインド PII 除外 | `exc.statement`、`exc.params`、`exc.orig`、データ移行 SQL を記録せず `sqlalchemy.engine` を `WARNING` に保つ | DDL やデータ移行中に顧客メール・トークン・行データが混入するのを防ぎます。 |
+| ロガー保持 | `fileConfig()` に `disable_existing_loggers=False` を渡し、その後で `LogBrewLoggingHandler` を接続する | CLI 実行でもアプリからの実行でもロガーが無効化されません。 |
+| ロックタイムアウト診断 | `OperationalError` の `pgcode` `55P03`・`57014`・`40P01` を明示的な `error_class` に変換する | 生 SQL を出さずにロック競合やタイムアウトを構文エラーと切り分けます。 |
+| 短命ジョブの終了フラッシュ | `finally` で `LogBrewLoggingHandler` を解除・クローズし、`pool.NullPool` を破棄して `client.shutdown()` を呼ぶ | デプロイジョブ終了前に最終エラー Issue と所要時間メトリクスを確実に届けます。 |
+
+LogBrew はサーバー側でも `authorization`、`cookie`、`password`、`secret`、`api_key`、`*token` メタデータキーを自動マスクします。詳細は [安全な収集](/ja/guides/safe-capture) と [構造化ロギング](/ja/concepts/structured-logging) を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI、ライブテール、MCP で配信を検証する</h2>
+
+<Steps>
+  <Step title="logbrew doctor を実行する">
+    API 接続、認証、プロジェクト権限、取り込み準備を確認します:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **チェックポイント:** `logbrew doctor` が `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry`、`logs` の全チェック成功を返します。
+  </Step>
+
+  <Step title="Alembic のログ、メトリクス、障害 Issue を取得する">
+    適用リビジョン、エラー分類、所要時間メトリクスを検索するか、[ライブテール](/ja/guides/live-tail) でデプロイ中のマイグレーションをリアルタイム監視します:
+
+    ```bash
+    logbrew read logs --service billing-migrations --search "alembic." --since 30m --json
+    logbrew read metrics --name alembic.migration.steps --since 30m --json
+    logbrew read metrics --name alembic.migration.duration_ms --since 30m --json
+    logbrew read issues --service billing-migrations --since 30m --json
+    logbrew watch logs --severity warning,error,critical --json
+    ```
+
+    **チェックポイント:** `logbrew read logs` が `up_revision`、`down_revisions`、`direction`、`sqlstate` を含む `alembic.revision.applied`・`alembic.migration.completed`・`alembic.migration.failed` を返し、`logbrew read issues` が DSN やバインド値を含まない失敗した `alembic.migration` の Issue を一覧表示します。
+  </Step>
+
+  <Step title="ホスト型 MCP で失敗したスキーママイグレーションを調査する">
+    AI コーディングエージェントを `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーに接続し、全 40 種の MCP ツール（参照 28・更新 9・破壊的操作 3）を利用できます。初期ツール（`projects_list`、`issues_list`、`issues_investigate`）は即時利用でき、`logs_list`、`traces_list`、`metrics_list` は必要時に読み込まれます:
+
+    ```text
+    In my billing-migrations LogBrew project, list alembic.migration.failed logs and open alembic.migration issues from the last 24 hours, group by error_class, sqlstate, and last_applied_revision, and flag any lock_not_available or query_canceled failures. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープは [MCP で AI エージェントを接続](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| デプロイジョブ終了後にマイグレーションエラーが LogBrew へ届かない | 短命な `alembic upgrade head` プロセスがフラッシュ完了前に終了した。 | `finally` で `LogBrewLoggingHandler` を外して閉じ `client.shutdown()` を呼び、長時間の複数ステップ実行では `on_version_apply` 内で `client.flush()` も呼びます。 |
+| `fileConfig()` 実行後に `alembic.observability` のログが止まる | `fileConfig(config.config_file_name)` の既定値が `disable_existing_loggers=True` のため。 | `fileConfig()` に `disable_existing_loggers=False` を渡し、`fileConfig()` 完了後に `LogBrewLoggingHandler` を追加します。 |
+| `on_version_apply` コールバックで `TypeError` が発生する | Alembic は `(ctx, step, heads, run_args)` をキーワード引数のみで渡し、`MigrationInfo` は `is_downgrade` ではなく `step.is_upgrade` を持つため。 | `def on_version_apply(*, ctx, step, heads, run_args)` と定義し、`"upgrade" if step.is_upgrade else "downgrade"` で方向を判定します。 |
+| マイグレーションログに DB パスワードや顧客行が表示される | `config.get_main_option("sqlalchemy.url")`、`DATABASE_URL`、`exc.statement`、`exc.params` を出力したか `sqlalchemy.engine` を `INFO` にした。 | `sqlalchemy.engine` を `WARNING` に保ち、エラーを `error_class` と `sqlstate` に集約し、CI で `client.preview_json()` テストを実行します。 |
+| `CommandError: Multiple head revisions are present` でログ前に中断する | 未マージのブランチがあると `context.get_head_revision()` が例外を送出するため。 | `env.py` で `context.get_head_revisions()` を呼び、`alembic_command_error` を記録したうえで `alembic merge heads` で統合します。 |
+| `ALTER TABLE` が停止するか `OperationalError`（`55P03` / `57014`）になる | 並行トランザクションが PostgreSQL の `lock_timeout` や `statement_timeout` を超えてテーブルロックを保持している。 | デプロイセッションに明示的な `lock_timeout` を設定し、トランザクション外で `CREATE INDEX CONCURRENTLY` を実行し、ロック解消後に再実行します。 |
+
+関連ドキュメント: [SQLAlchemy](/ja/guides/sqlalchemy)、[Python ロギング](/ja/guides/python-logging)、[Python ログを LogBrew に送信](/ja/guides/send-python-logs)、[PostgreSQL](/ja/guides/postgresql)、[Django](/ja/guides/django)、[FastAPI](/ja/guides/fastapi)、[Flask](/ja/guides/flask)、[MySQL](/ja/guides/mysql)、[Celery](/ja/guides/celery)、[安全な収集](/ja/guides/safe-capture)、[構造化ロギング](/ja/concepts/structured-logging)、[アラート](/ja/guides/alerting)、[ライブテール](/ja/guides/live-tail)、[SDK 統合](/ja/guides/sdk-ingestion)、[セットアップ検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+logbrew.co の関連ガイド: [Python ロギングガイド](https://logbrew.co/en/guides/python-logging)、[構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>
