@@ -1,0 +1,502 @@
+---
+title: "tRPC procedure tracing, error logs, and metrics"
+sidebarTitle: "tRPC"
+description: "Trace tRPC v11 procedures with @logbrew/node, log ZodError paths without raw PII, capture 5xx issues, and verify via CLI and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+TypeScript teams use tRPC (`@trpc/server` `11.37.2`) with [Zod](/guides/zod) (`4.6.7`), [Next.js](/guides/nextjs), [Prisma](/guides/prisma), and [Drizzle ORM](/guides/drizzle) to share end-to-end typed procedures between server and client. When a batched request fails in production, raw HTTP status logs hide which procedure path failed, whether the failure came from input validation or a server timeout, and which downstream database query ran slowly. Logging `rawInput`, `getRawInput()`, `ctx.req.headers` (`authorization`, `cookie`), or raw `ZodError` input values exposes emails, passwords, and session tokens. This guide wires `initTRPC.context<TrpcContext>().create()`, `t.middleware()`, `errorFormatter`, and adapter `onError` hooks with `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`) so every tRPC procedure span, duration histogram, structured validation log, and `5xx` issue reaches LogBrew with zero raw PII.
+
+| tRPC signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Procedure spans and latency | `t.middleware()` with `runWithLogBrewTrace()`, `client.span()`, and `client.metric()` | `traces`, `metrics` | Per-procedure `trpc_path`, `trpc_type`, `trpc_status`, duration histogram, and active W3C `traceId` for child DB calls |
+| Client and validation errors | `TRPCError` code classification (`BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `TOO_MANY_REQUESTS`) with `captureLogBrewLog()` | `logs`, `metrics` | Normalized `ZodError` field paths (`email,items.*.qty`) and issue codes as `warn` logs without creating noisy `5xx` issues |
+| Unexpected server failures | `createIssueAttributesFromError()` on `INTERNAL_SERVER_ERROR` in middleware and adapter `onError` | `issues`, `logs` | Unhandled procedure exceptions and `createContext` failures deduplicated with a `WeakSet` |
+| Zero-PII verification in CI | `RecordingTransport.alwaysAccept()` and `client.previewJson()` against `fetchRequestHandler` | Local test | Proves synthetic `authorization`, `cookie`, and invalid email payloads never enter queued telemetry batches |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js 18 or newer with TypeScript, `@trpc/server` (`11.37.2`), and `zod` (`4.6.7`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or secret manager. Never commit ingest keys to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create trpc-api \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/trpc-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/trpc-api.server")"
+export LOGBREW_SERVICE_NAME="trpc-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="trpc-api@1.0.0"
+```
+
+When you call `createLogBrewNodeClient()` without explicit keys, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Instrument tRPC v11 middleware, errorFormatter, and onError</h2>
+
+Attach one shared `t.middleware()` to your base procedure before `.input()` so input validation failures (`BAD_REQUEST` wrapping `ZodError`) and resolver exceptions run inside the active `runWithLogBrewTrace()` scope. Store the resolved trace on `ctx.trace` so `errorFormatter` returns `traceId` to callers even after the middleware scope exits, and deduplicate `TRPCError` instances with a `WeakSet` so adapter `onError` only captures errors that fail before middleware runs (such as `createContext` crashes).
+
+Never log `rawInput`, `getRawInput()`, `ctx.req.headers` (`authorization`, `cookie`), or raw `ZodError` input values. Keep metadata limited to `trpc_path`, `trpc_type`, `trpc_code`, `duration_ms`, opaque `user_id`, and normalized `ZodError` field paths and codes.
+
+<Steps>
+  <Step title="Install the packages">
+    ```bash
+    npm install @trpc/server zod @logbrew/node @logbrew/sdk
+    ```
+
+    In a Bun project, install the same packages with `bun add`.
+  </Step>
+
+  <Step title="Add LogBrew middleware, errorFormatter, and adapter handlers">
+    Save `src/trpc.ts` for your shared router primitives, then connect `fetchRequestHandler` in Next.js App Router (`app/api/trpc/[trpc]/route.ts`) or `createHTTPHandler` in a standalone Node.js server (`src/server.ts`).
+
+    <CodeGroup>
+
+    ```ts src/trpc.ts
+    import {
+      captureLogBrewLog,
+      createLogBrewNodeClient,
+      createLogBrewTraceContext,
+      getActiveLogBrewTrace,
+      runWithLogBrewTrace,
+      type LogBrewTraceContext
+    } from "@logbrew/node";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import { initTRPC, TRPCError } from "@trpc/server";
+    import { ZodError } from "zod";
+
+    export type TrpcContext = {
+      trace: LogBrewTraceContext;
+      userId?: string;
+    };
+
+    const EXPECTED_CLIENT_CODES = new Set([
+      "BAD_REQUEST",
+      "UNAUTHORIZED",
+      "FORBIDDEN",
+      "NOT_FOUND",
+      "METHOD_NOT_SUPPORTED",
+      "CONFLICT",
+      "PRECONDITION_FAILED",
+      "PAYLOAD_TOO_LARGE",
+      "UNPROCESSABLE_CONTENT",
+      "TOO_MANY_REQUESTS",
+      "CLIENT_CLOSED_REQUEST"
+    ]);
+
+    const reportedErrors = new WeakSet<Error>();
+
+    function normalizeZodPath(path: readonly PropertyKey[]): string {
+      return path.length === 0
+        ? "root"
+        : path.map((segment) => (typeof segment === "number" ? "*" : String(segment))).join(".");
+    }
+
+    function summarizeZodError(error: ZodError) {
+      const paths = [...new Set(error.issues.map((issue) => normalizeZodPath(issue.path)))].slice(0, 5);
+      const codes = [...new Set(error.issues.map((issue) => issue.code))].slice(0, 5);
+      return {
+        issueCount: error.issues.length,
+        firstPath: paths[0] ?? "root",
+        paths: paths.join(","),
+        codes: codes.join(",")
+      };
+    }
+
+    export function recordTrpcFailure(
+      client: LogBrewClient,
+      opts: {
+        error: TRPCError;
+        path: string;
+        type: string;
+        durationMs?: number;
+        trace?: LogBrewTraceContext;
+        userId?: string;
+        mechanism: string;
+      }
+    ): void {
+      if (reportedErrors.has(opts.error)) return;
+      reportedErrors.add(opts.error);
+
+      const trace = opts.trace ?? getActiveLogBrewTrace();
+      const isExpectedClient = EXPECTED_CLIENT_CODES.has(opts.error.code);
+      const zodSummary = opts.error.cause instanceof ZodError ? summarizeZodError(opts.error.cause) : null;
+
+      const metadata: Record<string, string | number | boolean | null> = {
+        trpc_path: opts.path,
+        trpc_type: opts.type,
+        trpc_code: opts.error.code,
+        ...(opts.durationMs !== undefined ? { duration_ms: opts.durationMs } : {}),
+        ...(opts.userId ? { user_id: opts.userId } : {}),
+        ...(zodSummary
+          ? {
+              zod_issue_count: zodSummary.issueCount,
+              zod_first_path: zodSummary.firstPath,
+              zod_paths: zodSummary.paths,
+              zod_codes: zodSummary.codes
+            }
+          : {})
+      };
+
+      const logRecord = {
+        message: zodSummary ? "trpc.validation.failed" : "trpc.procedure.failed",
+        level: (isExpectedClient ? "warn" : "error") as "warn" | "error",
+        logger: "trpc",
+        metadata
+      };
+      if (trace) {
+        runWithLogBrewTrace(trace, () => captureLogBrewLog(client, logRecord));
+      } else {
+        captureLogBrewLog(client, logRecord);
+      }
+
+      client.metric({
+        name: "trpc.procedure.errors",
+        kind: "counter",
+        value: 1,
+        unit: "1",
+        temporality: "delta",
+        metadata: { trpc_path: opts.path, trpc_type: opts.type, trpc_code: opts.error.code }
+      });
+
+      if (isExpectedClient) return;
+
+      const rootError = opts.error.cause instanceof Error ? opts.error.cause : opts.error;
+      client.issue(
+        createIssueAttributesFromError(rootError, {
+          title: `tRPC ${opts.path} failed (${opts.error.code})`,
+          mechanism: opts.mechanism,
+          handled: true,
+          trace: trace ?? null,
+          metadata
+        })
+      );
+    }
+
+    export function createTrpcServer(client: LogBrewClient = createLogBrewNodeClient()) {
+      const t = initTRPC.context<TrpcContext>().create({
+        errorFormatter({ shape, error, ctx }) {
+          const traceId = ctx?.trace.traceId ?? getActiveLogBrewTrace()?.traceId ?? null;
+          const zodSummary = error.cause instanceof ZodError ? summarizeZodError(error.cause) : null;
+          return {
+            ...shape,
+            data: {
+              ...shape.data,
+              traceId,
+              validation: zodSummary
+                ? { issueCount: zodSummary.issueCount, paths: zodSummary.paths.split(",") }
+                : null
+            }
+          };
+        }
+      });
+
+      const logbrewMiddleware = t.middleware(async ({ path, type, next, ctx }) => {
+        const trace = ctx.trace ?? getActiveLogBrewTrace() ?? createLogBrewTraceContext();
+        return runWithLogBrewTrace(trace, async () => {
+          const startedAt = performance.now();
+          // Never log rawInput, getRawInput(), or authorization/cookie headers.
+          const result = await next({ ctx });
+          const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+          if (!result.ok) {
+            recordTrpcFailure(client, {
+              error: result.error,
+              path,
+              type,
+              durationMs,
+              trace,
+              userId: ctx.userId,
+              mechanism: "trpc.middleware"
+            });
+          }
+
+          client.span({
+            name: `trpc.${type} ${path}`,
+            traceId: trace.traceId,
+            spanId: trace.spanId,
+            ...(trace.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
+            status: result.ok ? "ok" : "error",
+            durationMs,
+            metadata: {
+              framework: "trpc",
+              trpc_path: path,
+              trpc_type: type,
+              trpc_status: result.ok ? "ok" : result.error.code
+            }
+          });
+
+          client.metric({
+            name: "trpc.procedure.duration",
+            kind: "histogram",
+            value: durationMs,
+            unit: "ms",
+            temporality: "delta",
+            metadata: {
+              trpc_path: path,
+              trpc_type: type,
+              trpc_status: result.ok ? "ok" : result.error.code
+            }
+          });
+
+          return result;
+        });
+      });
+
+      return {
+        router: t.router,
+        publicProcedure: t.procedure.use(logbrewMiddleware),
+        onError: (opts: {
+          error: TRPCError;
+          path: string | undefined;
+          type: string;
+          ctx: TrpcContext | undefined;
+        }) => {
+          recordTrpcFailure(client, {
+            error: opts.error,
+            path: opts.path ?? "unknown",
+            type: opts.type,
+            trace: opts.ctx?.trace ?? getActiveLogBrewTrace(),
+            userId: opts.ctx?.userId,
+            mechanism: "trpc.on_error"
+          });
+        }
+      };
+    }
+    ```
+
+    ```ts app/api/trpc/[trpc]/route.ts
+    import { createLogBrewTraceContext, getActiveLogBrewTrace } from "@logbrew/node";
+    import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+    import { appRouter, onTrpcError } from "@/server/router";
+
+    const handler = (req: Request) =>
+      fetchRequestHandler({
+        endpoint: "/api/trpc",
+        req,
+        router: appRouter,
+        createContext: ({ req: incoming }) => ({
+          // Read only traceparent; never copy authorization or cookie headers into telemetry.
+          trace:
+            getActiveLogBrewTrace() ??
+            createLogBrewTraceContext(incoming.headers.get("traceparent") ?? undefined)
+        }),
+        onError: onTrpcError
+      });
+
+    export { handler as GET, handler as POST };
+    ```
+
+    ```ts src/server.ts
+    import { createServer } from "node:http";
+    import {
+      createLogBrewNodeClient,
+      createLogBrewTraceContext,
+      getActiveLogBrewTrace
+    } from "@logbrew/node";
+    import { createHTTPHandler } from "@trpc/server/adapters/standalone";
+    import { createAppRouter } from "./router";
+
+    const logbrew = createLogBrewNodeClient();
+    const { appRouter, onTrpcError } = createAppRouter(logbrew);
+
+    const handler = createHTTPHandler({
+      router: appRouter,
+      createContext: ({ req }) => ({
+        trace:
+          getActiveLogBrewTrace() ??
+          createLogBrewTraceContext(
+            typeof req.headers.traceparent === "string" ? req.headers.traceparent : undefined
+          )
+      }),
+      onError: onTrpcError
+    });
+
+    const server = createServer(handler);
+    server.listen(3000);
+
+    process.once("SIGTERM", () => {
+      server.close(async () => {
+        await logbrew.shutdown();
+        process.exit(0);
+      });
+    });
+    ```
+
+    </CodeGroup>
+
+    **Checkpoint:** call one valid query, one invalid Zod mutation, and one throwing mutation against `/api/trpc`. Each request emits 1 `trpc.<type> <path>` span and 1 `trpc.procedure.duration` histogram, invalid input logs `trpc.validation.failed` at `warn`, and `INTERNAL_SERVER_ERROR` creates 1 grouped issue linked to the same `traceId`.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify zero-PII capture offline</h2>
+
+Run an offline test in CI with `RecordingTransport.alwaysAccept()`, `createLogBrewNodeClient({ automaticDelivery: false })`, and `client.previewJson()` to prove that synthetic `authorization` headers, `cookie` headers, and invalid email payloads never enter serialized batches while `5xx` errors emit 1 issue without duplicates.
+
+```ts tests/trpc-redaction.test.ts
+import { describe, expect, it } from "bun:test";
+import { createLogBrewNodeClient, createLogBrewTraceContext, getActiveLogBrewTrace } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import { TRPCError } from "@trpc/server";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { z } from "zod";
+import { createTrpcServer } from "../src/trpc";
+
+describe("tRPC LogBrew observability redaction", () => {
+  it("captures spans, metrics, validation logs, and 5xx issues with zero PII", async () => {
+    const transport = RecordingTransport.alwaysAccept();
+    const client = createLogBrewNodeClient({
+      serverApiKey: "lbw_ingest_example",
+      transport,
+      automaticDelivery: false
+    });
+    const { router, publicProcedure, onError } = createTrpcServer(client);
+
+    const appRouter = router({
+      orders: router({
+        create: publicProcedure
+          .input(z.object({ email: z.email(), items: z.array(z.object({ qty: z.number().int().positive() })).min(1) }))
+          .mutation(({ input }) => ({ ok: true, count: input.items.length })),
+        secret: publicProcedure.query(() => {
+          throw new TRPCError({ code: "UNAUTHORIZED", message: "missing session" });
+        }),
+        charge: publicProcedure.mutation(() => {
+          throw new Error("payment gateway timeout");
+        })
+      })
+    });
+
+    const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const send = (path: string, method: "GET" | "POST", body?: unknown) =>
+      fetchRequestHandler({
+        endpoint: "/api/trpc",
+        req: new Request(`http://127.0.0.1:3000/api/trpc/${path}`, {
+          method,
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer SYNTHETIC_BEARER_TOKEN",
+            cookie: "session=SYNTHETIC_COOKIE_VAL",
+            traceparent: `00-${traceId}-00f067aa0ba902b7-01`
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+        }),
+        router: appRouter,
+        createContext: ({ req }) => ({
+          trace: getActiveLogBrewTrace() ?? createLogBrewTraceContext(req.headers.get("traceparent") ?? undefined),
+          userId: "usr_42"
+        }),
+        onError
+      });
+
+    await send("orders.create", "POST", { email: "SYNTHETIC_INVALID_EMAIL", items: [{ qty: -2 }] });
+    await send("orders.secret", "GET");
+    await send("orders.charge", "POST", {});
+
+    const preview = client.previewJson();
+    for (const secret of ["SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_COOKIE_VAL", "SYNTHETIC_INVALID_EMAIL"]) {
+      expect(preview).not.toContain(secret);
+    }
+
+    const batch = JSON.parse(preview) as { events: Array<{ type: string; attributes: Record<string, unknown> }> };
+    expect(batch.events.filter((event) => event.type === "issue")).toHaveLength(1);
+    expect(batch.events.some((event) => event.type === "log" && event.attributes.message === "trpc.validation.failed")).toBe(true);
+
+    const shutdown = await client.shutdown();
+    expect(shutdown.statusCode).toBe(202);
+    expect(transport.sentBodies.length).toBeGreaterThan(0);
+  });
+});
+```
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Zero raw input capture | Never call `getRawInput()` or read `rawInput` inside logging middleware | Keeps request passwords, emails, and form payloads out of logs and issue metadata. |
+| Header allowlist | Read only `traceparent` in `createContext`; skip `authorization` and `cookie` | Propagates W3C trace IDs across services without exposing bearer tokens or session cookies. |
+| Normalized Zod paths | Replace numeric array segments with `*` and cap paths and codes at 5 | Groups schema drift by `items.*.qty` instead of exploding cardinality or dumping user input. |
+| Expected vs fatal split | Log `4xx` codes (`BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `TOO_MANY_REQUESTS`) as `warn`; issue only `5xx` | Stops auth denials and client typos from drowning real server incidents in grouped issues. |
+| Offline batch check | Assert `client.previewJson()` and `RecordingTransport.alwaysAccept()` in CI | Catches accidental PII logging before a router change reaches production. |
+
+LogBrew also redacts `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` metadata keys server-side. See [Log redaction](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm API reachability, project authentication, ingest key validity, and telemetry flow:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read tRPC logs, metrics, traces, and issues">
+    Inspect validation warnings, procedure latency histograms, linked traces, and `5xx` issues, or stream errors in real time with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service trpc-api --search "trpc." --since 15m --json
+    logbrew read metrics --name trpc.procedure.duration --since 15m --json
+    logbrew read traces --service trpc-api --since 15m --json
+    logbrew read issues --service trpc-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns `trpc.validation.failed` and `trpc.procedure.failed` with `trpc_path`, `trpc_type`, `trpc_code`, and `zod_paths`, `logbrew read metrics` returns `trpc.procedure.duration` histograms, and `logbrew read traces` links `trpc.mutation` spans with downstream Prisma or Drizzle spans.
+  </Step>
+
+  <Step title="Triage failing procedures with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and `issues_investigate`) load immediately, while `logs_list`, `traces_list`, and `metrics_list` load on demand:
+
+    ```text
+    In my trpc-api LogBrew project, group trpc.validation.failed and trpc.procedure.failed logs from the last 24 hours by trpc_path, trpc_code, and zod_first_path, compare latency spikes in trpc.procedure.duration against recent releases, and inspect any INTERNAL_SERVER_ERROR issues with their linked traces. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `errorFormatter` returns `traceId: null` | Middleware started the trace inside `runWithLogBrewTrace()`, which exited before `errorFormatter` ran. | Create `ctx.trace` in `createContext` and read `ctx?.trace.traceId ?? getActiveLogBrewTrace()?.traceId` inside `errorFormatter`. |
+| Emails, cookies, or bearer tokens appear in logs | Middleware logged `rawInput`, `getRawInput()`, `ctx.req.headers`, or raw `ZodError` input values. | Log only `trpc_path`, `trpc_type`, `trpc_code`, and normalized `issue.path` and `issue.code`, then verify with `client.previewJson()`. |
+| `UNAUTHORIZED` or `TOO_MANY_REQUESTS` floods grouped issues | Error handler sent every `TRPCError` to `client.issue()` regardless of code. | Keep expected `4xx` codes in `EXPECTED_CLIENT_CODES` as `warn` logs and counters, and send only `5xx` failures to `client.issue()`. |
+| Every `INTERNAL_SERVER_ERROR` creates 2 issues | Both `t.middleware()` and adapter `onError` reported the same `TRPCError` instance. | Track reported `TRPCError` objects in a `WeakSet<Error>` inside `recordTrpcFailure()` so each error reports once. |
+| Prisma or Drizzle spans do not link to tRPC traces | Database queries ran outside `runWithLogBrewTrace()` or the base procedure skipped `logbrewMiddleware`. | Attach `logbrewMiddleware` to `publicProcedure` before `.input()` so every resolver and child query inherits `ctx.trace`. |
+| Trailing spans and metrics drop on deploy | Standalone Node.js exited on `SIGTERM` before the buffered `@logbrew/node` queue flushed. | Close the HTTP server and await `logbrew.shutdown()` inside a `SIGTERM` handler before calling `process.exit(0)`. |
+
+Related docs: [Zod](/guides/zod), [Next.js logging](/guides/nextjs), [Prisma](/guides/prisma), [Drizzle ORM](/guides/drizzle), [Node.js logging](/guides/node-logging), [Better Auth](/guides/better-auth), [Hono](/guides/hono), [Fastify](/guides/fastify), [NestJS](/guides/nestjs), [Kysely](/guides/kysely), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Live tail](/guides/live-tail), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Trace ID propagation guide](https://logbrew.co/en/guides/trace-id), [Log management in LogBrew](https://logbrew.co/en/logs), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
