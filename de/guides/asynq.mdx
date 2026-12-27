@@ -1,0 +1,594 @@
+---
+title: "Go Asynq Worker: Logs, Traces und Fehler"
+sidebarTitle: "Go Asynq"
+description: "Go Asynq 0.26 Redis-Worker mit logbrew v0.2.7 beobachten. W3C-Traces, asynq.task.duration_ms-Metriken, Retries vs. finale Fehler und Shutdown-Flush."
+---
+
+<section>
+
+LogBrew ist eine Observability-Plattform für Entwickler und Coding-Agents mit einem großzügigen kostenlosen Tarif ohne Kreditkarte.
+
+Ein Go-[Asynq](https://github.com/hibiken/asynq)-Worker (`v0.26.0`) verarbeitet verteilte Hintergrundaufgaben über [Redis](/de/guides/redis). Ohne dedizierte Middleware und Fehler-Hooks verlieren eingereihte Aufgaben den W3C-`traceparent` des Aufrufers, vorübergehende Wiederholungen erzeugen Rauschen noch vor Ablauf des Backoffs, abgefangene Panics schreiben Rohwerte in Worker-Logs und Container-Neustarts verwerfen gepufferte Batches. Verbinden Sie `ServeMux.Use` (`asynq.MiddlewareFunc`) und `asynq.ErrorHandlerFunc` mit `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`), um `traceparent` in einer typisierten Umschlag-Nutzlast ohne Protokollierung von Geschäftsdaten weiterzugeben, niedrig-kardinale `asynq.task.duration_ms`-Histogramme zu senden, wiederholbare Fehler als `warning`-Logs mit `0` Issues zu erfassen, bei erschöpften Retries, `asynq.SkipRetry` oder Panics genau `1` gruppiertes `asynq.task`-Issue zu öffnen, `log/slog` anzubinden und bei `SIGTERM` sauber zu leeren.
+
+| Asynq-Signal | Empfohlenes Muster | Ziel | Was es erkennt |
+| --- | --- | --- | --- |
+| Producer- und Worker-Trace | `TaskEnvelope[T]` mit `traceparent`; `ServeMux.Use` bindet `ContextWithLogBrewTrace` | Traces, Logs | Producer-`traceId` über alle Retries, `asynq.process`-Spans und korrelierte `slog`-Ausgaben |
+| Versuchsdauer-Metriken | `asynq.task.duration_ms`-Histogramm nur mit `taskType`, `queue` und `status` | Metriken | Warteschlangen- und Handler-Latenz ohne Kardinalitätsspitzen durch `taskId` oder Nutzlast |
+| Wiederholbare vs. finale Fehler | `asynq.ErrorHandlerFunc` prüft `GetRetryCount`, `GetMaxRetry`, `asynq.SkipRetry` und `asynq.RevokeTask` | Logs, Issues | `warning`-Log (`asynq.task.retrying`) mit `0` Issues bei Retries; `error`-Log plus `1` gruppiertes `asynq.task`-Issue bei finalem Fehlschlag |
+| Worker-Panic-Recovery | `defer recover()` in `ServeMux.Use` gibt `ErrTaskPanicked` mit `asynq.SkipRetry` zurück | Traces, Logs, Issues | `1` `asynq.task`-Panic-Issue mit Stackframes, ohne geleakte Panic-Werte und ohne doppelte Fehler-Handler-Issues |
+| PII- und Nutzlastbereinigung | `DecodeTaskData[T]`, `SanitizeText` und niemals `task.Payload()` loggen | Logs, Issues | Blockiert Kunden-E-Mails, `Authorization`, `Bearer`, `api_key`, Passwörter, Secrets und `redis://`-URLs |
+| Kontrollierter Shutdown-Drain | `signal.NotifyContext`, `srv.Shutdown()`, `asynqClient.Close()` und `obs.Close(ctx)` | Logs, Traces, Metriken, Issues | Beendet laufende Handler und überträgt letzte Telemetrie-Batches vor dem Container-Stopp |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Bevor Sie beginnen</h2>
+
+Verwenden Sie Go `1.26.0` oder neuer, `github.com/hibiken/asynq` (`v0.26.0`) und `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`). Erstellen Sie mit der [LogBrew CLI](/de/guides/cli) ein Projekt und einen `server`-Ingest-Schlüssel. Die Schlüsseltypen stehen unter [Projektschlüsselarten](/de/guides/verify-setup#project-key-kinds). Speichern Sie `LOGBREW_SERVER_API_KEY` und `ASYNQ_REDIS_ADDR` in Ihrem Secret-Manager oder in einer nur für den Eigentümer lesbaren `0600`-Datei außerhalb der Versionskontrolle.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker \
+  --kind server \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" \
+  --json
+go mod init example.com/asynq-worker
+go get github.com/hibiken/asynq@v0.26.0 github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_ENVIRONMENT="production"
+export ASYNQ_REDIS_ADDR="127.0.0.1:6379"
+```
+
+Wenn `logbrew.Config.APIKey` leer bleibt, liest `logbrew.NewAutomaticClient` automatisch `LOGBREW_SERVER_API_KEY`. Falls Sie reine Header-Trace-Weitergabe und `messaging.process.duration`-Metriken ohne eigenen Error-Handler oder Payload-Umschlag bevorzugen, bietet LogBrew außerdem `github.com/LogBrewCo/sdk/go/logbrew/asynq` (`v0.2.3`) mit `logbrewasynq.EnqueueContext` und `logbrewasynq.NewMiddleware`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Asynq-Middleware, ErrorHandlerFunc und Shutdown einrichten</h2>
+
+Speichern Sie `go.mod`, `observability.go` und `main.go` und starten Sie den Worker anschließend mit `go run .`.
+
+- **W3C-`traceparent` im typisierten Umschlag:** `NewTracedTask[T]` kapselt Geschäftsdaten in `TaskEnvelope[T]` zusammen mit dem `traceparent` aus dem aktiven Producer-Kontext (etwa aus einer [Go](/de/guides/go)-, [Gin](/de/guides/gin)- oder [Chi](/de/guides/chi)-Anfrage). `ServeMux.Use` liest nur `traceparent` aus dem Umschlag (mit Fallback auf `task.Headers()["traceparent"]`) und protokolliert niemals `Data` oder rohe `task.Payload()`-Bytes.
+- **Aufgabenmetadaten aus dem Asynq-Kontext:** Sowohl `Middleware` als auch `ErrorHandler` lesen `asynq.GetTaskID(ctx)`, `asynq.GetQueueName(ctx)`, `asynq.GetRetryCount(ctx)` und `asynq.GetMaxRetry(ctx)`, sodass jeder Span, jedes Log und jedes Issue den Warteschlangen- und Versuchszustand enthält.
+- **Retries vs. finale Fehlschläge:** Asynq ruft `Config.ErrorHandler` mit dem äußeren Aufgabenkontext auf (nicht mit dem Kindkontext aus `ServeMux.Use`). Deshalb extrahiert `ErrorHandler` den `traceparent` erneut aus dem Umschlag, um die `traceId` zu behalten. Solange `retry < maxRetry` gilt und der Fehler weder `asynq.SkipRetry` noch `asynq.RevokeTask` ist, wird ein `warning`-Log (`asynq.task.retrying`) mit `0` Issues geschrieben. Bei erschöpften Retries oder `asynq.SkipRetry` folgen ein `error`-Log (`asynq.task.failed`) und `1` gruppiertes `asynq.task`-Issue mit `SanitizeText(err.Error())`.
+- **Panic-Recovery ohne Datenlecks:** Das Abfangen von Panics in `ServeMux.Use` erzeugt per `logbrew.IssueAttributesFromPanic` genau `1` `asynq.task`-Issue mit Stackframes ohne geleakte Panic-Werte, vermerkt `status: "panic"` auf `asynq.task.duration_ms` und gibt `ErrTaskPanicked` mit `asynq.SkipRetry` zurück. So protokolliert Asynq keine rohen Panic-Werte und wiederholt keinen defekten Handler, während `ErrorHandler` doppelte Issues verhindert.
+- **Angebundenes `slog` und Shutdown-Reihenfolge:** `logbrew.NewSlogHandler` ergänzt `traceId` und `spanId` in JSON-Logs und speichert vorherige Schritte für Issues. Rufen Sie bei `SIGINT` oder `SIGTERM` zuerst `srv.Shutdown()` zum Abschließen laufender Aufgaben auf, danach `asynqClient.Close()` und zuletzt `obs.Close(shutdownCtx)` (`client.Shutdown(nil)`), um letzte Batches zu senden.
+
+<CodeGroup>
+
+```go go.mod
+module example.com/asynq-worker
+
+go 1.26.0
+
+require (
+	github.com/LogBrewCo/sdk/go/logbrew v0.2.7
+	github.com/hibiken/asynq v0.26.0
+)
+```
+
+```go observability.go
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/hibiken/asynq"
+)
+
+const asynqVersion = "0.26.0"
+
+// ErrTaskPanicked marks a panic recovered by the LogBrew Asynq middleware so
+// ErrorHandler does not emit a duplicate issue.
+var ErrTaskPanicked = errors.New("asynq task panicked")
+
+var (
+	secretPattern = regexp.MustCompile(`(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|redis://\S+|rediss://\S+)`)
+	emailPattern  = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+)
+
+// TaskEnvelope wraps typed job data alongside W3C traceparent propagation.
+type TaskEnvelope[T any] struct {
+	Traceparent string `json:"traceparent,omitempty"`
+	Data        T      `json:"data"`
+}
+
+type traceHeaderEnvelope struct {
+	Traceparent string `json:"traceparent"`
+}
+
+// SanitizeText scrubs credentials, broker URLs, and emails before logging or
+// attaching an error summary to an issue.
+func SanitizeText(raw string) string {
+	line := strings.TrimSpace(strings.Split(raw, "\n")[0])
+	if line == "" {
+		return ""
+	}
+	if secretPattern.MatchString(line) {
+		return "[redacted]"
+	}
+	cleaned := emailPattern.ReplaceAllString(line, "[redacted-email]")
+	if len(cleaned) > 200 {
+		return cleaned[:200]
+	}
+	return cleaned
+}
+
+// NewTracedTask marshals a typed payload with the active W3C traceparent.
+func NewTracedTask[T any](ctx context.Context, taskType string, data T, opts ...asynq.Option) (*asynq.Task, error) {
+	trace, ok := logbrew.LogBrewTraceFromContext(ctx)
+	if !ok {
+		var err error
+		trace, err = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	flags := trace.TraceFlags
+	if flags == "" {
+		flags = "00"
+	}
+	tp := fmt.Sprintf("00-%s-%s-%s", trace.TraceID, trace.SpanID, flags)
+	raw, err := json.Marshal(TaskEnvelope[T]{
+		Traceparent: tp,
+		Data:        data,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return asynq.NewTask(taskType, raw, opts...), nil
+}
+
+// DecodeTaskData decodes the typed business payload without logging raw bytes.
+func DecodeTaskData[T any](task *asynq.Task) (T, error) {
+	var env TaskEnvelope[T]
+	if err := json.Unmarshal(task.Payload(), &env); err != nil {
+		var zero T
+		return zero, err
+	}
+	return env.Data, nil
+}
+
+func extractTraceparent(task *asynq.Task) string {
+	if task == nil {
+		return ""
+	}
+	var env traceHeaderEnvelope
+	if err := json.Unmarshal(task.Payload(), &env); err == nil && strings.TrimSpace(env.Traceparent) != "" {
+		return strings.TrimSpace(env.Traceparent)
+	}
+	for k, v := range task.Headers() {
+		if strings.EqualFold(k, "traceparent") && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func traceFromTask(task *asynq.Task) logbrew.TraceContext {
+	tp := extractTraceparent(task)
+	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{Traceparent: tp})
+	if err == nil {
+		return trace
+	}
+	trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+	return trace
+}
+
+func eventID(prefix string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+func utcNow() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+func queueName(ctx context.Context) string {
+	if q, ok := asynq.GetQueueName(ctx); ok && strings.TrimSpace(q) != "" {
+		return q
+	}
+	return "default"
+}
+
+// IsTerminalFailure reports whether Asynq will stop retrying this task.
+func IsTerminalFailure(ctx context.Context, err error) bool {
+	if errors.Is(err, asynq.SkipRetry) || errors.Is(err, asynq.RevokeTask) {
+		return true
+	}
+	retry, retryOK := asynq.GetRetryCount(ctx)
+	maxRetry, maxOK := asynq.GetMaxRetry(ctx)
+	return retryOK && maxOK && retry >= maxRetry
+}
+
+// Observability owns the LogBrew client and bridged slog.Logger for Asynq.
+type Observability struct {
+	Client *logbrew.Client
+	Logger *slog.Logger
+}
+
+// NewObservability initializes an automatic LogBrew client and slog bridge.
+func NewObservability(service, version, environment, endpoint, apiKey string) (*Observability, error) {
+	if environment == "" {
+		environment = "production"
+	}
+	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{
+		Endpoint: endpoint,
+		Timeout:  5 * time.Second,
+	})
+	if err != nil {
+		return nil, err
+	}
+	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+		APIKey: apiKey,
+		Context: &logbrew.TelemetryContext{
+			SchemaVersion: 1,
+			Resource: &logbrew.TelemetryResource{
+				Service:    &logbrew.TelemetryNamedVersion{Name: service, Version: version},
+				Framework:  &logbrew.TelemetryNamedVersion{Name: "asynq", Version: asynqVersion},
+				Deployment: &logbrew.TelemetryDeployment{Environment: environment, Release: service + "@" + version},
+			},
+		},
+	}, logbrew.AutomaticDeliveryConfig{
+		Transport: transport,
+	})
+	if err != nil {
+		return nil, err
+	}
+	slogHandler, err := logbrew.NewSlogHandler(logbrew.SlogHandlerConfig{
+		Client:  client,
+		Wrapped: slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}),
+		Logger:  service,
+		Metadata: map[string]any{
+			"framework": "asynq",
+		},
+	})
+	if err != nil {
+		_, _ = client.Shutdown(nil)
+		return nil, err
+	}
+	return &Observability{
+		Client: client,
+		Logger: slog.New(slogHandler),
+	}, nil
+}
+
+// Close flushes queued telemetry and shuts down the LogBrew client within ctx.
+func (o *Observability) Close(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := o.Client.Shutdown(nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Middleware returns an asynq.MiddlewareFunc for ServeMux.Use that continues
+// W3C traces, measures asynq.task.duration_ms, and recovers handler panics.
+func (o *Observability) Middleware() asynq.MiddlewareFunc {
+	return func(next asynq.Handler) asynq.Handler {
+		return asynq.HandlerFunc(func(ctx context.Context, task *asynq.Task) (err error) {
+			trace := traceFromTask(task)
+			ctx = logbrew.ContextWithLogBrewScope(ctx)
+			ctx = logbrew.ContextWithLogBrewTrace(ctx, trace)
+
+			taskID, _ := asynq.GetTaskID(ctx)
+			queue := queueName(ctx)
+			retry, _ := asynq.GetRetryCount(ctx)
+			maxRetry, _ := asynq.GetMaxRetry(ctx)
+			taskType := task.Type()
+			start := time.Now()
+
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					durationMs := float64(time.Since(start).Microseconds()) / 1000.0
+					now := utcNow()
+					meta := map[string]any{
+						"framework": "asynq",
+						"taskType":  taskType,
+						"queue":     queue,
+						"taskId":    taskID,
+						"retry":     retry,
+						"maxRetry":  maxRetry,
+						"terminal":  true,
+						"panic":     true,
+					}
+					if span, spanErr := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+						Trace:      trace,
+						Name:       "asynq.process " + taskType,
+						Status:     "error",
+						DurationMs: &durationMs,
+						Metadata:   meta,
+					}); spanErr == nil {
+						_ = o.Client.Span(eventID("asynq_span"), now, span)
+					}
+					_ = o.Client.MetricContext(ctx, eventID("asynq_dur"), now, logbrew.MetricAttributes{
+						Name:        "asynq.task.duration_ms",
+						Description: "Duration of one Asynq task attempt.",
+						Kind:        "histogram",
+						Value:       durationMs,
+						Unit:        "ms",
+						Temporality: "delta",
+						Metadata: map[string]any{
+							"taskType": taskType,
+							"queue":    queue,
+							"status":   "panic",
+						},
+					})
+					_ = o.Client.LogContext(ctx, eventID("asynq_panic"), now, logbrew.LogAttributes{
+						Message:  "asynq.task.panicked",
+						Level:    "error",
+						Logger:   "asynq.middleware",
+						Metadata: meta,
+					})
+					if attrs, issueErr := logbrew.IssueAttributesFromPanic(
+						recovered,
+						"Asynq task panicked: "+taskType,
+						"asynq.task",
+						false,
+						logbrew.CaptureIssueStackFrames(),
+					); issueErr == nil {
+						attrs.Metadata = meta
+						_ = o.Client.IssueContext(ctx, eventID("asynq_iss"), now, attrs)
+					}
+					err = fmt.Errorf("%w: %w", ErrTaskPanicked, asynq.SkipRetry)
+				}
+			}()
+
+			err = next.ProcessTask(ctx, task)
+
+			durationMs := float64(time.Since(start).Microseconds()) / 1000.0
+			now := utcNow()
+			spanStatus, metricStatus := "ok", "ok"
+			if err != nil {
+				spanStatus = "error"
+				if IsTerminalFailure(ctx, err) {
+					metricStatus = "error"
+				} else {
+					metricStatus = "retry"
+				}
+			}
+			spanMeta := map[string]any{
+				"framework": "asynq",
+				"taskType":  taskType,
+				"queue":     queue,
+				"taskId":    taskID,
+				"retry":     retry,
+				"maxRetry":  maxRetry,
+			}
+			if span, spanErr := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+				Trace:      trace,
+				Name:       "asynq.process " + taskType,
+				Status:     spanStatus,
+				DurationMs: &durationMs,
+				Metadata:   spanMeta,
+			}); spanErr == nil {
+				_ = o.Client.Span(eventID("asynq_span"), now, span)
+			}
+			_ = o.Client.MetricContext(ctx, eventID("asynq_dur"), now, logbrew.MetricAttributes{
+				Name:        "asynq.task.duration_ms",
+				Description: "Duration of one Asynq task attempt.",
+				Kind:        "histogram",
+				Value:       durationMs,
+				Unit:        "ms",
+				Temporality: "delta",
+				Metadata: map[string]any{
+					"taskType": taskType,
+					"queue":    queue,
+					"status":   metricStatus,
+				},
+			})
+			return err
+		})
+	}
+}
+
+// ErrorHandler separates retriable failures (warning log, 0 issues) from
+// exhausted retries or asynq.SkipRetry failures (1 grouped asynq.task issue).
+func (o *Observability) ErrorHandler() asynq.ErrorHandlerFunc {
+	return func(ctx context.Context, task *asynq.Task, err error) {
+		if err == nil || errors.Is(err, ErrTaskPanicked) {
+			return
+		}
+		trace := traceFromTask(task)
+		ctx = logbrew.ContextWithLogBrewTrace(ctx, trace)
+
+		taskID, _ := asynq.GetTaskID(ctx)
+		queue := queueName(ctx)
+		retry, _ := asynq.GetRetryCount(ctx)
+		maxRetry, _ := asynq.GetMaxRetry(ctx)
+		taskType := task.Type()
+		terminal := IsTerminalFailure(ctx, err)
+		summary := SanitizeText(err.Error())
+		if summary == "" {
+			summary = "[redacted]"
+		}
+		now := utcNow()
+		meta := map[string]any{
+			"framework":    "asynq",
+			"taskType":     taskType,
+			"queue":        queue,
+			"taskId":       taskID,
+			"retry":        retry,
+			"maxRetry":     maxRetry,
+			"skipRetry":    errors.Is(err, asynq.SkipRetry),
+			"terminal":     terminal,
+			"errorSummary": summary,
+		}
+
+		if !terminal {
+			_ = o.Client.LogContext(ctx, eventID("asynq_retry"), now, logbrew.LogAttributes{
+				Message:  "asynq.task.retrying",
+				Level:    "warning",
+				Logger:   "asynq.error_handler",
+				Metadata: meta,
+			})
+			return
+		}
+
+		_ = o.Client.LogContext(ctx, eventID("asynq_fail"), now, logbrew.LogAttributes{
+			Message:  "asynq.task.failed",
+			Level:    "error",
+			Logger:   "asynq.error_handler",
+			Metadata: meta,
+		})
+		if attrs, issueErr := logbrew.IssueAttributesFromError(
+			err,
+			"Asynq task failed: "+taskType,
+			"asynq.task",
+			true,
+		); issueErr == nil {
+			attrs.Message = summary
+			attrs.Metadata = meta
+			_ = o.Client.IssueContext(ctx, eventID("asynq_iss"), now, attrs)
+		}
+	}
+}
+```
+
+```go main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/hibiken/asynq"
+)
+
+type InvoiceJob struct {
+	InvoiceID string `json:"invoice_id"`
+	Email     string `json:"customer_email"`
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	obs, err := NewObservability(
+		"billing-worker",
+		"1.4.0",
+		envOr("LOGBREW_ENVIRONMENT", "production"),
+		envOr("LOGBREW_EVENTS_ENDPOINT", logbrew.DefaultHTTPEndpoint),
+		os.Getenv("LOGBREW_SERVER_API_KEY"),
+	)
+	if err != nil {
+		log.Fatalf("init logbrew: %v", err)
+	}
+
+	redisOpt := asynq.RedisClientOpt{Addr: envOr("ASYNQ_REDIS_ADDR", "127.0.0.1:6379")}
+	asynqClient := asynq.NewClient(redisOpt)
+
+	mux := asynq.NewServeMux()
+	mux.Use(obs.Middleware())
+	mux.HandleFunc("invoice:sync", func(ctx context.Context, task *asynq.Task) error {
+		job, err := DecodeTaskData[InvoiceJob](task)
+		if err != nil {
+			return fmt.Errorf("malformed envelope: %w", asynq.SkipRetry)
+		}
+		if job.InvoiceID == "" {
+			return fmt.Errorf("missing invoice_id: %w", asynq.SkipRetry)
+		}
+		obs.Logger.InfoContext(ctx, "invoice.synced", "invoice_id", job.InvoiceID)
+		return nil
+	})
+
+	srv := asynq.NewServer(redisOpt, asynq.Config{
+		Concurrency:     10,
+		Queues:          map[string]int{"billing": 6, "default": 3},
+		ShutdownTimeout: 10 * time.Second,
+		ErrorHandler:    obs.ErrorHandler(),
+	})
+
+	if err := srv.Start(mux); err != nil {
+		log.Fatalf("start asynq server: %v", err)
+	}
+
+	<-ctx.Done()
+	stop()
+
+	srv.Shutdown()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := errors.Join(asynqClient.Close(), obs.Close(shutdownCtx)); err != nil {
+		log.Fatalf("shutdown worker: %v", err)
+	}
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Zustellung und Bereinigung offline sowie mit CLI oder MCP prüfen</h2>
+
+Testen Sie `Middleware` und `ErrorHandler` offline mit `go test -v -race ./...`, einem In-Memory-Redis-Server und einem lokalen `httptest.NewServer` auf `127.0.0.1`, damit keine Telemetrie Ihren Rechner verlässt. Reihen Sie fünf Aufgaben unter einem Producer-Trace mit synthetischen E-Mail- und Secret-Feldern ein: eine gesunde `invoice:sync`-Aufgabe, eine vorübergehend fehlschlagende Aufgabe mit erfolgreichem Retry, eine Aufgabe mit erschöpften Retries und synthetischem `Authorization: Bearer ...`-Text, eine Aufgabe mit `asynq.SkipRetry` und eine Aufgabe mit Panic. Beenden Sie sauber über `srv.Shutdown()`, `asynqClient.Close()` und `obs.Close(ctx)`. Prüfen Sie, dass alle Spans, `slog`-Einträge, Retry-Warnungen und finalen Issues die Producer-`traceId` teilen, `asynq.task.duration_ms` nur `taskType`, `queue` und `status` trägt, wiederholbare Fehler `warning`-Logs mit `0` Issues erzeugen, erschöpfte Fehler, `SkipRetry` und Panics jeweils `1` gruppiertes `asynq.task`-Issue öffnen und keine synthetischen E-Mails oder Secrets im empfangenen JSON auftauchen. Serverseitige Bereinigungsregeln beschreibt [Sichere Erfassung](/de/guides/safe-capture).
+
+Starten Sie den Worker (`go run .`) mit gesetztem `LOGBREW_SERVER_API_KEY`, prüfen Sie die Einrichtung und fragen Sie Telemetrie über die [LogBrew CLI](/de/guides/cli) ab:
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-worker --since 15m --json
+logbrew read logs --service billing-worker --search "asynq.task.retrying" --since 15m --json
+logbrew read metrics --name asynq.task.duration_ms --since 15m --json
+logbrew read issues --service billing-worker --since 15m --json
+```
+
+Verbinden Sie beliebige Coding-Agents über [AI-Agent mit MCP verbinden](/de/guides/mcp) mit dem gehosteten LogBrew-MCP-Server unter `https://logbrew.co/mcp`, um Spitzen bei `asynq.task.duration_ms`, Retry-Warnungen und finale `asynq.task`-Issues mit der Producer-`traceId` zu verknüpfen.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Fehlerbehebung</h2>
+
+| Symptom | Ursache | Lösung |
+| --- | --- | --- |
+| Vorübergehende Retries erzeugen laute LogBrew-Issues | Die Fehlermeldung lief bei jedem fehlgeschlagenen Versuch ohne Prüfung auf Retry-Erschöpfung oder `asynq.SkipRetry`. | Vergleichen Sie in `asynq.ErrorHandlerFunc` `asynq.GetRetryCount(ctx)` mit `asynq.GetMaxRetry(ctx)` und senden Sie bei `retry < maxRetry` nur `warning`-Logs mit `0` Issues. |
+| `ErrorHandler`-Logs verlieren die Producer-`traceId` | Asynq ruft `Config.ErrorHandler` mit dem äußeren Aufgabenkontext statt dem Kindkontext aus `ServeMux.Use` auf. | Extrahieren Sie `traceparent` im `ErrorHandler` erneut aus `TaskEnvelope`, bevor Sie `logbrew.ContextWithLogBrewTrace` aufrufen. |
+| Panics leaken Rohwerte oder erzeugen zwei Issues | Die Standard-Panic-Recovery von Asynq protokolliert rohe `%v`-Werte und wiederholt, oder Middleware und `ErrorHandler` melden beide ein Issue. | Fangen Sie Panics in `ServeMux.Use` ab, erzeugen Sie `1` `IssueAttributesFromPanic`-Issue, geben Sie `ErrTaskPanicked` mit `asynq.SkipRetry` zurück und ignorieren Sie `ErrTaskPanicked` im `ErrorHandler`. |
+| Task-Logs legen Kunden-E-Mails oder Tokens offen | Rohe `task.Payload()`-Bytes oder Geschäftsstrukturen aus `TaskEnvelope.Data` wurden direkt geloggt. | Dekodieren Sie mit `DecodeTaskData[T]`, protokollieren Sie über `obs.Logger.InfoContext` nur unkritische IDs und bereinigen Sie Fehlertexte mit `SanitizeText`. |
+| Letzte Spans oder Issues gehen beim Deploy verloren | Der Prozess endete bei `SIGTERM`, bevor `srv.Shutdown()` die Worker abschloss oder `obs.Close(ctx)` die Batches sendete. | Fangen Sie `SIGTERM` über `signal.NotifyContext` ab, rufen Sie `srv.Shutdown()` auf, schließen Sie `asynqClient` und rufen Sie dann `obs.Close(ctx)` auf. |
+| Metrik-Kardinalität wächst pro Aufgabe stark an | `taskId` oder Kundenkennungen wurden den Metadaten von `asynq.task.duration_ms` hinzugefügt. | Belassen Sie `taskId` nur auf Spans und Logs und begrenzen Sie `asynq.task.duration_ms`-Tags auf `taskType`, `queue` und `status`. |
+
+Verwandte Anleitungen: [Go](/de/guides/go), [Go Gin](/de/guides/gin), [Go Chi](/de/guides/chi), [Go slog](/de/guides/slog), [BullMQ](/de/guides/bullmq), [Redis](/de/guides/redis), [Dramatiq](/de/guides/dramatiq), [Sidekiq](/de/guides/sidekiq), [Solid Queue](/de/guides/solid-queue), [Sichere Erfassung](/de/guides/safe-capture), [Einrichtung prüfen](/de/guides/verify-setup), [CLI verwenden](/de/guides/cli) und [AI-Agent mit MCP verbinden](/de/guides/mcp).
+
+</section>
