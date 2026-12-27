@@ -1,0 +1,588 @@
+---
+title: "Hatchet のログ、トレース、メトリクス、エラー監視"
+sidebarTitle: "Hatchet"
+description: "Hatchet の Durable Task、リトライ、同時実行制御、待機を @logbrew/node と @logbrew/sdk で監視します。W3C traceparent 伝播、低カーディナリティ指標、マスク済み課題の記録に対応。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティプラットフォームで、クレジットカード不要の寛大な無料枠を備えています。
+
+[Hatchet](https://docs.hatchet.run/)（`@hatchet-dev/typescript-sdk` `1.53.1`）のワーカーは、TypeScript サービス全体で Durable Task、DAG ワークフロー、レート制限付きキュー、イベント駆動スリープを実行します。明示的に組み込まないと、受信 HTTP の W3C `traceparent` ヘッダーは API トリガーで途切れてワーカータスクに届かず、一時的なリトライや `RetryAfterError` が `retries` 上限に達する前に課題一覧を埋め尽くし、`NonRetryableError` によるデッドレター障害が一時ノイズに埋もれ、`workflowRunId`・`stepRunId`・テナント同時実行キーがメトリクスのカーディナリティを急増させ、さらにワーカー終了時にバッファ内のテレメトリが送信前に失われます。`createLogBrewHatchetRuntime`、`observeTask`、`observeDurableWait`、`outgoingMetadata` と `breadcrumbs: false` を設定した `@logbrew/node`（`0.1.40`）および `@logbrew/sdk`（`0.1.60`）を組み合わせることで、Hatchet の `additionalMetadata` 経由で W3C `traceparent` を伝播し、低カーディナリティな `hatchet.task.duration_ms`・`hatchet.task.outcomes`・`hatchet.durable_wait.duration_ms` を出力し、リトライ試行を課題 `0` 件の `warning` として記録し、`NonRetryableError` またはリトライ上限到達時の障害を `1` 件のマスク済み課題として記録できます。
+
+| Hatchet シグナル | 推奨パターン | 送信先 | 検知できる内容 |
+| --- | --- | --- | --- |
+| 分散ワーカートレース | `runNoWait()` に `additionalMetadata: obs.outgoingMetadata()` を渡し、`observeTask` 内で `ctx.additionalMetadata().traceparent` を抽出 | トレース、ログ | API 呼び出し元から Hatchet ワーカーと子 Durable Wait までのエンドツーエンドな W3C `traceparent` 相関 |
+| リトライと終端 DLQ 障害 | `ctx.retryCount() < maxRetries` の間は `RetryAfterError` と再試行可能エラーを `warning`（課題 `0` 件）で記録し、`NonRetryableError` または上限到達で課題 `1` 件を作成 | ログ、課題、メトリクス | 一時的なバックオフのノイズを課題から除外し、デッドレターおよび上限到達障害を切り分け |
+| Durable スリープとイベント待機 | `ctx.sleepFor()` と `ctx.waitForEvent()` を `observeDurableWait` でラップ | トレース、メトリクス | 生のイベントペイロードを漏らさず、耐久待機時間と実処理時間を分離 |
+| 同時実行と実行コンテキスト | `workflowRunId`、`stepRunId`（`ctx.taskRunExternalId()`）、`retryCount`、`concurrencyKey` はスパンと課題のみに保持 | トレース、メトリクス、課題 | メトリクスタグの増加を防ぎつつ正確な実行デバッグ文脈を保持 |
+| 機密マスクと確実なフラッシュ | `HATCHET_CLIENT_TOKEN`、JWT、`Bearer` ヘッダー、DSN、メールアドレスを除去し、`breadcrumbs: false` と `handleKill: false` で `worker.stop()` 後に `obs.shutdown()` を実行 | ログ、トレース、メトリクス、課題 | `messageState: "redacted"` で認証情報漏洩を防ぎ、ワーカー終了前に全バッチを送信完了 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>はじめる前に</h2>
+
+Bun `1.4` または Node.js `20` 以降と `@hatchet-dev/typescript-sdk`（`1.53.1`）、`@logbrew/node`（`0.1.40`）、`@logbrew/sdk`（`0.1.60`）を使用します。[LogBrew CLI](/ja/guides/cli) でプロジェクトと `server` 取り込みキーを作成してください。キーのスコープは [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。`LOGBREW_SERVER_API_KEY` と `HATCHET_CLIENT_TOKEN` はシークレットマネージャーまたは所有者のみ読み取り可能な `0600` ファイルに保存し、ソース管理に含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create order-worker \
+  --kind server \
+  --runtime node \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/order-worker.server" \
+  --json
+bun add @hatchet-dev/typescript-sdk @logbrew/node @logbrew/sdk
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/order-worker.server")"
+export LOGBREW_SERVICE_NAME="order-worker"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="order-worker@1.0.0"
+```
+
+`createLogBrewNodeClient(...)` で `serverApiKey` を省略すると、`@logbrew/node` は環境変数 `LOGBREW_SERVER_API_KEY` を自動で読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Hatchet タスク、耐久待機、マスク処理を組み込む</h2>
+
+ワーカーリポジトリに `package.json`、`hatchet-observability.ts`、`hatchet-worker.ts` を保存します。
+
+- **`additionalMetadata` による W3C `traceparent` 伝播:** `triggerOrder` は `runWithLogBrewTrace` 内で実行され、`fulfillOrder.runNoWait(...)` に `additionalMetadata: obs.outgoingMetadata({ source: "checkout-api" })` を渡します。ワーカー側では `observeTask` が `ctx.additionalMetadata().traceparent` を抽出するため、ワーカースパン、耐久待機、ログ、課題が呼び出し元の `traceId` を引き継ぎます。`@hatchet-dev/typescript-sdk/opentelemetry`（`HatchetInstrumentor`）も併用する場合は、`enableHatchetCollector: false` を指定し、OTel スパンを OTLP/HTTP で `https://api.logbrew.co` へ送信してください（[OpenTelemetry](/ja/guides/opentelemetry) を参照）。
+- **再試行可能な試行と終端の `NonRetryableError`:** `ctx.retryCount() < maxRetries` の状態で `RetryAfterError` または一時エラーが発生すると、`observeTask` は `hatchet.task.retrying` を課題 `0` 件の `warning` として記録し、`status: "retrying"` を出力します。`NonRetryableError`（即時終了またはデッドレター行き）が送出された場合や最終試行（`ctx.retryCount() >= maxRetries`）で失敗した場合は、共有 `WeakSet` で重複排除した `1` 件のマスク済み課題を作成し、マスク済みの `exceptionChain.entries` に `messageState: "redacted"` を設定します。
+- **耐久待機と低カーディナリティなメトリクス:** `observeDurableWait` は `ctx.sleepFor("30s")` と `ctx.waitForEvent(...)` を子スパンおよび `workflow_name`・`task_name`・`wait_kind`・`status` のみでタグ付けした `hatchet.durable_wait.duration_ms` ヒストグラムでラップします。`hatchet.task.duration_ms` と `hatchet.task.outcomes` も `workflow_name`・`task_name`・`status` のみを使用し、`workflowRunId`・`stepRunId`（`ctx.taskRunExternalId()`）・`concurrencyKey` はスパン、ログ、課題だけに留めます。
+- **マスク処理と安全なワーカー終了:** `sanitizeMetadata` は機密キー（`authorization`、`bearer`、`hatchet_client_token`、`api_key`、`password`、`secret`、`cookie`、`email`、`payload`、`input`、`output`、`body`、`raw`、`card`、`ssn` および厳密なトークンキー）を除外し、`sanitizeText` は JWT、`Bearer` トークン、`lbw_ingest_` キー、DSN、メールアドレスをマスクし、`breadcrumbs: false` が生のコンソールログの課題混入を防ぎます。`hatchet.worker(...)` に `handleKill: false` を渡すことで、`SIGINT` と `SIGTERM` ハンドラーから `await worker.stop()` の後に `await obs.shutdown()` を確実に呼び出せます。
+
+<CodeGroup>
+
+```json package.json
+{
+  "name": "order-worker",
+  "type": "module",
+  "dependencies": {
+    "@hatchet-dev/typescript-sdk": "^1.53.1",
+    "@logbrew/node": "^0.1.40",
+    "@logbrew/sdk": "^0.1.60"
+  }
+}
+```
+
+```ts hatchet-observability.ts
+import {
+  createLogBrewNodeClient,
+  createLogBrewTraceContext,
+  getActiveLogBrewTrace,
+  runWithLogBrewTrace,
+  type LogBrewTraceContext
+} from "@logbrew/node";
+import {
+  createIssueAttributesFromError,
+  createTraceparent,
+  type LogBrewClient,
+  type Metadata,
+  type SeverityInput,
+  type TelemetryContext,
+  type Transport
+} from "@logbrew/sdk";
+import {
+  NonRetryableError,
+  RetryAfterError,
+  type Context
+} from "@hatchet-dev/typescript-sdk";
+
+const HATCHET_SDK_VERSION = "1.53.1";
+const SECRET_PATTERN =
+  /(authorization|bearer\s+\S+|hatchet[_-]?client[_-]?token|api[_-]?key|password|passwd|secret|(?:access|auth|refresh|session)[_-]?token|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|lbw_ingest_\S+|sk_live_\S+|postgres(?:ql)?:\/\/\S+|redis:\/\/\S+|amqp:\/\/\S+)/i;
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const SENSITIVE_KEY_PATTERN =
+  /(authorization|bearer|hatchet[_-]?client[_-]?token|api[_-]?key|password|passwd|secret|cookie|email|payload|input|output|body|raw|card|ssn|^(?:token|access_token|auth_token|refresh_token|id_token)$)/i;
+
+export type HatchetTaskContext = Pick<
+  Context<unknown>,
+  "workflowRunId" | "taskRunExternalId" | "retryCount" | "taskName" | "workflowNameV1" | "additionalMetadata"
+>;
+
+export function sanitizeText(raw: string | undefined): string {
+  if (!raw) return "";
+  if (SECRET_PATTERN.test(raw)) return "[redacted]";
+  const firstLine = raw.split(/\r?\n/u, 1)[0]?.trim() ?? "";
+  return firstLine.replace(EMAIL_PATTERN, "[redacted-email]").slice(0, 200);
+}
+
+export function sanitizeMetadata(raw: Record<string, unknown> | undefined): Metadata {
+  const out: Metadata = {};
+  if (!raw) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (SENSITIVE_KEY_PATTERN.test(key)) continue;
+    if (typeof value === "string") {
+      out[key] = sanitizeText(value);
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      out[key] = value;
+    } else if (typeof value === "boolean" || value === null) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function buildTraceContext(trace: LogBrewTraceContext | undefined): TelemetryContext | undefined {
+  if (!trace) return undefined;
+  return {
+    schemaVersion: 1,
+    trace: {
+      traceId: trace.traceId,
+      spanId: trace.spanId,
+      ...(trace.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
+      sampled: trace.sampled
+    }
+  };
+}
+
+function extractTraceparent(
+  ctx: HatchetTaskContext,
+  fallbackTraceparent?: string
+): string | undefined {
+  const meta = ctx.additionalMetadata?.();
+  if (meta && typeof meta["traceparent"] === "string" && meta["traceparent"].trim()) {
+    return meta["traceparent"].trim();
+  }
+  if (fallbackTraceparent && fallbackTraceparent.trim()) {
+    return fallbackTraceparent.trim();
+  }
+  return undefined;
+}
+
+function redactIssue<T extends ReturnType<typeof createIssueAttributesFromError>>(issue: T): T {
+  const safeMessage = sanitizeText(issue.message) || "[redacted]";
+  const chainEntries = issue.exceptionChain?.entries.map((entry) => {
+    const clean = entry.message ? sanitizeText(entry.message) : undefined;
+    if (clean === "[redacted]") {
+      const { message: _omitted, ...rest } = entry;
+      return { ...rest, messageState: "redacted" as const };
+    }
+    return {
+      ...entry,
+      ...(clean !== undefined ? { message: clean } : {})
+    };
+  });
+  return {
+    ...issue,
+    title: sanitizeText(issue.title) || "Hatchet task error",
+    message: safeMessage,
+    ...(issue.exceptionChain && chainEntries
+      ? { exceptionChain: { ...issue.exceptionChain, entries: chainEntries } }
+      : {})
+  };
+}
+
+export type LogBrewHatchetOptions = {
+  service?: string;
+  environment?: string;
+  release?: string;
+  serverApiKey?: string;
+  endpoint?: string;
+  transport?: Transport;
+  automaticDelivery?: boolean;
+};
+
+export function createLogBrewHatchetRuntime(options: LogBrewHatchetOptions = {}) {
+  const service = options.service ?? process.env["LOGBREW_SERVICE_NAME"] ?? "order-worker";
+  const environment = options.environment ?? process.env["LOGBREW_ENVIRONMENT"] ?? "production";
+  const release = options.release ?? process.env["LOGBREW_RELEASE"] ?? "order-worker@1.0.0";
+
+  const client: LogBrewClient = createLogBrewNodeClient({
+    serverApiKey: options.serverApiKey ?? process.env["LOGBREW_SERVER_API_KEY"],
+    ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+    ...(options.transport ? { transport: options.transport } : {}),
+    ...(options.automaticDelivery !== undefined
+      ? { automaticDelivery: options.automaticDelivery }
+      : {}),
+    breadcrumbs: false,
+    context: {
+      schemaVersion: 1,
+      resource: {
+        service: { name: service },
+        deployment: { environment, release },
+        framework: { name: "hatchet", version: HATCHET_SDK_VERSION }
+      }
+    }
+  });
+
+  const reportedErrors = new WeakSet<object>();
+
+  function startChildTrace(traceparent?: string): LogBrewTraceContext {
+    if (traceparent) return createLogBrewTraceContext(traceparent);
+    const active = getActiveLogBrewTrace();
+    if (active) return createLogBrewTraceContext(createTraceparent(active));
+    return createLogBrewTraceContext();
+  }
+
+  function outgoingMetadata(extra: Record<string, string> = {}): Record<string, string> {
+    const active = getActiveLogBrewTrace();
+    if (!active) return { ...extra };
+    return {
+      ...extra,
+      traceparent: createTraceparent(active)
+    };
+  }
+
+  function log(
+    level: SeverityInput,
+    message: string,
+    metadata?: Record<string, unknown>,
+    logger = "hatchet.worker"
+  ): void {
+    const trace = getActiveLogBrewTrace();
+    client.log({
+      level,
+      logger,
+      message: sanitizeText(message),
+      metadata: sanitizeMetadata(metadata),
+      ...(trace ? { context: buildTraceContext(trace) } : {})
+    });
+  }
+
+  function recordRedactedIssue(
+    error: unknown,
+    details: {
+      mechanism: string;
+      fingerprint: string;
+      trace?: LogBrewTraceContext;
+      metadata: Metadata;
+    }
+  ): void {
+    if (error && typeof error === "object") {
+      if (reportedErrors.has(error)) return;
+      reportedErrors.add(error);
+      if (error instanceof Error && error.cause && typeof error.cause === "object") {
+        if (reportedErrors.has(error.cause)) return;
+        reportedErrors.add(error.cause);
+      }
+    }
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const issue = createIssueAttributesFromError(error, {
+      mechanism: details.mechanism,
+      handled: false,
+      source: "hatchet",
+      service,
+      environment,
+      release,
+      message: sanitizeText(rawMsg) || "[redacted]",
+      metadata: sanitizeMetadata(details.metadata),
+      trace: details.trace ?? null,
+      fingerprint: details.fingerprint
+    });
+    client.issue(redactIssue(issue));
+  }
+
+  async function observeTask<Result>(
+    ctx: HatchetTaskContext,
+    params: {
+      maxRetries: number;
+      concurrencyKey?: string;
+      traceparent?: string;
+    },
+    operation: () => Promise<Result>
+  ): Promise<Result> {
+    const workflowName = ctx.workflowNameV1();
+    const taskName = ctx.taskName();
+    const workflowRunId = ctx.workflowRunId();
+    const stepRunId = ctx.taskRunExternalId();
+    const retryCount = ctx.retryCount();
+    const trace = startChildTrace(extractTraceparent(ctx, params.traceparent));
+    const startedAt = performance.now();
+    let outcome: "ok" | "retrying" | "non_retryable" | "failed" = "ok";
+
+    try {
+      return await runWithLogBrewTrace(trace, operation);
+    } catch (error) {
+      const isNonRetryable = error instanceof NonRetryableError;
+      const retriesRemaining = retryCount < params.maxRetries;
+      if (!isNonRetryable && retriesRemaining) {
+        outcome = "retrying";
+        const retryAfterMs = error instanceof RetryAfterError ? error.afterMs : undefined;
+        client.log({
+          level: "warning",
+          logger: "hatchet.retry",
+          message: sanitizeText(
+            `hatchet.task.retrying workflow=${workflowName} task=${taskName} attempt=${retryCount + 1}/${params.maxRetries + 1}`
+          ),
+          metadata: sanitizeMetadata({
+            "hatchet.workflow_name": workflowName,
+            "hatchet.task_name": taskName,
+            "hatchet.workflow_run_id": workflowRunId,
+            "hatchet.step_run_id": stepRunId,
+            "hatchet.retry_count": retryCount,
+            ...(params.concurrencyKey ? { "hatchet.concurrency_key": params.concurrencyKey } : {}),
+            ...(retryAfterMs !== undefined ? { "hatchet.retry_after_ms": retryAfterMs } : {})
+          }),
+          context: buildTraceContext(trace)
+        });
+        throw error;
+      }
+
+      outcome = isNonRetryable ? "non_retryable" : "failed";
+      const errType = error instanceof Error ? error.name : "Error";
+      recordRedactedIssue(error, {
+        mechanism: isNonRetryable ? "hatchet.task.non_retryable" : "hatchet.task.exhausted",
+        fingerprint: `hatchet:${workflowName}:${taskName}:${outcome}:${errType}`,
+        trace,
+        metadata: {
+          "hatchet.workflow_name": workflowName,
+          "hatchet.task_name": taskName,
+          "hatchet.workflow_run_id": workflowRunId,
+          "hatchet.step_run_id": stepRunId,
+          "hatchet.retry_count": retryCount,
+          "hatchet.max_retries": params.maxRetries,
+          "hatchet.outcome": outcome,
+          ...(params.concurrencyKey ? { "hatchet.concurrency_key": params.concurrencyKey } : {})
+        }
+      });
+      throw error;
+    } finally {
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+      const spanStatus = outcome === "failed" || outcome === "non_retryable" ? "error" : "ok";
+      client.span({
+        name: `hatchet.task ${workflowName}/${taskName}`,
+        traceId: trace.traceId,
+        spanId: trace.spanId,
+        ...(trace.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
+        status: spanStatus,
+        durationMs,
+        metadata: {
+          "hatchet.workflow_name": workflowName,
+          "hatchet.task_name": taskName,
+          "hatchet.workflow_run_id": workflowRunId,
+          "hatchet.step_run_id": stepRunId,
+          "hatchet.retry_count": retryCount,
+          "hatchet.outcome": outcome,
+          ...(params.concurrencyKey ? { "hatchet.concurrency_key": params.concurrencyKey } : {})
+        }
+      });
+      client.metric({
+        name: "hatchet.task.duration_ms",
+        kind: "histogram",
+        value: durationMs,
+        unit: "ms",
+        temporality: "delta",
+        metadata: { workflow_name: workflowName, task_name: taskName, status: outcome }
+      });
+      client.metric({
+        name: "hatchet.task.outcomes",
+        kind: "counter",
+        value: 1,
+        unit: "{run}",
+        temporality: "delta",
+        metadata: { workflow_name: workflowName, task_name: taskName, status: outcome }
+      });
+    }
+  }
+
+  async function observeDurableWait<Result>(
+    ctx: HatchetTaskContext,
+    waitKind: "sleep" | "event",
+    label: string,
+    operation: () => Promise<Result>
+  ): Promise<Result> {
+    const workflowName = ctx.workflowNameV1();
+    const taskName = ctx.taskName();
+    const trace = startChildTrace();
+    const startedAt = performance.now();
+    let status: "ok" | "error" = "ok";
+
+    try {
+      return await runWithLogBrewTrace(trace, operation);
+    } catch (error) {
+      status = "error";
+      throw error;
+    } finally {
+      const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+      client.span({
+        name: `hatchet.durable_${waitKind} ${label}`,
+        traceId: trace.traceId,
+        spanId: trace.spanId,
+        ...(trace.parentSpanId ? { parentSpanId: trace.parentSpanId } : {}),
+        status,
+        durationMs,
+        metadata: {
+          "hatchet.workflow_name": workflowName,
+          "hatchet.task_name": taskName,
+          "hatchet.workflow_run_id": ctx.workflowRunId(),
+          "hatchet.step_run_id": ctx.taskRunExternalId(),
+          "hatchet.wait_kind": waitKind,
+          "hatchet.wait_label": label
+        }
+      });
+      client.metric({
+        name: "hatchet.durable_wait.duration_ms",
+        kind: "histogram",
+        value: durationMs,
+        unit: "ms",
+        temporality: "delta",
+        metadata: { workflow_name: workflowName, task_name: taskName, wait_kind: waitKind, status }
+      });
+    }
+  }
+
+  return {
+    client,
+    outgoingMetadata,
+    log,
+    observeTask,
+    observeDurableWait,
+    flush: () => client.flush(),
+    shutdown: () => client.shutdown()
+  };
+}
+```
+
+```ts hatchet-worker.ts
+import Hatchet, {
+  ConcurrencyLimitStrategy,
+  NonRetryableError,
+  RetryAfterError,
+  type DurableContext
+} from "@hatchet-dev/typescript-sdk";
+import { createLogBrewTraceContext, runWithLogBrewTrace } from "@logbrew/node";
+import { createLogBrewHatchetRuntime } from "./hatchet-observability.ts";
+
+export type OrderInput = {
+  orderId: string;
+  tenantId: string;
+  simulateTransient?: boolean;
+  simulateInvalid?: boolean;
+  waitForApproval?: boolean;
+};
+
+export function createOrderWorkflows(
+  hatchet: Hatchet,
+  obs: ReturnType<typeof createLogBrewHatchetRuntime>
+) {
+  const MAX_RETRIES = 3;
+
+  const fulfillOrder = hatchet.durableTask({
+    name: "fulfill-order",
+    retries: MAX_RETRIES,
+    backoff: { factor: 2, maxSeconds: 60 },
+    executionTimeout: "10m",
+    concurrency: {
+      expression: "input.tenantId",
+      maxRuns: 5,
+      limitStrategy: ConcurrencyLimitStrategy.GROUP_ROUND_ROBIN
+    },
+    fn: async (input: OrderInput, ctx: DurableContext<OrderInput>) => {
+      return obs.observeTask(
+        ctx,
+        { maxRetries: MAX_RETRIES, concurrencyKey: input.tenantId },
+        async () => {
+          if (input.simulateInvalid || !input.orderId.startsWith("ord_")) {
+            throw new NonRetryableError(`invalid order_id=${input.orderId}`);
+          }
+          if (input.simulateTransient) {
+            throw new RetryAfterError("inventory reservation lock busy", { after: "5s" });
+          }
+
+          obs.log("info", `hatchet.order.started order_id=${input.orderId}`, {
+            workflow_run_id: ctx.workflowRunId(),
+            step_run_id: ctx.taskRunExternalId(),
+            retry_count: ctx.retryCount()
+          });
+
+          if (input.waitForApproval) {
+            await obs.observeDurableWait(ctx, "sleep", "fraud-cooldown", () =>
+              ctx.sleepFor("30s")
+            );
+            await obs.observeDurableWait(ctx, "event", "order:approved", () =>
+              ctx.waitForEvent("order:approved", `input.orderId == '${input.orderId}'`)
+            );
+          }
+
+          obs.log("info", `hatchet.order.completed order_id=${input.orderId}`, {
+            workflow_run_id: ctx.workflowRunId(),
+            step_run_id: ctx.taskRunExternalId()
+          });
+
+          return { orderId: input.orderId, fulfilled: true };
+        }
+      );
+    }
+  });
+
+  async function triggerOrder(input: OrderInput, incomingTraceparent?: string) {
+    const trace = createLogBrewTraceContext(incomingTraceparent);
+    return runWithLogBrewTrace(trace, async () => {
+      const ref = await fulfillOrder.runNoWait(input, {
+        additionalMetadata: obs.outgoingMetadata({ source: "checkout-api" })
+      });
+      await obs.flush();
+      return ref;
+    });
+  }
+
+  async function startWorker() {
+    const worker = await hatchet.worker("order-worker", {
+      slots: 20,
+      durableSlots: 100,
+      workflows: [fulfillOrder],
+      handleKill: false
+    });
+
+    const shutdown = async () => {
+      await worker.stop();
+      await obs.shutdown();
+      process.exit(0);
+    };
+
+    process.once("SIGINT", () => void shutdown());
+    process.once("SIGTERM", () => void shutdown());
+    await worker.start();
+  }
+
+  return { fulfillOrder, triggerOrder, startWorker };
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>オフラインおよび CLI・MCP で送信とマスク処理を検証</h2>
+
+外部通信を一切発生させずに検証するため、`createLogBrewHatchetRuntime({ endpoint, automaticDelivery: false })` の送信先をローカルループバック `http.createServer` シンク（`127.0.0.1:0`）に向けて `observeTask`、`observeDurableWait`、`outgoingMetadata`、`recordRedactedIssue` をテストします。合成 W3C `traceparent` を `additionalMetadata` で渡し、スリープとイベント待機を含む正常系タスク、 `retryCount: 0` での一時的 `RetryAfterError`、合成 `Bearer sk_live_` とメールアドレスを含む `NonRetryableError`、さらに合成データベース DSN を含む最終リトライ上限到達（`retryCount: 3`）を実行します。`await obs.shutdown()` 後に、全スパンが上位の `traceId` を共有していること、`hatchet.task.duration_ms`・`hatchet.task.outcomes`・`hatchet.durable_wait.duration_ms` に `workflow_run_id`・`step_run_id`・`concurrency_key` タグが含まれないこと、一時リトライが課題 `0` 件の `warning` になること、`NonRetryableError` と上限到達失敗がそれぞれ `messageState: "redacted"` 付きのマスク済み課題 `1` 件を作成すること、そして機密情報やメールアドレスが一切漏洩しないことを確認してください。サーバー側のマスク規則は [安全なキャプチャ](/ja/guides/safe-capture) を参照してください。
+
+`LOGBREW_SERVER_API_KEY` を設定して Hatchet ワーカーを起動したら、[LogBrew CLI](/ja/guides/cli) でセットアップ確認とテレメトリ照会を実行します。
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service order-worker --since 15m --json
+logbrew read logs --service order-worker --search "hatchet.task.retrying" --since 15m --json
+logbrew read metrics --name hatchet.task.duration_ms --since 15m --json
+logbrew read issues --service order-worker --since 15m --json
+```
+
+任意の AI コーディングエージェントを [MCP で AI エージェントを接続](/ja/guides/mcp) の手順で `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーに接続すると、`hatchet.task.duration_ms` や `hatchet.durable_wait.duration_ms` の遅延スパイク、リトライ警告、`NonRetryableError` や上限到達障害を呼び出し元の `traceId` に紐付けて調査できます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| ワーカータスクのスパンが上流 API リクエストと切り離される | `fulfillOrder.runNoWait(...)` に `additionalMetadata: obs.outgoingMetadata()` が渡されていない。 | ワークフロー起動時に `obs.outgoingMetadata()` で `traceparent` を注入し、`observeTask` で `ctx.additionalMetadata().traceparent` を読み取ってください。 |
+| バックオフ完了前に一時リトライが LogBrew の課題を大量作成する | `ctx.retryCount()` を確認せず全例外で課題を作成していた。 | `!(error instanceof NonRetryableError)` かつ `ctx.retryCount() < maxRetries` の場合は課題 `0` 件で `warning` を記録し、`NonRetryableError` またはリトライ上限到達時のみ課題 `1` 件を作成してください。 |
+| Durable スリープがタスク実行レイテンシアラートを歪める | スリープとイベント待機時間が外側タスクスパンに混在していた。 | `ctx.sleepFor()` と `ctx.waitForEvent()` を `observeDurableWait` でラップし、`hatchet.durable_wait.duration_ms` を個別に計測してください。 |
+| 実行回数やテナントごとにメトリクスのカーディナリティが増大する | `workflowRunId`、`stepRunId`（`ctx.taskRunExternalId()`）、`concurrencyKey` がメトリクスタグに付与されていた。 | 実行 ID や同時実行キーはスパン・ログ・課題のみに保持し、メトリクスは `workflow_name`、`task_name`、`wait_kind`、`status` のみでタグ付けしてください。 |
+| `HATCHET_CLIENT_TOKEN`、JWT、ペイロードの機密値が課題に漏洩する | 未マスクの例外メッセージ、コンソールの直前の手順、または入力オブジェクトが `client.log()` や `client.issue()` に渡された。 | `sanitizeMetadata` で機密キーを除外し、`sanitizeText` で JWT・トークン・DSN・メールアドレスを除去し、`messageState: "redacted"` と `breadcrumbs: false` を維持してください。 |
+| デプロイやスケールダウン時に末尾のワーカースパンが欠落する | Hatchet の既定 `handleKill: true` が `@logbrew/node` のフラッシュ前にプロセスを終了した。 | `hatchet.worker(...)` に `handleKill: false` を指定し、`SIGINT` と `SIGTERM` で `await worker.stop()` の後に `await obs.shutdown()` を呼び出してください。 |
+
+関連ガイド: [Temporal](/ja/guides/temporal)、[Inngest](/ja/guides/inngest)、[BullMQ](/ja/guides/bullmq)、[Dapr](/ja/guides/dapr)、[OpenTelemetry](/ja/guides/opentelemetry)、[OpenTelemetry Collector](/ja/guides/opentelemetry-collector)、[Node.js ログ監視](/ja/guides/node-logging)、[安全なキャプチャ](/ja/guides/safe-capture)、[セットアップの確認](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+</section>
