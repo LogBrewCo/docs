@@ -1,0 +1,486 @@
+---
+title: "Celery 任务日志、重试与工作进程优雅退出"
+sidebarTitle: "Celery"
+description: "使用 logbrew-sdk 捕获 Celery 任务日志、重试、异常与 prefork 工作进程指标，避免泄露原始任务参数与 broker URL 凭据，并结合离线脱敏测试、LogBrew CLI 与托管 MCP 快速排查队列故障与任务延迟问题。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程代理的可观测性平台，提供慷慨的免费额度且无需绑定银行卡。
+
+在 [Redis](/zh-Hans/guides/redis) 或 [RabbitMQ](/zh-Hans/guides/rabbitmq) 上运行 Celery（`celery` `5.7.0`）的 Python 服务常遇到三个可观测性陷阱：在父进程中初始化 `LogBrewClient` 会在 prefork 子工作进程中失效；直接记录原始 `args`、`kwargs`、`retval` 或 `broker_url` / `result_backend` 字符串会泄露客户数据与消息队列密码；工作进程突然退出时会在发送前丢弃队列中的报错。将 Celery 信号（`worker_process_init`、`worker_process_shutdown`、`worker_shutdown`、`task_prerun`、`task_postrun`、`task_retry` 与 `task_failure`）或 `instrument_celery_worker_processes_with_logbrew()` 与 `logbrew-sdk`（`0.1.38`）接入，让每个任务都能稳定上报关联日志、链路、指标与问题，同时不泄露任务参数与中间件凭据。
+
+| Celery 信号 | 推荐模式 | 上报目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| prefork 工作进程生命周期 | `worker_process_init` 配合 `worker_process_shutdown` 与 `worker_shutdown`（或 `instrument_celery_worker_processes_with_logbrew()`） | `logs`, `traces`, `metrics`, `issues` | 在 `fork()` 后由子进程独立初始化、退出时刷新的 `LogBrewClient` 与 `LogBrewLoggingHandler` |
+| 任务执行与耗时 | `task_prerun` 与 `task_postrun` 读取 `task.request.id`、`retries` 与 `delivery_info` | `logs`, `metrics` | 不含 `args`、`kwargs` 与 `retval` 的 `celery.task.completed` 日志、`celery.task.events` 计数器与 `celery.task.duration_ms` 指标 |
+| 重试与未捕获异常 | `task_retry` 与 `task_failure` 调用 `create_issue_attributes_from_exception()` | `issues`, `logs`, `metrics` | 不含原始载荷与 broker DSN 的异常类型、脱敏堆栈、`task_name`、`task_id`、`retries` 与 `queue` |
+| 零泄露离线测试 | `LogBrewClient.create(automatic_delivery=False)`、`client.preview_json()` 与 `RecordingTransport.always_accept()` | 本地测试 | 证明测试用的 `args`、`kwargs`、`retval`、`broker_url` 与 `result_backend` 凭据不会进入待发送批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Python `3.10` 或更高版本（`celery` `5.7.0` 与 `logbrew-sdk` `0.1.38` 均要求 Python `3.10+`）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目与 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 密钥也可用于 SDK 写入，`read` 密钥仅用于查询遥测数据。请参阅 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY`、`CELERY_BROKER_URL` 与 `CELERY_RESULT_BACKEND` 存放在密钥管理系统或仅属主可读的 `0600` 文件中，切勿提交到代码库或打印到日志。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker --runtime python --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_SERVICE_NAME="billing-worker"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-worker@1.0.0"
+export CELERY_BROKER_URL="amqp://app:replace_me@127.0.0.1:5672//"
+export CELERY_RESULT_BACKEND="redis://:replace_me@127.0.0.1:6379/0"
+python3 -m pip install "celery>=5.7,<6" "logbrew-sdk[celery]>=0.1.38,<0.2"
+```
+
+在 `LogBrewClient.create()` 中省略 `api_key` 时，`logbrew-sdk` 会自动读取 `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT` 与 `LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>为 prefork Celery 工作进程接入信号与优雅退出</h2>
+
+运行 Celery 默认的 `prefork` 进程池时，切勿在模块导入阶段初始化 `LogBrewClient`：子进程会在 `fork()` 后继承冻结锁和已停止的后台发送线程。请在 `worker_process_init` 中为每个工作进程单独初始化 `LogBrewClient` 与 `LogBrewLoggingHandler`，禁用 `worker_hijack_root_logger` 以防 Celery 覆盖日志处理器，并在 `worker_process_shutdown` 与 `worker_shutdown` 中刷新并关闭处理器和客户端。对幂等任务启用 `task_acks_late = True` 和 `task_reject_on_worker_lost = True`，确保工作进程遇到 OOM 或 `SIGKILL` 时将未完成任务重新入队而非静默丢弃。
+
+`task_prerun`、`task_postrun` 与 `task_failure` 会传入原始 `args`、`kwargs` 和 `retval`，而 `app.conf.broker_url` 与 `app.conf.result_backend` 包含内嵌的队列认证信息。切勿记录或附加这些字段。
+
+<Steps>
+  <Step title="接入 prefork 安全信号、可靠性配置与进程退出刷新">
+    将 `celery_observability.py` 保存到 `celery_app.py` 同级目录。信号处理器仅读取 `task.request.id`、`task.request.retries`、`task.request.delivery_info`（`routing_key` 与 `exchange`）以及异常类型，完全忽略 `args`、`kwargs`、`retval`、`broker_url` 与 `result_backend`。
+
+    <CodeGroup>
+
+    ```python celery_observability.py
+    from __future__ import annotations
+
+    from datetime import datetime, timezone
+    import logging
+    import os
+    import time
+    from typing import Any
+    from uuid import uuid4
+
+    from celery.signals import (
+        task_failure,
+        task_postrun,
+        task_prerun,
+        task_retry,
+        worker_process_init,
+        worker_process_shutdown,
+        worker_shutdown,
+    )
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        Transport,
+        create_issue_attributes_from_exception,
+    )
+
+    MAX_LABEL_LEN = 128
+    _client: LogBrewClient | None = None
+    _handler: LogBrewLoggingHandler | None = None
+    _started_at: dict[str, float] = {}
+
+
+    def _utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+    def _safe_task_meta(task: Any, task_id: str | None = None) -> dict[str, str | int]:
+        req = getattr(task, "request", None)
+        delivery = getattr(req, "delivery_info", None)
+        delivery_map = delivery if isinstance(delivery, dict) else {}
+        queue = str(delivery_map.get("routing_key") or "celery")[:MAX_LABEL_LEN]
+        exchange = str(delivery_map.get("exchange") or "default")[:MAX_LABEL_LEN]
+        raw_retries = getattr(req, "retries", 0)
+        retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 0
+        resolved_id = str(task_id or getattr(req, "id", "") or "unknown")[:MAX_LABEL_LEN]
+        name = str(getattr(task, "name", None) or "unknown_task")[:MAX_LABEL_LEN]
+        return {
+            "task_id": resolved_id,
+            "task_name": name,
+            "retries": retries,
+            "queue": queue,
+            "exchange": exchange,
+        }
+
+
+    def init_worker_telemetry(
+        *,
+        api_key: str | None = None,
+        transport: Transport | None = None,
+        automatic_delivery: bool | None = None,
+    ) -> LogBrewClient | None:
+        global _client, _handler
+        if _client is not None:
+            return _client
+        resolved_key = (
+            api_key if api_key is not None else os.environ.get("LOGBREW_SERVER_API_KEY", "")
+        ).strip()
+        if not resolved_key:
+            return None
+        _client = LogBrewClient.create(
+            api_key=resolved_key,
+            transport=transport or HttpTransport(),
+            automatic_delivery=automatic_delivery,
+        )
+        logger = logging.getLogger("workers.celery")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        _handler = LogBrewLoggingHandler(_client, level=logging.INFO)
+        logger.addHandler(_handler)
+        return _client
+
+
+    def shutdown_worker_telemetry() -> None:
+        global _client, _handler
+        client, handler = _client, _handler
+        _client, _handler = None, None
+        _started_at.clear()
+        logger = logging.getLogger("workers.celery")
+        if handler is not None:
+            logger.removeHandler(handler)
+            handler.close()
+        if client is not None:
+            client.shutdown()
+
+
+    def on_task_prerun(sender: Any = None, task_id: str | None = None, task: Any = None, **_kw: Any) -> None:
+        # Ignore raw args and kwargs so emails, tokens, and payloads never enter telemetry.
+        if _client is None:
+            return
+        meta = _safe_task_meta(task or sender, task_id)
+        _started_at[str(meta["task_id"])] = time.monotonic()
+
+
+    def on_task_postrun(
+        sender: Any = None, task_id: str | None = None, task: Any = None, state: str | None = None, **_kw: Any
+    ) -> None:
+        # Ignore raw retval to keep return payloads out of logs and metrics.
+        if _client is None:
+            return
+        meta = _safe_task_meta(task or sender, task_id)
+        start = _started_at.pop(str(meta["task_id"]), None)
+        duration_ms = round((time.monotonic() - start) * 1000.0, 2) if start is not None else 0.0
+        outcome = str(state or "UNKNOWN").lower()[:32]
+        now = _utc_now()
+        _client.log(
+            f"evt_celery_log_{uuid4().hex}",
+            now,
+            {
+                "level": "info" if outcome == "success" else "warning",
+                "message": "celery.task.completed",
+                "logger": "workers.celery",
+                "metadata": {**meta, "state": outcome, "duration_ms": duration_ms},
+            },
+        )
+        _client.metric(
+            f"evt_celery_cnt_{uuid4().hex}",
+            now,
+            {
+                "name": "celery.task.events",
+                "kind": "counter",
+                "temporality": "delta",
+                "value": 1,
+                "unit": "1",
+                "metadata": {"task_name": meta["task_name"], "queue": meta["queue"], "outcome": outcome},
+            },
+        )
+        _client.metric(
+            f"evt_celery_dur_{uuid4().hex}",
+            now,
+            {
+                "name": "celery.task.duration_ms",
+                "kind": "gauge",
+                "temporality": "instant",
+                "value": duration_ms,
+                "unit": "ms",
+                "metadata": {"task_name": meta["task_name"], "queue": meta["queue"], "outcome": outcome},
+            },
+        )
+
+
+    def on_task_retry(sender: Any = None, request: Any = None, reason: Any = None, **_kw: Any) -> None:
+        if _client is None:
+            return
+        meta = _safe_task_meta(sender, getattr(request, "id", None))
+        exc = getattr(reason, "exc", reason)
+        err_type = type(exc).__name__ if isinstance(exc, BaseException) else "Retry"
+        _client.log(
+            f"evt_celery_retry_{uuid4().hex}",
+            _utc_now(),
+            {
+                "level": "warning",
+                "message": "celery.task.retry",
+                "logger": "workers.celery",
+                "metadata": {**meta, "error_type": err_type},
+            },
+        )
+
+
+    def on_task_failure(
+        sender: Any = None, task_id: str | None = None, exception: BaseException | None = None, **_kw: Any
+    ) -> None:
+        # Ignore raw args, kwargs, and einfo locals so task payloads never leak into issues.
+        if _client is None:
+            return
+        meta = _safe_task_meta(sender, task_id)
+        exc = exception or RuntimeError("Celery task failed without exception")
+        now = _utc_now()
+        md = {**meta, "error_type": type(exc).__name__}
+        _client.issue(
+            f"evt_celery_issue_{uuid4().hex}",
+            now,
+            create_issue_attributes_from_exception(
+                exc,
+                title=f"Celery task {meta['task_name']} raised {type(exc).__name__}",
+                message=f"Task {meta['task_name']} failed with {type(exc).__name__}",
+                mechanism="celery.task",
+                handled=False,
+                metadata=md,
+            ),
+        )
+        _client.log(
+            f"evt_celery_fail_{uuid4().hex}",
+            now,
+            {
+                "level": "error",
+                "message": "celery.task.failed",
+                "logger": "workers.celery",
+                "metadata": md,
+            },
+        )
+
+
+    def register_celery_telemetry() -> None:
+        worker_process_init.connect(lambda **_kw: init_worker_telemetry(), weak=False)
+        worker_process_shutdown.connect(lambda **_kw: shutdown_worker_telemetry(), weak=False)
+        worker_shutdown.connect(lambda **_kw: shutdown_worker_telemetry(), weak=False)
+        task_prerun.connect(on_task_prerun, weak=False)
+        task_postrun.connect(on_task_postrun, weak=False)
+        task_retry.connect(on_task_retry, weak=False)
+        task_failure.connect(on_task_failure, weak=False)
+    ```
+
+    ```python celery_app.py
+    from __future__ import annotations
+
+    import logging
+    import os
+
+    from celery import Celery
+    from celery_observability import register_celery_telemetry
+
+    logger = logging.getLogger("workers.celery")
+
+    celery_app = Celery(
+        "billing-worker",
+        broker=os.environ["CELERY_BROKER_URL"],
+        backend=os.environ.get("CELERY_RESULT_BACKEND"),
+    )
+    celery_app.conf.update(
+        task_acks_late=True,
+        task_reject_on_worker_lost=True,
+        worker_hijack_root_logger=False,
+        task_serializer="json",
+        accept_content=["json"],
+    )
+    register_celery_telemetry()
+
+
+    @celery_app.task(
+        bind=True,
+        name="billing.sync_invoice",
+        autoretry_for=(TimeoutError,),
+        retry_backoff=True,
+        retry_kwargs={"max_retries": 3},
+    )
+    def sync_invoice(self, invoice_id: str) -> dict[str, str]:
+        logger.info("invoice.sync.started", extra={"invoice_id": invoice_id, "retries": self.request.retries})
+        return {"status": "synced"}
+    ```
+
+    </CodeGroup>
+
+    运行 `celery -A celery_app worker --loglevel=info --concurrency=4` 启动工作进程。每个 fork 出的子进程会在 `fork()` 后调用 `init_worker_telemetry()`，并在 `worker_process_shutdown` 或 `worker_shutdown` 触发时刷新队列中的日志、指标与问题。
+
+    **检查点：** 在预发环境分别执行一个成功任务和一个失败任务。LogBrew 会收到携带 `task_id`、`task_name`、`retries` 与 `queue` 的 `celery.task.completed`、`celery.task.failed`、`celery.task.events`、`celery.task.duration_ms` 以及未处理的 `celery.task` 问题，且不包含任何任务参数或队列凭据。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线验证零泄露捕获与分布式 Span</h2>
+
+部署前在 CI 中验证合成的 `args`、`kwargs`、`retval`、`broker_url` 与 `result_backend` 凭据不会出现在 `client.preview_json()` 中，且退出时通过 `RecordingTransport.always_accept()` 完整刷新。若无需自定义信号处理器即可实现生产者到工作进程的自动 W3C `traceparent` 链路与排队耗时统计，可挂载 `logbrew-sdk` 中的 `instrument_celery_worker_processes_with_logbrew()`（在 `client_factory` 中传入 `automatic_delivery=False`）。
+
+<CodeGroup>
+
+```python test_celery_observability.py
+from __future__ import annotations
+
+import json
+import logging
+from types import SimpleNamespace
+
+from logbrew_sdk import RecordingTransport
+
+import celery_observability as obs
+
+
+def test_celery_signals_redact_args_and_flush() -> None:
+    transport = RecordingTransport.always_accept()
+    client = obs.init_worker_telemetry(
+        api_key="lbw_ingest_test_placeholder",
+        transport=transport,
+        automatic_delivery=False,
+    )
+    assert client is not None
+
+    secret_email = "alice@example.com"
+    secret_token = "tok_secret_999"
+    secret_broker = "amqp://app:SYNTHETIC_BROKER_PASS@127.0.0.1:5672//"
+    secret_backend = "redis://:SYNTHETIC_REDIS_PASS@127.0.0.1:6379/0"
+
+    task = SimpleNamespace(
+        name="billing.sync_invoice",
+        request=SimpleNamespace(
+            id="task-req-001",
+            retries=1,
+            delivery_info={"routing_key": "billing", "exchange": "billing.ex"},
+        ),
+        app=SimpleNamespace(conf=SimpleNamespace(broker_url=secret_broker, result_backend=secret_backend)),
+    )
+    logging.getLogger("workers.celery").info("invoice.sync.started", extra={"invoice_id": "inv_42"})
+
+    obs.on_task_prerun(sender=task, task_id="task-req-001", task=task, args=[secret_email], kwargs={"api_token": secret_token})
+    obs.on_task_retry(sender=task, request=task.request, reason=TimeoutError("gateway timeout"))
+    obs.on_task_failure(sender=task, task_id="task-req-001", exception=RuntimeError("upstream rejected"), args=[secret_email], kwargs={"api_token": secret_token})
+    obs.on_task_postrun(sender=task, task_id="task-req-001", task=task, state="FAILURE", retval=f"secret_{secret_token}")
+
+    preview = client.preview_json()
+    obs.shutdown_worker_telemetry()
+
+    assert len(transport.sent_bodies) == 1
+    for secret in (secret_email, secret_token, secret_broker, secret_backend):
+        assert secret not in preview
+
+    batch = json.loads(preview)
+    messages = {e["attributes"].get("message") for e in batch["events"] if e["type"] == "log"}
+    assert {"invoice.sync.started", "celery.task.retry", "celery.task.failed", "celery.task.completed"} <= messages
+    assert {"log", "metric", "issue"} <= {e["type"] for e in batch["events"]}
+```
+
+```python celery_spans.py
+from __future__ import annotations
+
+import os
+
+from celery import Celery
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    celery_worker_persistent_queue_directory,
+    instrument_celery_worker_processes_with_logbrew,
+)
+
+celery_app = Celery("billing-worker", broker=os.environ["CELERY_BROKER_URL"])
+
+# Child-owned W3C traceparent spans, queueWaitMs timing, and worker-slot shutdown flushes.
+instrument_celery_worker_processes_with_logbrew(
+    celery_app,
+    client_factory=lambda: LogBrewClient.create(
+        automatic_delivery=False,
+        persistent_queue_directory=celery_worker_persistent_queue_directory("/var/lib/billing-worker/logbrew"),
+    ),
+    transport_factory=HttpTransport,
+)
+```
+
+</CodeGroup>
+
+| 控制项 | 配置或模式 | 重要性 |
+| --- | --- | --- |
+| prefork 安全初始化 | 在 `worker_process_init` 中创建 `LogBrewClient` 与 `LogBrewLoggingHandler`，切勿在导入时创建 | 避免 prefork 子进程中发送线程失效及 fork 后所有权冲突。 |
+| 排除原始载荷 | 在 `task_prerun`、`task_postrun` 与 `task_failure` 中忽略 `args`、`kwargs` 与 `retval` | 防止客户邮箱、API 令牌及敏感任务数据进入 LogBrew。 |
+| broker 与后端 URL 防护 | 切勿记录 `broker_url`、`result_backend` 或包含 DSN 的原始连接错误 | 防止 RabbitMQ 与 Redis 凭据泄露至日志或问题记录。 |
+| 防崩溃任务投递 | 对幂等任务设置 `task_acks_late = True` 与 `task_reject_on_worker_lost = True` | 进程 OOM 或 `SIGKILL` 后将未完成任务重新入队而非静默丢弃。 |
+| 有序退出刷新 | 在 `worker_process_shutdown` 与 `worker_shutdown` 中移除并关闭 `LogBrewLoggingHandler`，再调用 `client.shutdown()` | 确保进程退出前发完最后的失败问题与耗时指标。 |
+
+LogBrew 服务端还会自动脱敏常见密钥模式与敏感元数据键。请参阅 [安全采集](/zh-Hans/guides/safe-capture) 与 [结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时日志与 MCP 验证上报</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    验证 API 连通性、身份认证、项目权限与接入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 与 `logs` 全部通过。
+  </Step>
+
+  <Step title="读取 Celery 日志、指标、链路与问题">
+    查询 `celery.task` 事件，检查计数与耗时指标，读取任务链路，或通过 [实时日志](/zh-Hans/guides/live-tail) 实时跟踪异常：
+
+    ```bash
+    logbrew read logs --service billing-worker --search "celery.task" --since 15m --json
+    logbrew read metrics --name celery.task.events --since 15m --json
+    logbrew read metrics --name celery.task.duration_ms --since 15m --json
+    logbrew read traces --service billing-worker --since 15m --json
+    logbrew read issues --service billing-worker --since 15m --json
+    logbrew watch logs --severity warning,error,critical --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回包含 `task_id`、`task_name`、`retries` 与 `queue` 的 `celery.task.completed`、`celery.task.retry` 与 `celery.task.failed`，`logbrew read metrics` 返回 `celery.task.events` 与 `celery.task.duration_ms`，`logbrew read issues` 列出未处理的 `celery.task` 异常。
+  </Step>
+
+  <Step title="使用托管 MCP 排查重试与工作进程故障">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个删除）。入口工具（`projects_list`、`issues_list` 与 `issues_investigate`）立即加载，`logs_list`、`traces_list` 与 `metrics_list` 按需加载：
+
+    ```text
+    In my billing-worker LogBrew project, group celery.task.retry and celery.task.failed logs from the last 24 hours by task_name, queue, and error_type, compare against open issues, and list tasks with rising celery.task.duration_ms. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参阅 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| prefork 工作进程出现 fork 后错误或静默停止上报 | `LogBrewClient.create()` 在 `fork()` 之前的父进程中执行。 | 改在 `worker_process_init` 中初始化 `LogBrewClient`，或改用 `instrument_celery_worker_processes_with_logbrew()`。 |
+| 日志中出现客户邮箱、令牌或队列密码 | 信号处理器记录了原始 `args`、`kwargs`、`retval` 或 `broker_url` / `result_backend`。 | 仅记录 `task.request.id`、`task.name`、`retries` 与 `delivery_info` 队列名，并在 CI 中校验 `client.preview_json()`。 |
+| 工作进程启动后日志从未到达 LogBrew | Celery 默认的 `worker_hijack_root_logger = True` 覆盖了应用日志处理器。 | 设置 `worker_hijack_root_logger = False`，并在 `worker_process_init` 中挂载 `LogBrewLoggingHandler`。 |
+| 缩容时最后的 `task_failure` 问题或指标丢失 | 工作进程退出前未关闭日志处理器并刷新 `LogBrewClient`。 | 将 `shutdown_worker_telemetry()` 同时连接到 `worker_process_shutdown`（prefork）与 `worker_shutdown`（solo 或 threads）。 |
+| 工作进程发生 OOM 或 `SIGKILL` 后运行中任务消失 | 提前确认在任务执行结束前即从队列移除了消息。 | 为幂等任务启用 `task_acks_late = True` 与 `task_reject_on_worker_lost = True`。 |
+| `instrument_celery_worker_processes_with_logbrew()` 抛出 `configuration_error` | `client_factory` 保留了 `automatic_delivery=True`，或已安装直接应用埋点。 | 在 `client_factory` 中传入 `automatic_delivery=False`，且每个应用仅挂载一个 Celery 辅助工具。 |
+
+相关文档：[APScheduler](/zh-Hans/guides/apscheduler)、[Python 日志](/zh-Hans/guides/python-logging)、[发送 Python 日志到 LogBrew](/zh-Hans/guides/send-python-logs)、[Redis](/zh-Hans/guides/redis)、[RabbitMQ](/zh-Hans/guides/rabbitmq)、[Django](/zh-Hans/guides/django)、[FastAPI](/zh-Hans/guides/fastapi)、[Flask](/zh-Hans/guides/flask)、[Apache Airflow](/zh-Hans/guides/airflow)、[BullMQ](/zh-Hans/guides/bullmq)、[Sidekiq](/zh-Hans/guides/sidekiq)、[pytest](/zh-Hans/guides/pytest)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志](/zh-Hans/guides/live-tail)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 以及 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多 logbrew.co 指南：[Python 日志记录指南](https://logbrew.co/en/guides/python-logging)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)、[告警指南](https://logbrew.co/en/guides/alerting) 以及 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>

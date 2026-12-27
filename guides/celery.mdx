@@ -1,0 +1,562 @@
+---
+title: "Celery task logging, retries, and worker shutdown"
+sidebarTitle: "Celery"
+description: "Capture Celery task logs, retries, failures, and prefork worker metrics with logbrew-sdk without leaking args or broker URLs, then verify with CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a
+generous free tier and no card needed.
+
+Python applications running Celery (`celery` `5.7.0`) over
+[Redis](/guides/redis) or [RabbitMQ](/guides/rabbitmq) face three recurring
+observability traps: creating a `LogBrewClient` in the parent process breaks
+across prefork worker children, logging raw `args`, `kwargs`, `retval`, or
+`broker_url` / `result_backend` strings leaks customer payloads and broker
+passwords, and abrupt worker exits drop queued errors before delivery. Wire
+Celery signals (`worker_process_init`, `worker_process_shutdown`,
+`worker_shutdown`, `task_prerun`, `task_postrun`, `task_retry`, and
+`task_failure`) or `instrument_celery_worker_processes_with_logbrew()` with
+`logbrew-sdk` (`0.1.38`) so every task delivers correlated logs, traces,
+metrics, and issues without leaking arguments or broker credentials.
+
+| Celery signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Prefork worker lifecycle | `worker_process_init` with `worker_process_shutdown` and `worker_shutdown` (or `instrument_celery_worker_processes_with_logbrew()`) | `logs`, `traces`, `metrics`, `issues` | Child-owned `LogBrewClient` and `LogBrewLoggingHandler` initialized after `fork()` and flushed on exit |
+| Task execution and duration | `task_prerun` and `task_postrun` reading `task.request.id`, `retries`, and `delivery_info` | `logs`, `metrics` | `celery.task.completed` logs, `celery.task.events` counters, and `celery.task.duration_ms` gauges with zero `args`, `kwargs`, or `retval` |
+| Retries and unhandled failures | `task_retry` and `task_failure` calling `create_issue_attributes_from_exception()` | `issues`, `logs`, `metrics` | Exception type, sanitized stack frames, `task_name`, `task_id`, `retries`, and `queue` without raw payloads or broker DSNs |
+| Zero-leak offline test | `LogBrewClient.create(automatic_delivery=False)`, `client.preview_json()`, and `RecordingTransport.always_accept()` | Local test | Proves synthetic `args`, `kwargs`, `retval`, `broker_url`, and `result_backend` secrets never enter queued batches |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Python `3.10` or newer (`celery` `5.7.0` and `logbrew-sdk` `0.1.38` both
+  require Python `3.10+`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the
+  [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK
+  ingestion; a `read` key can only query telemetry. See
+  [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY`, `CELERY_BROKER_URL`, and
+  `CELERY_RESULT_BACKEND` in your secret manager or an owner-only `0600` file,
+  never in source control or log output.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker --runtime python --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_SERVICE_NAME="billing-worker"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-worker@1.0.0"
+export CELERY_BROKER_URL="amqp://app:replace_me@127.0.0.1:5672//"
+export CELERY_RESULT_BACKEND="redis://:replace_me@127.0.0.1:6379/0"
+python3 -m pip install "celery>=5.7,<6" "logbrew-sdk[celery]>=0.1.38,<0.2"
+```
+
+When `api_key` is omitted in `LogBrewClient.create()`, `logbrew-sdk` reads
+`LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and
+`LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Instrument prefork Celery workers, signals, and shutdown</h2>
+
+Never initialize `LogBrewClient` at module import time when running Celery's
+default `prefork` pool: child processes inherit frozen locks and dead delivery
+threads across `fork()`. Initialize one `LogBrewClient` and
+`LogBrewLoggingHandler` per worker process inside `worker_process_init`, disable
+`worker_hijack_root_logger` so Celery keeps your handler attached, and flush and
+close both the handler and client on `worker_process_shutdown` and
+`worker_shutdown`. Set `task_acks_late = True` and
+`task_reject_on_worker_lost = True` on idempotent tasks so a worker OOM or
+`SIGKILL` requeues unfinished work instead of dropping it silently.
+
+`task_prerun`, `task_postrun`, and `task_failure` receive raw `args`, `kwargs`,
+and `retval`, while `app.conf.broker_url` and `app.conf.result_backend` contain
+embedded broker credentials. Never log or attach any of those fields.
+
+<Steps>
+  <Step title="Wire prefork-safe signals, reliability settings, and worker shutdown">
+    Save `celery_observability.py` alongside `celery_app.py`. The signal
+    handlers read only `task.request.id`, `task.request.retries`,
+    `task.request.delivery_info` (`routing_key` and `exchange`), and exception
+    types, while ignoring `args`, `kwargs`, `retval`, `broker_url`, and
+    `result_backend`.
+
+    <CodeGroup>
+
+    ```python celery_observability.py
+    from __future__ import annotations
+
+    from datetime import datetime, timezone
+    import logging
+    import os
+    import time
+    from typing import Any
+    from uuid import uuid4
+
+    from celery.signals import (
+        task_failure,
+        task_postrun,
+        task_prerun,
+        task_retry,
+        worker_process_init,
+        worker_process_shutdown,
+        worker_shutdown,
+    )
+    from logbrew_sdk import (
+        HttpTransport,
+        LogBrewClient,
+        LogBrewLoggingHandler,
+        Transport,
+        create_issue_attributes_from_exception,
+    )
+
+    MAX_LABEL_LEN = 128
+    _client: LogBrewClient | None = None
+    _handler: LogBrewLoggingHandler | None = None
+    _started_at: dict[str, float] = {}
+
+
+    def _utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+    def _safe_task_meta(task: Any, task_id: str | None = None) -> dict[str, str | int]:
+        req = getattr(task, "request", None)
+        delivery = getattr(req, "delivery_info", None)
+        delivery_map = delivery if isinstance(delivery, dict) else {}
+        queue = str(delivery_map.get("routing_key") or "celery")[:MAX_LABEL_LEN]
+        exchange = str(delivery_map.get("exchange") or "default")[:MAX_LABEL_LEN]
+        raw_retries = getattr(req, "retries", 0)
+        retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 0
+        resolved_id = str(task_id or getattr(req, "id", "") or "unknown")[:MAX_LABEL_LEN]
+        name = str(getattr(task, "name", None) or "unknown_task")[:MAX_LABEL_LEN]
+        return {
+            "task_id": resolved_id,
+            "task_name": name,
+            "retries": retries,
+            "queue": queue,
+            "exchange": exchange,
+        }
+
+
+    def init_worker_telemetry(
+        *,
+        api_key: str | None = None,
+        transport: Transport | None = None,
+        automatic_delivery: bool | None = None,
+    ) -> LogBrewClient | None:
+        global _client, _handler
+        if _client is not None:
+            return _client
+        resolved_key = (
+            api_key if api_key is not None else os.environ.get("LOGBREW_SERVER_API_KEY", "")
+        ).strip()
+        if not resolved_key:
+            return None
+        _client = LogBrewClient.create(
+            api_key=resolved_key,
+            transport=transport or HttpTransport(),
+            automatic_delivery=automatic_delivery,
+        )
+        logger = logging.getLogger("workers.celery")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        _handler = LogBrewLoggingHandler(_client, level=logging.INFO)
+        logger.addHandler(_handler)
+        return _client
+
+
+    def shutdown_worker_telemetry() -> None:
+        global _client, _handler
+        client, handler = _client, _handler
+        _client, _handler = None, None
+        _started_at.clear()
+        logger = logging.getLogger("workers.celery")
+        if handler is not None:
+            logger.removeHandler(handler)
+            handler.close()
+        if client is not None:
+            client.shutdown()
+
+
+    def on_task_prerun(sender: Any = None, task_id: str | None = None, task: Any = None, **_kw: Any) -> None:
+        # Ignore raw args and kwargs so emails, tokens, and payloads never enter telemetry.
+        if _client is None:
+            return
+        meta = _safe_task_meta(task or sender, task_id)
+        _started_at[str(meta["task_id"])] = time.monotonic()
+
+
+    def on_task_postrun(
+        sender: Any = None, task_id: str | None = None, task: Any = None, state: str | None = None, **_kw: Any
+    ) -> None:
+        # Ignore raw retval to keep return payloads out of logs and metrics.
+        if _client is None:
+            return
+        meta = _safe_task_meta(task or sender, task_id)
+        start = _started_at.pop(str(meta["task_id"]), None)
+        duration_ms = round((time.monotonic() - start) * 1000.0, 2) if start is not None else 0.0
+        outcome = str(state or "UNKNOWN").lower()[:32]
+        now = _utc_now()
+        _client.log(
+            f"evt_celery_log_{uuid4().hex}",
+            now,
+            {
+                "level": "info" if outcome == "success" else "warning",
+                "message": "celery.task.completed",
+                "logger": "workers.celery",
+                "metadata": {**meta, "state": outcome, "duration_ms": duration_ms},
+            },
+        )
+        _client.metric(
+            f"evt_celery_cnt_{uuid4().hex}",
+            now,
+            {
+                "name": "celery.task.events",
+                "kind": "counter",
+                "temporality": "delta",
+                "value": 1,
+                "unit": "1",
+                "metadata": {"task_name": meta["task_name"], "queue": meta["queue"], "outcome": outcome},
+            },
+        )
+        _client.metric(
+            f"evt_celery_dur_{uuid4().hex}",
+            now,
+            {
+                "name": "celery.task.duration_ms",
+                "kind": "gauge",
+                "temporality": "instant",
+                "value": duration_ms,
+                "unit": "ms",
+                "metadata": {"task_name": meta["task_name"], "queue": meta["queue"], "outcome": outcome},
+            },
+        )
+
+
+    def on_task_retry(sender: Any = None, request: Any = None, reason: Any = None, **_kw: Any) -> None:
+        if _client is None:
+            return
+        meta = _safe_task_meta(sender, getattr(request, "id", None))
+        exc = getattr(reason, "exc", reason)
+        err_type = type(exc).__name__ if isinstance(exc, BaseException) else "Retry"
+        _client.log(
+            f"evt_celery_retry_{uuid4().hex}",
+            _utc_now(),
+            {
+                "level": "warning",
+                "message": "celery.task.retry",
+                "logger": "workers.celery",
+                "metadata": {**meta, "error_type": err_type},
+            },
+        )
+
+
+    def on_task_failure(
+        sender: Any = None, task_id: str | None = None, exception: BaseException | None = None, **_kw: Any
+    ) -> None:
+        # Ignore raw args, kwargs, and einfo locals so task payloads never leak into issues.
+        if _client is None:
+            return
+        meta = _safe_task_meta(sender, task_id)
+        exc = exception or RuntimeError("Celery task failed without exception")
+        now = _utc_now()
+        md = {**meta, "error_type": type(exc).__name__}
+        _client.issue(
+            f"evt_celery_issue_{uuid4().hex}",
+            now,
+            create_issue_attributes_from_exception(
+                exc,
+                title=f"Celery task {meta['task_name']} raised {type(exc).__name__}",
+                message=f"Task {meta['task_name']} failed with {type(exc).__name__}",
+                mechanism="celery.task",
+                handled=False,
+                metadata=md,
+            ),
+        )
+        _client.log(
+            f"evt_celery_fail_{uuid4().hex}",
+            now,
+            {
+                "level": "error",
+                "message": "celery.task.failed",
+                "logger": "workers.celery",
+                "metadata": md,
+            },
+        )
+
+
+    def register_celery_telemetry() -> None:
+        worker_process_init.connect(lambda **_kw: init_worker_telemetry(), weak=False)
+        worker_process_shutdown.connect(lambda **_kw: shutdown_worker_telemetry(), weak=False)
+        worker_shutdown.connect(lambda **_kw: shutdown_worker_telemetry(), weak=False)
+        task_prerun.connect(on_task_prerun, weak=False)
+        task_postrun.connect(on_task_postrun, weak=False)
+        task_retry.connect(on_task_retry, weak=False)
+        task_failure.connect(on_task_failure, weak=False)
+    ```
+
+    ```python celery_app.py
+    from __future__ import annotations
+
+    import logging
+    import os
+
+    from celery import Celery
+    from celery_observability import register_celery_telemetry
+
+    logger = logging.getLogger("workers.celery")
+
+    celery_app = Celery(
+        "billing-worker",
+        broker=os.environ["CELERY_BROKER_URL"],
+        backend=os.environ.get("CELERY_RESULT_BACKEND"),
+    )
+    celery_app.conf.update(
+        task_acks_late=True,
+        task_reject_on_worker_lost=True,
+        worker_hijack_root_logger=False,
+        task_serializer="json",
+        accept_content=["json"],
+    )
+    register_celery_telemetry()
+
+
+    @celery_app.task(
+        bind=True,
+        name="billing.sync_invoice",
+        autoretry_for=(TimeoutError,),
+        retry_backoff=True,
+        retry_kwargs={"max_retries": 3},
+    )
+    def sync_invoice(self, invoice_id: str) -> dict[str, str]:
+        logger.info("invoice.sync.started", extra={"invoice_id": invoice_id, "retries": self.request.retries})
+        return {"status": "synced"}
+    ```
+
+    </CodeGroup>
+
+    Start a worker with `celery -A celery_app worker --loglevel=info --concurrency=4`.
+    Each forked worker child calls `init_worker_telemetry()` after `fork()` and
+    flushes queued logs, metrics, and issues when `worker_process_shutdown` or
+    `worker_shutdown` runs.
+
+    **Checkpoint:** run one succeeding task and one failing task against staging.
+    LogBrew receives `celery.task.completed`, `celery.task.failed`,
+    `celery.task.events`, `celery.task.duration_ms`, and an unhandled
+    `celery.task` issue containing `task_id`, `task_name`, `retries`, and
+    `queue` with zero task arguments or broker credentials.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify zero-leak capture and distributed spans offline</h2>
+
+Prove in CI before deployment that synthetic `args`, `kwargs`, `retval`,
+`broker_url`, and `result_backend` secrets never appear in `client.preview_json()`
+and that shutdown flushes cleanly through `RecordingTransport.always_accept()`.
+For automatic producer-to-worker W3C `traceparent` spans and queue-wait timing
+without custom signal handlers, attach
+`instrument_celery_worker_processes_with_logbrew()` from `logbrew-sdk` (passing
+`automatic_delivery=False` in `client_factory`).
+
+<CodeGroup>
+
+```python test_celery_observability.py
+from __future__ import annotations
+
+import json
+import logging
+from types import SimpleNamespace
+
+from logbrew_sdk import RecordingTransport
+
+import celery_observability as obs
+
+
+def test_celery_signals_redact_args_and_flush() -> None:
+    transport = RecordingTransport.always_accept()
+    client = obs.init_worker_telemetry(
+        api_key="lbw_ingest_test_placeholder",
+        transport=transport,
+        automatic_delivery=False,
+    )
+    assert client is not None
+
+    secret_email = "alice@example.com"
+    secret_token = "tok_secret_999"
+    secret_broker = "amqp://app:SYNTHETIC_BROKER_PASS@127.0.0.1:5672//"
+    secret_backend = "redis://:SYNTHETIC_REDIS_PASS@127.0.0.1:6379/0"
+
+    task = SimpleNamespace(
+        name="billing.sync_invoice",
+        request=SimpleNamespace(
+            id="task-req-001",
+            retries=1,
+            delivery_info={"routing_key": "billing", "exchange": "billing.ex"},
+        ),
+        app=SimpleNamespace(conf=SimpleNamespace(broker_url=secret_broker, result_backend=secret_backend)),
+    )
+    logging.getLogger("workers.celery").info("invoice.sync.started", extra={"invoice_id": "inv_42"})
+
+    obs.on_task_prerun(sender=task, task_id="task-req-001", task=task, args=[secret_email], kwargs={"api_token": secret_token})
+    obs.on_task_retry(sender=task, request=task.request, reason=TimeoutError("gateway timeout"))
+    obs.on_task_failure(sender=task, task_id="task-req-001", exception=RuntimeError("upstream rejected"), args=[secret_email], kwargs={"api_token": secret_token})
+    obs.on_task_postrun(sender=task, task_id="task-req-001", task=task, state="FAILURE", retval=f"secret_{secret_token}")
+
+    preview = client.preview_json()
+    obs.shutdown_worker_telemetry()
+
+    assert len(transport.sent_bodies) == 1
+    for secret in (secret_email, secret_token, secret_broker, secret_backend):
+        assert secret not in preview
+
+    batch = json.loads(preview)
+    messages = {e["attributes"].get("message") for e in batch["events"] if e["type"] == "log"}
+    assert {"invoice.sync.started", "celery.task.retry", "celery.task.failed", "celery.task.completed"} <= messages
+    assert {"log", "metric", "issue"} <= {e["type"] for e in batch["events"]}
+```
+
+```python celery_spans.py
+from __future__ import annotations
+
+import os
+
+from celery import Celery
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    celery_worker_persistent_queue_directory,
+    instrument_celery_worker_processes_with_logbrew,
+)
+
+celery_app = Celery("billing-worker", broker=os.environ["CELERY_BROKER_URL"])
+
+# Child-owned W3C traceparent spans, queueWaitMs timing, and worker-slot shutdown flushes.
+instrument_celery_worker_processes_with_logbrew(
+    celery_app,
+    client_factory=lambda: LogBrewClient.create(
+        automatic_delivery=False,
+        persistent_queue_directory=celery_worker_persistent_queue_directory("/var/lib/billing-worker/logbrew"),
+    ),
+    transport_factory=HttpTransport,
+)
+```
+
+</CodeGroup>
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Prefork-safe client init | Create `LogBrewClient` and `LogBrewLoggingHandler` inside `worker_process_init`, never at import time | Prevents dead delivery threads and post-fork ownership errors across prefork children. |
+| Raw payload exclusion | Ignore `args`, `kwargs`, and `retval` in `task_prerun`, `task_postrun`, and `task_failure` | Keeps customer emails, API tokens, and sensitive task payloads out of LogBrew. |
+| Broker and backend URL safety | Never log `broker_url`, `result_backend`, or raw connection errors containing DSNs | Prevents RabbitMQ and Redis credentials from leaking into logs or issues. |
+| Crash-safe task delivery | Set `task_acks_late = True` and `task_reject_on_worker_lost = True` on idempotent tasks | Requeues unfinished tasks after worker OOM or `SIGKILL` instead of losing them. |
+| Ordered shutdown flush | Remove and close `LogBrewLoggingHandler`, then call `client.shutdown()` on `worker_process_shutdown` and `worker_shutdown` | Flushes final failure issues and duration metrics before the worker process exits. |
+
+LogBrew also redacts common secret patterns and sensitive metadata keys
+server-side. See [Safe capture](/guides/safe-capture) and
+[Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm API connectivity, authentication, project access, and ingest
+    readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`,
+    `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read Celery logs, metrics, traces, and issues">
+    Query `celery.task` events, inspect event count and duration metrics, read
+    task traces, or stream live failures with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service billing-worker --search "celery.task" --since 15m --json
+    logbrew read metrics --name celery.task.events --since 15m --json
+    logbrew read metrics --name celery.task.duration_ms --since 15m --json
+    logbrew read traces --service billing-worker --since 15m --json
+    logbrew read issues --service billing-worker --since 15m --json
+    logbrew watch logs --severity warning,error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns `celery.task.completed`,
+    `celery.task.retry`, and `celery.task.failed` entries with `task_id`,
+    `task_name`, `retries`, and `queue`, `logbrew read metrics` returns
+    `celery.task.events` and `celery.task.duration_ms`, and
+    `logbrew read issues` lists unhandled `celery.task` exceptions.
+  </Step>
+
+  <Step title="Triage task retries and failures with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at
+    `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write,
+    and 3 destructive). Entry tools (`projects_list`, `issues_list`, and
+    `issues_investigate`) load immediately, while `logs_list`, `traces_list`,
+    and `metrics_list` load on demand:
+
+    ```text
+    In my billing-worker LogBrew project, group celery.task.retry and celery.task.failed logs from the last 24 hours by task_name, queue, and error_type, compare against open issues, and list tasks with rising celery.task.duration_ms. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and
+    read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Post-fork error or silent delivery stop in prefork workers | `LogBrewClient.create()` ran in the parent process before `fork()`. | Initialize `LogBrewClient` inside `worker_process_init` or use `instrument_celery_worker_processes_with_logbrew()`. |
+| Customer emails, tokens, or broker passwords appear in logs | Signal handlers logged raw `args`, `kwargs`, `retval`, or `broker_url` / `result_backend`. | Record only `task.request.id`, `task.name`, `retries`, and `delivery_info` queue names, and assert `client.preview_json()` in CI. |
+| Worker logs never reach LogBrew after startup | Celery's default `worker_hijack_root_logger = True` replaced application log handlers. | Set `worker_hijack_root_logger = False` and attach `LogBrewLoggingHandler` in `worker_process_init`. |
+| Final `task_failure` issues or metrics vanish on scale-down | Worker exited without closing the logging handler and flushing `LogBrewClient`. | Connect `shutdown_worker_telemetry()` to both `worker_process_shutdown` (prefork) and `worker_shutdown` (solo or threads). |
+| In-flight tasks vanish after worker OOM or `SIGKILL` | Early acknowledgment removed messages from the broker before execution finished. | Enable `task_acks_late = True` and `task_reject_on_worker_lost = True` on idempotent tasks. |
+| `instrument_celery_worker_processes_with_logbrew()` raises `configuration_error` | `client_factory` kept `automatic_delivery=True` or direct app instrumentation was already installed. | Pass `automatic_delivery=False` in `client_factory` and attach only one Celery instrumentation helper per app. |
+
+Related docs: [APScheduler](/guides/apscheduler),
+[Python logging](/guides/python-logging),
+[Send Python logs to LogBrew](/guides/send-python-logs),
+[Redis](/guides/redis), [RabbitMQ](/guides/rabbitmq),
+[Django](/guides/django), [FastAPI](/guides/fastapi), [Flask](/guides/flask),
+[Apache Airflow](/guides/airflow), [BullMQ](/guides/bullmq),
+[Sidekiq](/guides/sidekiq), [pytest](/guides/pytest),
+[Safe capture](/guides/safe-capture),
+[Structured logging](/concepts/structured-logging),
+[Alerting](/guides/alerting), [Live tail](/guides/live-tail),
+[OpenTelemetry (OTLP)](/guides/opentelemetry),
+[SDK integration](/guides/sdk-ingestion),
+[Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli),
+and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Python logging guide](https://logbrew.co/en/guides/python-logging),
+[Trace ID propagation guide](https://logbrew.co/en/guides/trace-id),
+[Alerting guide](https://logbrew.co/en/guides/alerting),
+and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
