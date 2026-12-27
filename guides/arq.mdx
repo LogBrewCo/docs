@@ -1,0 +1,507 @@
+---
+title: "Python Arq logging, traces and errors"
+sidebarTitle: "Arq"
+description: "Observe Python Arq 0.28 async Redis workers with logbrew-sdk 0.1.38. Trace W3C context, job hooks, Retry vs terminal issues, and safe shutdown."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier, no card needed.
+
+A Python [Arq](https://arq-docs.helpmanual.io/) (`0.28.0`) worker runs `asyncio` background jobs and cron tasks over [Redis](/guides/redis). Without dedicated hooks, queued jobs lose the producer's W3C `traceparent`, queue delays stay invisible during traffic bursts, transient `arq.Retry` deferrals trigger noisy alerts, the built-in `arq.worker` logger prints raw `args`, `kwargs`, and exception strings containing sensitive values, and worker shutdown drops buffered batches. Combine `on_startup`, `on_shutdown`, `on_job_start`, and `on_job_end` hooks plus an `observe_job` decorator with `logbrew-sdk` (`0.1.38`) to carry `traceparent` through job kwargs into `ctx` and `use_logbrew_trace`, record low-cardinality `arq.job.queue_wait_ms` and `arq.job.duration_ms` histograms, log transient `Retry` attempts at `warning` with `0` issues, open `1` redacted `arq.job` issue on terminal failures, and flush queued telemetry on shutdown.
+
+| Arq signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Enqueue and worker trace | `enqueue_with_trace` passing `traceparent` in job kwargs; `observe_job` binding `ctx["logbrew_trace"]` and `use_logbrew_trace` | Traces, logs | Producer `traceId` linked across retries, job spans, and scoped application logs |
+| Queue wait and duration | `on_job_start` reading `ctx["enqueue_time"]`; `on_job_end` emitting `arq.job.queue_wait_ms` and `arq.job.duration_ms` | Metrics, traces | Redis queue backlog delays and async task latency without `job_id` cardinality spikes |
+| `Retry` vs terminal failures | Catch `arq.Retry` (`warning` when `job_try < max_tries`, terminal issue on exhaustion); catch unhandled exceptions once | Logs, issues | `warning` log (`arq.job.retrying`) with `0` issues on retry; `error` log plus `1` grouped `arq.job` issue on failure |
+| PII and argument scrubbing | Scoped `LogBrewLoggingHandler` (`propagate = False`), `TraceContextFilter`, `include_exception_text=False`, and `sanitize_text(...)` | Logs, issues | Prevents raw `arq.worker` argument dumps, emails, `Authorization`, `Bearer`, passwords, and Redis URLs from leaking |
+| Worker startup and drain | `on_startup` initializing `LogBrewArqRuntime` in `ctx`; `on_shutdown` calling `runtime.shutdown()` | Logs, traces, metrics, issues | PID-scoped `LogBrewClient` per worker process and drained final HTTP batches on worker stop |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+Use Python `3.10` or newer, `arq` (`0.28.0`), and `logbrew-sdk` (`0.1.38`). Create a project and a `server` ingest key with the [LogBrew CLI](/guides/cli). See [Project key kinds](/guides/verify-setup#project-key-kinds) for key scopes. Store `LOGBREW_SERVER_API_KEY` and `ARQ_REDIS_URL` in your secret manager or an owner-only `0600` file, and keep them out of source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" \
+  --json
+python3 -m pip install "arq>=0.28.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_ENVIRONMENT="production"
+export ARQ_REDIS_URL="redis://127.0.0.1:6379/0"
+```
+
+When you omit `api_key` in `LogBrewClient.create(...)`, the SDK reads `LOGBREW_SERVER_API_KEY` from the environment automatically. If you only need enqueue and process spans without custom latency histograms or `Retry` classification, `logbrew-sdk` (`0.1.38`) also exports `instrument_arq_pool_with_logbrew_spans(pool, client=client)` and `instrument_arq_worker_with_logbrew_spans(worker, client=client)`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Wire Arq lifecycle hooks, retries, and trace propagation</h2>
+
+Save `pyproject.toml`, `observability.py`, and `worker.py`, then start workers with `arq worker.WorkerSettings`.
+
+- **Worker startup and shutdown hooks:** `on_startup` initializes `LogBrewArqRuntime` per `os.getpid()` and stores it at `ctx["logbrew_runtime"]`. `on_shutdown` removes the scoped logging handler and calls `runtime.shutdown()` to flush queued batches before the worker exits.
+- **Job timing and span hooks (`on_job_start` and `on_job_end`):** `on_job_start` captures `time.perf_counter()` and computes `arq.job.queue_wait_ms` from `ctx["enqueue_time"]`. Because Arq runs each job inside a child `asyncio.Task`, mutations to `contextvars` inside the job do not flow back to `on_job_end`; storing `ctx["logbrew_trace"]`, `ctx["logbrew_function"]`, and `ctx["logbrew_status"]` on `ctx` lets `on_job_end` emit `arq.process <function>` spans and low-cardinality `arq.job.queue_wait_ms` and `arq.job.duration_ms` histograms for every attempt.
+- **W3C `traceparent` through job kwargs and `ctx`:** `enqueue_with_trace` reads `get_active_logbrew_trace()` from your [FastAPI](/guides/fastapi), [Litestar](/guides/litestar), or [Sanic](/guides/sanic) handler, emits `arq.enqueue <function>`, and forwards `traceparent` in job kwargs. `observe_job` pops `traceparent` before calling the job coroutine, enters `use_logbrew_trace(trace)` inside the job task, and keeps the same `traceId` across `Retry` attempts because Arq replays the stored job kwargs on retry.
+- **`Retry` warnings vs terminal issues:** Raising `Retry(defer=...)` while `ctx["job_try"] < max_tries` logs `arq.job.retrying` at `warning` with `0` issues and records metric `status="retry"`. Raising `Retry` on the final try (`job_try >= max_tries`) or raising any unhandled exception logs `arq.job.failed` at `error` and opens `1` grouped `arq.job` issue with `message=sanitize_text(str(exc)) or "[redacted]"` so every `exceptionChain` entry stays `messageState: "redacted"`.
+- **Scoped logging and PII scrubbing:** Attach `LogBrewLoggingHandler` only to your application logger (`billing.jobs`) with `propagate = False` and `include_exception_text=False`. Never attach it to the root logger or `arq.worker`, because `arq.worker` logs raw serialized `args`, `kwargs`, results, and exception strings.
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "billing-worker"
+version = "1.3.0"
+requires-python = ">=3.10"
+dependencies = [
+  "arq>=0.28.0",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python observability.py
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import re
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from arq import Retry
+from arq.connections import ArqRedis
+from arq.jobs import Job
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+ARQ_VERSION = "0.28.0"
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|redis://\S+|postgres://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewArqRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "billing-worker",
+        service_version: str = "1.3.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "billing.jobs",
+        queue_name: str = "arq:queue",
+        default_max_tries: int = 5,
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self.queue_name = queue_name
+        self.default_max_tries = default_max_tries
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "arq", "version": ARQ_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "arq.log", "framework": "arq"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+async def enqueue_with_trace(
+    pool: ArqRedis,
+    runtime: LogBrewArqRuntime,
+    function_name: str,
+    *args: Any,
+    _queue_name: str | None = None,
+    **kwargs: Any,
+) -> Job | None:
+    active = get_active_logbrew_trace()
+    trace = active if active is not None else create_logbrew_trace_context()
+    kwargs["traceparent"] = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+    queue_name = _queue_name or runtime.queue_name
+    job = await pool.enqueue_job(function_name, *args, _queue_name=_queue_name, **kwargs)
+    runtime.client.span(
+        f"arq_enq_{uuid.uuid4().hex}",
+        _utc_now(),
+        span_attributes_from_trace_context(
+            trace,
+            name=f"arq.enqueue {function_name}",
+            status="ok",
+            duration_ms=0.0,
+            metadata={
+                "source": "arq.producer",
+                "framework": "arq",
+                "queue_name": queue_name,
+                "function": function_name,
+                "job_id": job.job_id if job is not None else "duplicate",
+            },
+        ),
+    )
+    return job
+
+
+def observe_job(
+    *,
+    max_tries: int | None = None,
+    name: str | None = None,
+) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
+    def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        job_name = name or fn.__name__
+
+        @functools.wraps(fn)
+        async def wrapper(ctx: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            runtime: LogBrewArqRuntime = ctx["logbrew_runtime"]
+            incoming = kwargs.pop("traceparent", None)
+            try:
+                trace = create_logbrew_trace_context(incoming if isinstance(incoming, str) else None)
+            except Exception:
+                trace = create_logbrew_trace_context()
+
+            ctx["logbrew_trace"] = trace
+            ctx["logbrew_function"] = job_name
+            ctx["logbrew_status"] = "ok"
+            job_try = int(ctx.get("job_try", 1))
+            effective_max_tries = max_tries if max_tries is not None else runtime.default_max_tries
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "arq.worker",
+                "framework": "arq",
+                "queue_name": runtime.queue_name,
+                "function": job_name,
+                "job_id": str(ctx.get("job_id", "unknown")),
+                "job_try": job_try,
+                "max_tries": effective_max_tries,
+            }
+
+            with use_logbrew_trace(trace):
+                try:
+                    return await fn(ctx, *args, **kwargs)
+                except Retry as exc:
+                    is_terminal = job_try >= effective_max_tries
+                    ctx["logbrew_status"] = "error" if is_terminal else "retry"
+                    retry_meta = {**meta, "errorType": "Retry", "terminal": is_terminal}
+                    if is_terminal:
+                        runtime.client.log(
+                            f"arq_err_{ev_id}",
+                            now,
+                            {"message": "arq.job.failed", "level": "error", "logger": "arq.worker", "metadata": retry_meta},
+                        )
+                        runtime.client.issue(
+                            f"arq_iss_{ev_id}",
+                            now,
+                            create_issue_attributes_from_exception(
+                                exc,
+                                title=f"RetryExhausted: {job_name}",
+                                message=f"Max {effective_max_tries} tries reached for {job_name}",
+                                mechanism="arq.job",
+                                handled=False,
+                                metadata=retry_meta,
+                            ),
+                        )
+                    else:
+                        runtime.client.log(
+                            f"arq_retry_{ev_id}",
+                            now,
+                            {"message": "arq.job.retrying", "level": "warning", "logger": "arq.worker", "metadata": retry_meta},
+                        )
+                    raise
+                except Exception as exc:
+                    ctx["logbrew_status"] = "error"
+                    err_meta = {**meta, "errorType": type(exc).__name__, "terminal": True}
+                    runtime.client.log(
+                        f"arq_err_{ev_id}",
+                        now,
+                        {"message": "arq.job.failed", "level": "error", "logger": "arq.worker", "metadata": err_meta},
+                    )
+                    runtime.client.issue(
+                        f"arq_iss_{ev_id}",
+                        now,
+                        create_issue_attributes_from_exception(
+                            exc,
+                            title=f"{type(exc).__name__}: {job_name}",
+                            message=sanitize_text(str(exc)) or "[redacted]",
+                            mechanism="arq.job",
+                            handled=False,
+                            metadata=err_meta,
+                        ),
+                    )
+                    raise
+
+        return wrapper
+
+    return decorator
+
+
+def make_worker_hooks(runtime: LogBrewArqRuntime) -> dict[str, Callable[[dict[str, Any]], Awaitable[None]]]:
+    async def on_startup(ctx: dict[str, Any]) -> None:
+        runtime.start()
+        ctx["logbrew_runtime"] = runtime
+
+    async def on_shutdown(ctx: dict[str, Any]) -> None:
+        runtime.shutdown()
+
+    async def on_job_start(ctx: dict[str, Any]) -> None:
+        ctx["logbrew_start"] = time.perf_counter()
+        ctx["logbrew_status"] = "ok"
+        enqueue_time = ctx.get("enqueue_time")
+        if isinstance(enqueue_time, datetime):
+            if enqueue_time.tzinfo is None:
+                enqueue_time = enqueue_time.replace(tzinfo=timezone.utc)
+            wait_ms = max(0.0, (datetime.now(timezone.utc) - enqueue_time).total_seconds() * 1000.0)
+        else:
+            wait_ms = 0.0
+        ctx["logbrew_queue_wait_ms"] = round(wait_ms, 2)
+
+    async def on_job_end(ctx: dict[str, Any]) -> None:
+        trace = ctx.get("logbrew_trace") or create_logbrew_trace_context()
+        function_name = str(ctx.get("logbrew_function", "unknown"))
+        status = str(ctx.get("logbrew_status", "ok"))
+        start = float(ctx.get("logbrew_start", time.perf_counter()))
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        queue_wait_ms = float(ctx.get("logbrew_queue_wait_ms", 0.0))
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        span_meta = {
+            "source": "arq.worker",
+            "framework": "arq",
+            "queue_name": runtime.queue_name,
+            "function": function_name,
+            "job_id": str(ctx.get("job_id", "unknown")),
+            "job_try": int(ctx.get("job_try", 1)),
+            "queue_wait_ms": queue_wait_ms,
+            "status": status,
+        }
+        runtime.client.span(
+            f"arq_span_{ev_id}",
+            now,
+            span_attributes_from_trace_context(
+                trace,
+                name=f"arq.process {function_name}",
+                status="error" if status in ("error", "retry") else "ok",
+                duration_ms=duration_ms,
+                metadata=span_meta,
+            ),
+        )
+        runtime.client.metric(
+            f"arq_wait_{ev_id}",
+            now,
+            {
+                "name": "arq.job.queue_wait_ms",
+                "description": "Time spent in the Arq Redis queue before worker execution.",
+                "kind": "histogram",
+                "value": queue_wait_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": runtime.queue_name, "function": function_name},
+            },
+        )
+        runtime.client.metric(
+            f"arq_dur_{ev_id}",
+            now,
+            {
+                "name": "arq.job.duration_ms",
+                "description": "Arq async job execution duration.",
+                "kind": "histogram",
+                "value": duration_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": runtime.queue_name, "function": function_name, "status": status},
+            },
+        )
+
+    return {
+        "on_startup": on_startup,
+        "on_shutdown": on_shutdown,
+        "on_job_start": on_job_start,
+        "on_job_end": on_job_end,
+    }
+```
+
+```python worker.py
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+from arq import Retry
+from arq.connections import RedisSettings
+
+from observability import LogBrewArqRuntime, make_worker_hooks, observe_job
+
+logger = logging.getLogger("billing.jobs")
+
+
+@observe_job(max_tries=3)
+async def sync_invoice(ctx: dict[str, Any], invoice_id: str) -> str:
+    logger.info("invoice.synced invoice_id=%s job_try=%s", invoice_id, ctx["job_try"])
+    return "synced"
+
+
+@observe_job(max_tries=3)
+async def flaky_webhook(ctx: dict[str, Any], webhook_id: str) -> str:
+    if ctx["job_try"] == 1:
+        raise Retry(defer=5)
+    logger.info("webhook.delivered webhook_id=%s job_try=%s", webhook_id, ctx["job_try"])
+    return "delivered"
+
+
+runtime = LogBrewArqRuntime(
+    service_name="billing-worker",
+    service_version="1.3.0",
+    default_max_tries=3,
+)
+hooks = make_worker_hooks(runtime)
+
+
+class WorkerSettings:
+    functions = [sync_invoice, flaky_webhook]
+    redis_settings = RedisSettings.from_dsn(os.environ.get("ARQ_REDIS_URL", "redis://127.0.0.1:6379/0"))
+    max_tries = 3
+    on_startup = hooks["on_startup"]
+    on_shutdown = hooks["on_shutdown"]
+    on_job_start = hooks["on_job_start"]
+    on_job_end = hooks["on_job_end"]
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery and redaction offline and with CLI or MCP</h2>
+
+Test `LogBrewArqRuntime`, `observe_job`, and `make_worker_hooks` offline with `pytest`, `fakeredis` (`FakeAsyncRedisConnection`), `ArqRedis`, and `arq.worker.Worker(burst=True, handle_signals=False)` against a local `http.server.ThreadingHTTPServer` bound to `127.0.0.1:0` so zero telemetry leaves your machine. Enqueue four jobs inside a producer `use_logbrew_trace(origin)` block: a healthy job carrying a synthetic email kwarg, a job that raises `Retry(defer=0)` once and succeeds on `job_try == 2`, a job registered with `arq.func(..., max_tries=2)` that exhausts retries, and a job that raises a chained exception containing synthetic `Authorization: Bearer ...`, password, and email strings. Run `await worker.async_run()` followed by `await worker.close()` so `on_shutdown` drains `runtime.shutdown()`. Assert that the local sink receives matching producer `traceId` values across enqueue spans, retry attempts, and `billing.jobs` logs, low-cardinality `arq.job.queue_wait_ms` and `arq.job.duration_ms` histograms, `warning` logs (`arq.job.retrying`) with `0` issues on transient retries, `1` redacted `arq.job` issue with `message: "[redacted]"` and `messageState: "redacted"` across `exceptionChain.entries`, `1` `RetryExhausted` issue on final retry exhaustion, and zero leaked secrets or emails. See [Safe capture](/guides/safe-capture) for server-side redaction rules.
+
+After starting workers (`arq worker.WorkerSettings`) with `LOGBREW_SERVER_API_KEY` set, confirm setup and query telemetry with the [LogBrew CLI](/guides/cli):
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-worker --since 15m --json
+logbrew read logs --service billing-worker --search "arq.job.retrying" --since 15m --json
+logbrew read metrics --name arq.job.duration_ms --since 15m --json
+logbrew read issues --service billing-worker --since 15m --json
+```
+
+Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` via [Connect an AI agent with MCP](/guides/mcp) to correlate `arq.job.queue_wait_ms` spikes, `arq.job.retrying` warnings, and grouped `arq.job` issues back to the producer `traceId`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Tests calling `await worker.async_run()` receive zero batches | `Worker.async_run()` skips `Worker.close()`, so `on_shutdown` never runs `runtime.shutdown()`. | Always call `await worker.close()` after `await worker.async_run()` in tests, or use `Worker.run()` in production. |
+| Worker logs leak job arguments, results, or exception secrets | `LogBrewLoggingHandler` was attached to the root logger, capturing `arq.worker` records that serialize `args` and `kwargs`. | Attach `LogBrewLoggingHandler` only to your application logger with `propagate = False` and `include_exception_text=False`. |
+| Job coroutines fail with `TypeError: unexpected keyword argument 'traceparent'` | `enqueue_with_trace` added `traceparent` to kwargs, but the job was not wrapped with `@observe_job()`. | Decorate every traced Arq task with `@observe_job()` so `kwargs.pop("traceparent", None)` consumes the header before invoking the coroutine. |
+| `on_job_end` emits spans with a brand-new `traceId` | `use_logbrew_trace` ran inside the child job task, whose `contextvars` do not propagate back to `run_job`. | Store `ctx["logbrew_trace"]` inside `observe_job` and read it in `on_job_end` when building `span_attributes_from_trace_context`. |
+| Per-job retry exhaustion emits warnings instead of an issue | `observe_job(max_tries=...)` did not match the worker or `arq.func(..., max_tries=...)` retry ceiling. | Pass the same `max_tries` to both `observe_job(max_tries=N)` and `arq.func(fn, max_tries=N)` or `WorkerSettings.max_tries`. |
+| Metric cardinality explodes per job execution | `job_id`, customer IDs, or serialized kwargs were added to metric metadata. | Restrict `arq.job.queue_wait_ms` and `arq.job.duration_ms` labels to `queue_name`, `function`, and `status`. |
+
+Related guides: [Sanic](/guides/sanic), [Litestar](/guides/litestar), [FastAPI](/guides/fastapi), [Dramatiq](/guides/dramatiq), [Celery](/guides/celery), [APScheduler](/guides/apscheduler), [Redis](/guides/redis), [Python logging](/guides/python-logging), [Pytest](/guides/pytest), [Safe capture](/guides/safe-capture), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+</section>
