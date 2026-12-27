@@ -1,0 +1,506 @@
+---
+title: "Logging, tracce ed errori Python Litestar ASGI"
+sidebarTitle: "Litestar"
+description: "Osserva app Python Litestar 2.25 ASGI con logbrew-sdk 0.1.38. Traccia ASGIMiddleware, structlog, route template, 4xx vs 5xx e arresto sicuro."
+---
+
+<section>
+
+LogBrew è una piattaforma di osservabilità per sviluppatori e agenti di programmazione, con un piano gratuito generoso senza carta.
+
+Un servizio ASGI Python [Litestar](https://litestar.dev/) (`2.25.0`) gestisce richieste asincrone concorrenti tramite la propria tabella di routing, lo stack middleware e i gestori di eccezioni. Senza strumentazione dedicata, gli span registrano URL ad alta cardinalità come `/api/v1/orders/ord_42`, le righe JSON di `structlog` perdono l'intestazione W3C `traceparent` in ingresso, le risposte attese `404` o `422` di `HTTPException` generano avvisi rumorosi, gli errori `500` non gestiti espongono credenziali dai messaggi delle eccezioni concatenate e i riavvii dei container perdono i batch in coda prima dell'uscita. Abbina `ASGIMiddleware`, `StructLoggingConfig`, `exception_handlers` e `on_shutdown` a `logbrew-sdk` (`0.1.38`) per estrarre route template a bassa cardinalità da `scope["path_template"]`, associare `trace_id` e `span_id` W3C tramite `contextvars`, registrare le risposte `4xx` a livello `warning`, aprire 1 problema raggruppato e oscurato per i guasti `5xx`, escludere `/healthz` e svuotare la telemetria in coda allo spegnimento.
+
+| Segnale Litestar | Pattern consigliato | Destinazione | Cosa rileva |
+| --- | --- | --- | --- |
+| Route template e span | `ASGIMiddleware` che legge `scope["path_template"]` (o `scope["route_handler"]`, fallback `"/unmatched"`) | Tracce, metriche | Span di richiesta e istogrammi `http.server.duration` senza esplosione di cardinalità da ID grezzi |
+| W3C `traceparent` e `structlog` | `create_logbrew_trace_context`, `use_logbrew_trace`, `structlog.contextvars` e `StructLoggingConfig` | Tracce, log | Collega il `traceId` in ingresso tra intestazioni di risposta, righe JSON `structlog` e `LogBrewLoggingHandler` |
+| Avvisi `4xx` vs problemi `5xx` | `exception_handlers` per `HTTPException` ed `Exception` più `scope["state"]["logbrew_issue_recorded"]` | Log, problemi | Log `warning` con 0 problemi per `4xx`; log `error` più 1 problema raggruppato per `5xx` |
+| Rimozione PII e segreti | `sanitize_text(...)`, `log_exceptions="never"` e `message="[redacted]"` sui problemi | Log, problemi | Rimuove `Authorization`, `Bearer`, `api_key`, `password`, indirizzi e-mail e segreti nelle catene di eccezioni |
+| Esclusione health check | `exclude_path_pattern = ("^/healthz$",)` e `exclude_opt_key = "skip_logbrew"` | Tracce, metriche, log | Salta le sonde Kubernetes e dei load balancer senza codice ripetitivo per singola rotta |
+| Multi-worker e spegnimento | App factory (`uvicorn app:create_app --factory`) più `on_shutdown=[runtime.shutdown]` | Log, tracce, metriche, problemi | Un `LogBrewClient` per processo worker e ultimi batch HTTP svuotati su `SIGTERM` |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Prima di iniziare</h2>
+
+Usa Python `3.10` o successivo, `litestar[structlog]` (`2.25.0`), `structlog` (`26.1.0`), `uvicorn` (`0.58.0`) e `logbrew-sdk` (`0.1.38`). Crea un progetto e una chiave di ingestione `server` con la [CLI LogBrew](/it/guides/cli). Consulta [Tipi di chiavi di progetto](/it/guides/verify-setup#project-key-kinds) per gli ambiti. Conserva `LOGBREW_SERVER_API_KEY` nel tuo secret manager o in un file `0600` leggibile solo dal proprietario e tienila fuori dal controllo di versione.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "litestar[structlog]>=2.25.0" "logbrew-sdk>=0.1.38" "uvicorn>=0.58.0"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+Quando ometti `api_key` in `LogBrewClient.create(...)`, l'SDK legge automaticamente `LOGBREW_SERVER_API_KEY` dall'ambiente.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Collega middleware Litestar, structlog e gestori di eccezioni</h2>
+
+Salva `pyproject.toml`, `app.py` e `observability.py`. Avvia i processi multi-worker con una app factory (`uvicorn app:create_app --factory --workers 4`) così ogni worker possiede il proprio `LogBrewClient` e il proprio thread di invio dopo il fork.
+
+- **`ASGIMiddleware` e route template:** Litestar `2.15` e versioni successive consigliano di estendere `ASGIMiddleware` invece dei deprecati `AbstractMiddleware` e `DefineMiddleware` (usa gli hook `before_request` e `after_response` quando servono solo callback a livello di handler). Poiché Litestar esegue il middleware applicativo dopo il matching della rotta, `scope["path_template"]` contiene già `/api/v1/orders/{order_id}`. Le richieste `404` non corrispondenti saltano il middleware ed entrano in `exception_handlers`, dove `_resolve_route_template` le mappa su `"/unmatched"` invece dei percorsi grezzi.
+- **`StructLoggingConfig` limitato e `contextvars`:** Collega `LogBrewLoggingHandler` solo al logger dell'applicazione (`orders.api`) con `propagate = False` e `include_exception_text=False`, e imposta `log_exceptions="never"` in `LoggingConfig` e `StructLoggingConfig` affinché il framework non emetta traceback grezzi. In `handle(...)`, entra in `use_logbrew_trace(trace)`, associa `structlog.contextvars` (`trace_id`, `span_id`, `http_method`, `route`) e chiama `clear_contextvars()` nel blocco `finally`.
+- **Avvisi `4xx` contro un singolo problema `5xx` oscurato:** `handle_http_exception` registra le risposte `4xx` come `warning` con `sanitize_text(exc.detail)` e apre `0` problemi. Per `HTTPException` `5xx` o `Exception` non gestite, `record_issue` imposta `scope["state"]["logbrew_issue_recorded"] = True`, registra un log `error` e apre `1` problema raggruppato con `create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")`. Passare un `message` oscurato imposta inoltre `messageState: "redacted"` su ogni voce di `exceptionChain`, tenendo i segreti delle eccezioni concatenate fuori dalla telemetria mentre conserva i frame dello stack sanificati.
+- **Health check e arresto ordinato:** `exclude_path_pattern = ("^/healthz$",)` e `exclude_opt_key = "skip_logbrew"` saltano le sonde di liveness senza sovraccarico. Registra `on_shutdown=[runtime.shutdown]` (o un context manager ASGI `lifespan`) per scollegare `LogBrewLoggingHandler` ed eseguire `client.shutdown()`, svuotando i batch in coda prima dell'uscita.
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "litestar[structlog]>=2.25.0",
+  "logbrew-sdk>=0.1.38",
+  "uvicorn>=0.58.0",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import structlog
+from litestar import Litestar, Router, get
+from litestar.exceptions import NotFoundException
+from litestar.params import FromPath
+from logbrew_sdk import set_logbrew_user
+
+from observability import (
+    LogBrewLitestarRuntime,
+    LogBrewMiddleware,
+    build_exception_handlers,
+    build_struct_logging_config,
+)
+
+logger = structlog.get_logger("orders.api")
+
+
+@get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@get("/orders/{order_id:str}")
+async def get_order(order_id: FromPath[str]) -> dict[str, object]:
+    # Bind only an opaque app-owned user ID; never pass an email address or name.
+    set_logbrew_user("acct_opaque_42")
+    if order_id == "missing":
+        raise NotFoundException(detail="Order not found")
+    if order_id == "boom":
+        raise RuntimeError("Upstream payment gateway timeout")
+    logger.info("order.loaded", order_id=order_id, region="eu-central")
+    return {"ok": True, "order_id": order_id}
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> Litestar:
+    logging_config = build_struct_logging_config("orders.api")
+    logging_config.configure()
+    runtime = LogBrewLitestarRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    api_router = Router(path="/api/v1", route_handlers=[get_order])
+    return Litestar(
+        route_handlers=[healthz, api_router],
+        logging_config=logging_config,
+        middleware=[LogBrewMiddleware(runtime)],
+        exception_handlers=build_exception_handlers(runtime),
+        on_shutdown=[runtime.shutdown],
+    )
+```
+
+```python observability.py
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import structlog
+from litestar import Request, Response
+from litestar.enums import ScopeType
+from litestar.exceptions import HTTPException
+from litestar.logging import LoggingConfig, StructLoggingConfig
+from litestar.middleware import ASGIMiddleware
+from litestar.types import ASGIApp, Message, Receive, Scope, Send
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+LITESTAR_VERSION = "2.25.0"
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_route_template(scope: Scope) -> str:
+    template = scope.get("path_template")
+    if isinstance(template, str) and template:
+        return template
+    handler = scope.get("route_handler")
+    paths = getattr(handler, "paths", None)
+    if paths:
+        owner = getattr(getattr(handler, "owner", None), "path", "") or ""
+        path = f"{owner.rstrip('/')}/{sorted(paths)[0].lstrip('/')}"
+        return path if path.startswith("/") else f"/{path}"
+    return "/unmatched"
+
+
+def _extract_header(scope: Scope, target: bytes) -> str | None:
+    for key, value in scope.get("headers") or ():
+        if key.lower() == target:
+            return value.decode("latin-1").strip()
+    return None
+
+
+def inject_logbrew_trace(_logger: Any, _method: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+    trace = get_active_logbrew_trace()
+    if trace is not None:
+        event_dict.setdefault("trace_id", trace.trace_id)
+        event_dict.setdefault("span_id", trace.span_id)
+    for key, value in list(event_dict.items()):
+        if isinstance(value, str):
+            event_dict[key] = sanitize_text(value)
+    return event_dict
+
+
+def build_struct_logging_config(app_logger_name: str = "orders.api") -> StructLoggingConfig:
+    stdlib_cfg = LoggingConfig(
+        configure_root_logger=False,
+        log_exceptions="never",
+        loggers={
+            app_logger_name: {"level": "INFO", "handlers": ["queue_listener"], "propagate": False},
+        },
+    )
+    return StructLoggingConfig(
+        standard_lib_logging_config=stdlib_cfg,
+        log_exceptions="never",
+        wrapper_class=structlog.stdlib.BoundLogger,
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.stdlib.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            inject_logbrew_trace,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+
+
+class LogBrewLitestarRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.0.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        env = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": service_name, "version": service_version},
+                "framework": {"name": "litestar", "version": LITESTAR_VERSION},
+                "deployment": {"environment": env, "release": f"{service_name}@{service_version}"},
+            },
+        }
+        self.client = LogBrewClient.create(
+            api_key=api_key,
+            context=context,
+            transport=HttpTransport(endpoint=events_endpoint),
+        )
+        self.handler = LogBrewLoggingHandler(
+            self.client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "litestar.log", "framework": "litestar"},
+        )
+        self.app_logger = logging.getLogger(logger_name)
+        self.app_logger.setLevel(logging.INFO)
+        self.app_logger.propagate = False
+        if self.handler not in self.app_logger.handlers:
+            self.app_logger.addHandler(self.handler)
+
+    def shutdown(self) -> None:
+        self.app_logger.removeHandler(self.handler)
+        self.client.shutdown()
+
+
+class LogBrewMiddleware(ASGIMiddleware):
+    scopes = (ScopeType.HTTP,)
+    exclude_path_pattern = ("^/healthz$",)
+    exclude_opt_key = "skip_logbrew"
+
+    def __init__(self, runtime: LogBrewLitestarRuntime) -> None:
+        self.runtime = runtime
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
+        method = str(scope.get("method", "GET")).upper()
+        route = _resolve_route_template(scope)
+        incoming = _extract_header(scope, b"traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+
+        outgoing_tp = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+        state = scope.setdefault("state", {})
+        state["logbrew_route"] = route
+        state["logbrew_issue_recorded"] = False
+        status_code = 500
+        start = time.perf_counter()
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                headers = list(message.get("headers") or ())
+                headers.append((b"traceparent", outgoing_tp.encode("ascii")))
+                message["headers"] = headers
+            await send(message)
+
+        unhandled: BaseException | None = None
+        with use_logbrew_trace(trace):
+            structlog.contextvars.clear_contextvars()
+            structlog.contextvars.bind_contextvars(
+                trace_id=trace.trace_id,
+                span_id=trace.span_id,
+                http_method=method,
+                route=route,
+            )
+            try:
+                await next_app(scope, receive, send_wrapper)
+            except BaseException as exc:
+                unhandled = exc
+                status_code = 500
+                raise
+            finally:
+                duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                now, ev_id = _utc_now(), uuid.uuid4().hex
+                status_class = f"{status_code // 100}xx"
+                meta = {
+                    "source": "litestar.middleware",
+                    "framework": "litestar",
+                    "httpMethod": method,
+                    "routeTemplate": route,
+                    "statusCode": status_code,
+                    "statusClass": status_class,
+                }
+                self.runtime.client.span(
+                    f"ls_span_{ev_id}",
+                    now,
+                    span_attributes_from_trace_context(
+                        trace,
+                        name=f"{method} {route}",
+                        status="error" if status_code >= 500 else "ok",
+                        duration_ms=duration_ms,
+                        metadata=meta,
+                    ),
+                )
+                self.runtime.client.metric(
+                    f"ls_dur_{ev_id}",
+                    now,
+                    {
+                        "name": "http.server.duration",
+                        "description": "HTTP server request duration for Litestar routes.",
+                        "kind": "histogram",
+                        "value": duration_ms,
+                        "unit": "ms",
+                        "temporality": "delta",
+                        "metadata": {"httpMethod": method, "routeTemplate": route, "statusClass": status_class},
+                    },
+                )
+                if 400 <= status_code < 500 and not state.get("logbrew_warn_logged"):
+                    self.runtime.client.log(
+                        f"ls_warn_{ev_id}",
+                        now,
+                        {
+                            "message": "litestar.request.client_error",
+                            "level": "warning",
+                            "logger": "litestar.middleware",
+                            "metadata": meta,
+                        },
+                    )
+                elif status_code >= 500 and not state.get("logbrew_issue_recorded"):
+                    err = unhandled or RuntimeError(f"HTTP {status_code} on {route}")
+                    self.runtime.client.log(
+                        f"ls_err_{ev_id}",
+                        now,
+                        {
+                            "message": "litestar.request.server_error",
+                            "level": "error",
+                            "logger": "litestar.middleware",
+                            "metadata": {**meta, "errorType": type(err).__name__},
+                        },
+                    )
+                    self.runtime.client.issue(
+                        f"ls_iss_{ev_id}",
+                        now,
+                        create_issue_attributes_from_exception(
+                            err,
+                            title=f"{type(err).__name__}: {method} {route}",
+                            message=sanitize_text(str(err)) or "[redacted]",
+                            mechanism="litestar.middleware",
+                            handled=False,
+                            metadata=meta,
+                        ),
+                    )
+                    state["logbrew_issue_recorded"] = True
+                structlog.contextvars.clear_contextvars()
+
+
+def build_exception_handlers(runtime: LogBrewLitestarRuntime) -> dict[int | type[Exception], Any]:
+    def record_issue(request: Request[Any, Any, Any], exc: Exception, status: int, handled: bool) -> None:
+        route = str(request.scope.get("state", {}).get("logbrew_route") or _resolve_route_template(request.scope))
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "litestar.exception_handler",
+            "framework": "litestar",
+            "httpMethod": request.method,
+            "routeTemplate": route,
+            "statusCode": status,
+            "errorType": type(exc).__name__,
+        }
+        request.scope.setdefault("state", {})["logbrew_issue_recorded"] = True
+        runtime.client.log(
+            f"ls_exc_log_{ev_id}",
+            now,
+            {"message": "litestar.server_exception", "level": "error", "logger": "litestar.exception_handler", "metadata": meta},
+        )
+        runtime.client.issue(
+            f"ls_exc_iss_{ev_id}",
+            now,
+            create_issue_attributes_from_exception(
+                exc,
+                title=f"{type(exc).__name__}: {request.method} {route}",
+                message=sanitize_text(str(exc)) or "[redacted]",
+                mechanism="litestar.exception_handler",
+                handled=handled,
+                metadata=meta,
+            ),
+        )
+
+    def handle_http_exception(request: Request[Any, Any, Any], exc: HTTPException) -> Response[dict[str, Any]]:
+        status = int(exc.status_code)
+        route = str(request.scope.get("state", {}).get("logbrew_route") or _resolve_route_template(request.scope))
+        if 400 <= status < 500:
+            request.scope.setdefault("state", {})["logbrew_warn_logged"] = True
+            runtime.client.log(
+                f"ls_http_warn_{uuid.uuid4().hex}",
+                _utc_now(),
+                {
+                    "message": "litestar.http_exception",
+                    "level": "warning",
+                    "logger": "litestar.exception_handler",
+                    "metadata": {
+                        "source": "litestar.exception_handler",
+                        "framework": "litestar",
+                        "httpMethod": request.method,
+                        "routeTemplate": route,
+                        "statusCode": status,
+                        "errorType": type(exc).__name__,
+                        "reason": sanitize_text(exc.detail),
+                    },
+                },
+            )
+            return Response(content={"detail": sanitize_text(exc.detail) or "Client error"}, status_code=status)
+        record_issue(request, exc, status, handled=True)
+        return Response(content={"detail": "Internal Server Error"}, status_code=status)
+
+    def handle_unhandled(request: Request[Any, Any, Any], exc: Exception) -> Response[dict[str, Any]]:
+        record_issue(request, exc, 500, handled=False)
+        return Response(content={"detail": "Internal Server Error"}, status_code=500)
+
+    return {HTTPException: handle_http_exception, Exception: handle_unhandled}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica invio e oscuramento offline, con CLI o MCP</h2>
+
+Testa `LogBrewMiddleware` e `build_exception_handlers` offline con `pytest` e il `TestClient` di Litestar avviando un `http.server.ThreadingHTTPServer` locale su `127.0.0.1:0` e passando `http://127.0.0.1:<port>/v1/events` come `events_endpoint` così nessuna telemetria lascia la macchina. Invia 5 richieste: `/healthz`, `/api/v1/orders/ord_42?token=qs_secret_777` con intestazioni in ingresso W3C `traceparent` e `Authorization: Bearer ...`, una `NotFoundException` `404` con e-mail e token bearer sintetici, un percorso `404` inesistente e un'eccezione `500` concatenata con credenziali sintetiche. Uscire dal contesto `TestClient` esegue `on_shutdown` e svuota `client.shutdown()`. Verifica che il ricevitore locale ottenga span `GET /api/v1/orders/{order_id}` e metriche `http.server.duration`, il `traceId` originario su span e record `structlog`, log `warning` con `0` problemi per entrambe le richieste `404` (mappando il percorso sconosciuto su `"/unmatched"`), esattamente `1` problema `5xx` raggruppato con `messageState: "redacted"` su tutta la catena di eccezioni, `0` eventi per `/healthz` e zero segreti sintetici. Consulta [Acquisizione sicura](/it/guides/safe-capture) per le regole di oscuramento lato server.
+
+Dopo aver avviato Litestar (`uvicorn app:create_app --factory --workers 4`) con `LOGBREW_SERVER_API_KEY` impostata, controlla configurazione e telemetria con la [CLI LogBrew](/it/guides/cli):
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+Collega qualsiasi agente di programmazione al server MCP ospitato di LogBrew su `https://logbrew.co/mcp` tramite [Collega un agente IA con MCP](/it/guides/mcp) per correlare picchi di `http.server.duration`, avvisi `litestar.http_exception` e problemi `5xx` raggruppati al `traceId` della richiesta.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Risoluzione dei problemi</h2>
+
+| Sintomo | Causa | Soluzione |
+| --- | --- | --- |
+| Nomi di span e metriche ad alta cardinalità come `/api/v1/orders/ord_42` | La telemetria ha usato `scope["path"]` al posto del route template risolto da Litestar. | Leggi `scope["path_template"]` (fallback `scope["route_handler"]`, poi `"/unmatched"` per richieste `404` non abbinate). |
+| Ogni errore `500` non gestito apre due problemi in LogBrew | Sia `exception_handlers` sia `ASGIMiddleware` hanno chiamato `client.issue(...)` per la stessa richiesta. | Imposta `scope["state"]["logbrew_issue_recorded"] = True` in `exception_handlers` e controllalo nel blocco `finally` del middleware. |
+| Segreti delle eccezioni compaiono nei problemi o nei log di Litestar | `create_issue_attributes_from_exception` ha catturato `str(exc)` grezzo o `LogBrewLoggingHandler` è stato collegato al logger root. | Passa `message=sanitize_text(str(exc)) or "[redacted]"`, imposta `log_exceptions="never"` e collega `LogBrewLoggingHandler` solo al logger dell'app. |
+| Le righe `structlog` non hanno `trace_id` o mostrano la rotta di una richiesta precedente | `structlog.contextvars` non è stato associato dentro `use_logbrew_trace` o pulito al termine. | Chiama `structlog.contextvars.bind_contextvars(...)` in `handle(...)` e `clear_contextvars()` in `finally`. |
+| Le sonde di liveness riempiono tracce e istogrammi di durata | `LogBrewMiddleware` ha strumentato `/healthz` insieme alle rotte API. | Imposta `exclude_path_pattern = ("^/healthz$",)` oppure contrassegna le sonde con `opt={"skip_logbrew": True}` e `exclude_opt_key = "skip_logbrew"`. |
+| Gli ultimi span scompaiono su `SIGTERM` o i worker falliscono dopo il fork | Il client è stato creato all'import prima del fork o `client.shutdown()` non è stato eseguito in uscita. | Avvia Uvicorn con `--factory` affinché ogni worker esegua `create_app()` e registra `on_shutdown=[runtime.shutdown]` (o ASGI `lifespan`). |
+
+Guide correlate: [FastAPI](/it/guides/fastapi), [Django](/it/guides/django), [Flask](/it/guides/flask), [Uvicorn](/it/guides/uvicorn), [Gunicorn](/it/guides/gunicorn), [Logging in Python](/it/guides/python-logging), [Pytest](/it/guides/pytest), [SQLAlchemy](/it/guides/sqlalchemy), [Acquisizione sicura](/it/guides/safe-capture), [Verifica la configurazione](/it/guides/verify-setup), [Usa la CLI](/it/guides/cli) e [Collega un agente IA con MCP](/it/guides/mcp).
+
+</section>
