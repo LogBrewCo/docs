@@ -1,0 +1,430 @@
+---
+title: "Rust Axum 日志、链路追踪、错误与中间件"
+sidebarTitle: "Rust Axum"
+description: "在 Rust Axum 0.8 中接入 LogBrew：配置 MatchedPath 低基数链路、TowerRequestTelemetryLayer、CatchPanicLayer、4xx/5xx AppError 分类、脱敏规则及 CLI 与 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程代理的可观测性平台，提供无需绑卡的慷慨免费额度。
+
+Rust API 服务使用 `axum`（`0.8.9`）、`tower-http`（`0.7.1`）与 `tracing`（`0.1.45`）在 Tokio 工作任务上处理异步流量。直接记录原始 `req.uri().path()` 会因用户 ID 或订单 ID 导致基数爆炸；记录 `req.uri().query()`、`Authorization`、`Cookie`、`JsonRejection::body_text()` 或原始请求体会泄漏凭据与个人隐私；而处理器内的 panic 可能在未记录问题的情况下中断连接。将 `axum` 与 `logbrew` crate（`0.2.8`，`--features http,tracing,tower`）结合，可采集低基数 `MatchedPath` 链路、传播 W3C `traceparent`、通过 `CatchPanicLayer` 捕获 panic 问题、按 `IntoResponse` 区分错误类型，并在优雅退出时排空队列。
+
+| Axum 信号 | 推荐方案 | LogBrew 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 匹配路由链路与指标 | 通过 `Router::route_layer()` 挂载读取 `MatchedPath` 的 `TowerRequestTelemetryLayer` | `traces`、`metrics`、`issues` | 低基数路由模板（`/orders/{order_id}`）、W3C `traceparent`、耗时指标及 5xx `tower.response` 问题 |
+| 异步中间件与 tracing | `from_fn_with_state` 配合 `with_telemetry_context_async` 与 `TraceLayer::new_for_http()` | `traces`、`logs` | 绑定到每次 Tokio 轮询的请求标签与 `tracing` 字段，跨 `.await` 不串线 |
+| 类型化 `AppError` 与 JSON 拒绝 | 自定义 `IntoResponse` 区分 `4xx` 警告与 `5xx` 问题并按变体匹配 `JsonRejection` | `logs`、`issues` | 不含 `body_text()` 的 `JsonRejection` 变体名称，以及按链路归组的 `5xx` 故障 |
+| 处理器 panic 捕获 | `CatchPanicLayer::custom` 配合 `IssueEvent::from_panic_payload_with_mechanism` | `issues` | 将 panic 转为 `500` 响应与 `tower.catch_panic` 问题，不泄漏 panic 文本 |
+| 离线载荷校验 | `LogBrewClient::builder()`、`preview_json()` 与 `RecordingTransport::always_accept()` | 本地 `cargo test` | 验证令牌、Cookie、查询参数与原始 JSON 绝不进入上报批次 |
+
+- **通过 `Router::route_layer()` 而非 `Router::layer()` 挂载 `TowerRequestTelemetryLayer`。** Axum 在路由阶段填充 `MatchedPath`，使用 `route_layer()` 才能记录 `/orders/{order_id}`（Axum 0.8 花括号语法）而非原始 `/orders/ord_123` 路径。
+- **严禁将查询字符串、鉴权请求头与原始请求体写入遥测。** 切勿记录 `req.uri().query()`、`Authorization`、`Cookie`、`JsonRejection::body_text()` 或原始载荷；在 `LogBrewTracingLayer` 仅放行 `route_template`、`http_method`、`status_code`、`error_kind` 与 `rejection_kind`。
+- **区分 `4xx` 警告与 `5xx` 问题，并在停机时排空队列。** 将 `4xx` 客户端拒绝记为 `warn`，将 `5xx` 服务端故障和 `CatchPanicLayer` panic 记为问题，并在 `axum::serve(...).with_graceful_shutdown(...)` 返回后调用 `client.shutdown_owned()?`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Rust `1.88` 或更高版本（edition `2024`，`logbrew` `0.2.8` 所需），搭配 `axum`（`0.8.9`）、`tower-http`（`0.7.1`）、`tracing`（`0.1.45`）与 Tokio。
+- 通过 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 上报密钥（`lbw_ingest_...`）。`sdk` 密钥同样支持 SDK 上报，而 `read` 密钥仅可查询遥测。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 存入密钥管理系统或权限为 `0600` 的本机文件，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime rust --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+```
+
+添加 `logbrew`（`--features http,tracing,tower`）、`axum`、`tower-http`、Tokio 与 `tracing` 依赖：
+
+```bash
+cargo add logbrew --features http,tracing,tower
+cargo add axum serde_json tracing tracing-subscriber
+cargo add serde --features derive
+cargo add tower-http --features trace,catch-panic
+cargo add tokio --features macros,rt-multi-thread,signal
+```
+
+在 `LogBrewClient::builder(...)` 上省略 `.api_key(...)` 时，`build()` 与 `build_with_owned_transport(...)` 都会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Axum 中间件、类型化错误与 panic 捕获</h2>
+
+通过 `Router::route_layer()` 挂载 `TowerRequestTelemetryLayer`、`CatchPanicLayer`、`TraceLayer` 与异步 `from_fn_with_state` 中间件，使所有 Span、日志、指标与问题共享匹配路由模板和 W3C `traceparent` 上下文。
+
+<Steps>
+  <Step title="添加类型化 AppError、隐私安全中间件与 Router 配置">
+    保存 `src/error.rs`、`src/middleware.rs` 与 `src/main.rs`。`AppError` 将 `4xx` 客户端拒绝记为 `warn`（按变体匹配 `JsonRejection`，绝不调用 `.body_text()`），仅将 `5xx` 服务端故障提升为 `tracing::error!`，由 `LogBrewTracingLayer::with_error_issues()` 生成类型化问题。`request_context_middleware` 使用 `with_telemetry_context_async` 包装 `next.run(req)`，避免跨 `.await` 持有同步守卫。`build_catch_panic_layer` 通过 `IssueEvent::from_panic_payload_with_mechanism` 记录 panic 而不格式化 panic 文本。如需在 Axum 处理器后采集数据库慢查询与连接池指标，参见 [Rust SQLx](/zh-Hans/guides/sqlx)、[Rust SeaORM](/zh-Hans/guides/sea-orm) 与 [Rust Diesel](/zh-Hans/guides/diesel)。
+
+    <CodeGroup>
+    ```rust src/error.rs
+    use axum::{Json, extract::rejection::JsonRejection, http::StatusCode, response::{IntoResponse, Response}};
+    use serde_json::json;
+
+    #[derive(Debug)]
+    pub enum AppError {
+        InvalidJson(&'static str),
+        NotFound,
+        UpstreamFailed(&'static str),
+    }
+
+    pub fn classify_json_rejection(rejection: &JsonRejection) -> &'static str {
+        // Never log rejection.body_text() or Display output: both can echo raw request JSON.
+        match rejection {
+            JsonRejection::JsonDataError(_) => "json_data_error",
+            JsonRejection::JsonSyntaxError(_) => "json_syntax_error",
+            JsonRejection::MissingJsonContentType(_) => "missing_json_content_type",
+            JsonRejection::BytesRejection(_) => "bytes_rejection",
+            _ => "json_rejection",
+        }
+    }
+
+    impl From<JsonRejection> for AppError {
+        fn from(rejection: JsonRejection) -> Self {
+            Self::InvalidJson(classify_json_rejection(&rejection))
+        }
+    }
+
+    impl IntoResponse for AppError {
+        fn into_response(self) -> Response {
+            match self {
+                Self::InvalidJson(kind) => {
+                    tracing::warn!(error_kind = "invalid_json", rejection_kind = kind, status_code = 400_u16, "axum.request.rejected");
+                    (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_json", "kind": kind }))).into_response()
+                }
+                Self::NotFound => {
+                    tracing::warn!(error_kind = "not_found", status_code = 404_u16, "axum.request.not_found");
+                    (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+                }
+                Self::UpstreamFailed(code) => {
+                    tracing::error!(error_kind = code, status_code = 502_u16, "axum.upstream.failed");
+                    (StatusCode::BAD_GATEWAY, Json(json!({ "error": "upstream_unavailable" }))).into_response()
+                }
+            }
+        }
+    }
+    ```
+
+    ```rust src/middleware.rs
+    use axum::body::Body;
+    use axum::extract::{MatchedPath, State};
+    use axum::http::{Request, StatusCode};
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use logbrew::{IssueEvent, LogBrewClient, TelemetryContext, with_telemetry_context_async};
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+    use tower_http::catch_panic::CatchPanicLayer;
+    use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
+    use tower_http::trace::TraceLayer;
+
+    #[derive(Clone)]
+    pub struct AppState {
+        pub client: Arc<Mutex<LogBrewClient>>,
+    }
+
+    pub fn matched_route(req: &Request<Body>) -> String {
+        req.extensions()
+            .get::<MatchedPath>()
+            .map_or_else(|| "unmatched".to_owned(), |path| path.as_str().to_owned())
+    }
+
+    pub async fn request_context_middleware(
+        State(_state): State<AppState>,
+        req: Request<Body>,
+        next: Next,
+    ) -> Response {
+        // Read only matched route templates and method. Never read query strings,
+        // Authorization, Cookie headers, or request bodies into telemetry tags.
+        let ctx = TelemetryContext::new()
+            .with_tag("route_template", matched_route(&req))
+            .with_tag("http_method", req.method().as_str().to_owned());
+
+        match with_telemetry_context_async(ctx, next.run(req)) {
+            Ok(scoped) => scoped.await,
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "telemetry context error").into_response(),
+        }
+    }
+
+    pub fn build_trace_layer() -> TraceLayer<
+        SharedClassifier<ServerErrorsAsFailures>,
+        impl Fn(&Request<Body>) -> tracing::Span + Clone,
+    > {
+        TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+            let route = matched_route(req);
+            tracing::info_span!(
+                "http.request",
+                http_method = %req.method(),
+                route_template = %route,
+            )
+        })
+    }
+
+    pub fn build_catch_panic_layer(
+        client: Arc<Mutex<LogBrewClient>>,
+    ) -> CatchPanicLayer<impl FnMut(Box<dyn Any + Send + 'static>) -> Response + Clone> {
+        CatchPanicLayer::custom(move |payload: Box<dyn Any + Send + 'static>| {
+            let issue = IssueEvent::from_panic_payload_with_mechanism(
+                &*payload,
+                "tower.catch_panic",
+                false,
+            );
+            if let Ok(mut guard) = client.lock() {
+                let _ = guard.issue("evt_axum_panic", "2026-06-02T10:00:00Z", issue);
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        })
+    }
+    ```
+
+    ```rust src/main.rs
+    mod error;
+    mod middleware;
+
+    use axum::body::Body;
+    use axum::extract::rejection::JsonRejection;
+    use axum::extract::{Path, State};
+    use axum::http::{Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use error::AppError;
+    use logbrew::{
+        AutomaticDeliveryConfig, HttpTransport, HttpTransportConfig, LogBrewClient,
+        LogBrewTracingLayer, TelemetryContext, TelemetryDeployment, TelemetryNamedVersion,
+        TelemetryResource, TowerRequestIds, TowerRequestTelemetryLayer,
+    };
+    use middleware::{AppState, build_catch_panic_layer, build_trace_layer, matched_route};
+    use serde::{Deserialize, Serialize};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tracing_subscriber::prelude::*;
+
+    #[derive(Deserialize)]
+    struct CreateOrderInput {
+        sku: String,
+        qty: u32,
+    }
+
+    #[derive(Serialize)]
+    struct OrderResponse {
+        status: &'static str,
+        sku: String,
+        qty: u32,
+    }
+
+    async fn get_order(
+        State(_state): State<AppState>,
+        Path(order_id): Path<String>,
+    ) -> Result<Json<OrderResponse>, AppError> {
+        if order_id == "missing" {
+            return Err(AppError::NotFound);
+        }
+        Ok(Json(OrderResponse { status: "ok", sku: "sku_sample".to_owned(), qty: 1 }))
+    }
+
+    async fn create_order(
+        State(_state): State<AppState>,
+        Path(_order_id): Path<String>,
+        payload: Result<Json<CreateOrderInput>, JsonRejection>,
+    ) -> Result<(StatusCode, Json<OrderResponse>), AppError> {
+        let Json(input) = payload?;
+        if input.qty == 0 {
+            return Err(AppError::UpstreamFailed("inventory_check_failed"));
+        }
+        tracing::info!(status_code = 201_u16, "axum.order.created");
+        Ok((StatusCode::CREATED, Json(OrderResponse { status: "created", sku: input.sku, qty: input.qty })))
+    }
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let transport = HttpTransport::new(HttpTransportConfig::default())?;
+        let resource_context = TelemetryContext::new().with_resource(
+            TelemetryResource::new()
+                .with_service(TelemetryNamedVersion::new("orders-api").with_version("1.2.3"))
+                .with_framework(TelemetryNamedVersion::new("axum").with_version("0.8.9"))
+                .with_deployment(
+                    TelemetryDeployment::new()
+                        .with_environment("production")
+                        .with_release("orders-api@1.2.3"),
+                ),
+        );
+
+        let client = Arc::new(Mutex::new(
+            LogBrewClient::builder("orders-api", "1.2.3")
+                .context(resource_context.clone())
+                .build_with_owned_transport(transport, AutomaticDeliveryConfig::default())?,
+        ));
+
+        let tracing_layer = LogBrewTracingLayer::new(Arc::clone(&client), || "2026-06-02T10:00:00Z".to_owned())
+            .with_span_events()
+            .with_error_issues()
+            .with_allowed_fields(["route_template", "http_method", "status_code", "error_kind", "rejection_kind"])
+            .with_logger("orders-api");
+        tracing_subscriber::registry().with(tracing_layer).init();
+
+        let logbrew_layer = TowerRequestTelemetryLayer::new(
+            Arc::clone(&client),
+            |req: &Request<Body>| matched_route(req),
+            // Replace with random 32-hex trace_id and 16-hex span_id generators in production.
+            || TowerRequestIds::new("11111111111111111111111111111111", "b7ad6b7169203331"),
+            // Replace with an RFC 3339 UTC clock in production.
+            || "2026-06-02T10:00:00Z".to_owned(),
+        )
+        .with_context(resource_context)
+        .with_error_issues();
+
+        let state = AppState { client: Arc::clone(&client) };
+        let app = Router::new()
+            .route("/orders/{order_id}", get(get_order).post(create_order))
+            .with_state(state.clone())
+            .route_layer(from_fn_with_state(state, middleware::request_context_middleware))
+            .route_layer(build_trace_layer())
+            .route_layer(build_catch_panic_layer(Arc::clone(&client)))
+            .route_layer(logbrew_layer);
+
+        let listener = TcpListener::bind("127.0.0.1:8080").await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+            .await?;
+
+        client.lock().expect("logbrew client lock").shutdown_owned()?;
+        Ok(())
+    }
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="传播 W3C traceparent 并在退出时排空队列">
+    生产环境中请将固定的时间戳与 ID 闭包替换为 RFC 3339 UTC 时钟和随机 32 位/16 位十六进制 W3C ID 生成器。入站 `traceparent` 请求头会自动传播到 Span 与响应头；先通过 `axum::serve(...).with_graceful_shutdown(...)` 排空在途请求，再调用 `client.shutdown_owned()?` 刷出剩余批次。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线校验载荷确保不泄漏个人隐私</h2>
+
+在接入线上流量前，于 `cargo test` 中结合 `tower::ServiceExt::oneshot`、`preview_json()` 与 `RecordingTransport::always_accept()` 测试 Axum 路由，证明路径 ID、查询密钥、`Authorization` 和 `Cookie` 请求头绝不会进入 LogBrew 上报批次。
+
+<CodeGroup>
+```rust tests/axum_telemetry.rs
+use axum::{Router, body::Body, extract::MatchedPath, http::{Request, StatusCode}, routing::post};
+use logbrew::{LogBrewClient, RecordingTransport, TelemetryContext, TelemetryNamedVersion, TelemetryResource, TowerRequestIds, TowerRequestTelemetryLayer};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt as _;
+
+#[tokio::test]
+async fn axum_layer_keeps_matched_path_and_drops_secrets() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Arc::new(Mutex::new(
+        LogBrewClient::builder("orders-api", "1.2.3").api_key("lbw_ingest_test_key").build()?,
+    ));
+    let layer = TowerRequestTelemetryLayer::new(
+        Arc::clone(&client),
+        |req: &Request<Body>| req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned()),
+        || TowerRequestIds::new("11111111111111111111111111111111", "b7ad6b7169203331"),
+        || "2026-06-02T10:00:00Z".to_owned(),
+    )
+    .with_context(TelemetryContext::new().with_resource(
+        TelemetryResource::new()
+            .with_service(TelemetryNamedVersion::new("orders-api").with_version("1.2.3"))
+            .with_framework(TelemetryNamedVersion::new("axum").with_version("0.8.9")),
+    ))
+    .with_error_issues();
+
+    let app = Router::new().route("/orders/{order_id}", post(|| async { StatusCode::CREATED })).route_layer(layer);
+    let response = app.oneshot(
+        Request::builder().method("POST").uri("/orders/ord_123?token=secret_tok")
+            .header("authorization", "Bearer secret_bearer")
+            .header("cookie", "session=secret_cookie")
+            .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .body(Body::empty())?,
+    ).await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let mut guard = client.lock().expect("logbrew client lock");
+    let preview = guard.preview_json()?;
+    assert!(preview.contains("/orders/{order_id}") && preview.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+    assert!(!preview.contains("ord_123") && !preview.contains("secret_tok"));
+    assert!(!preview.contains("secret_bearer") && !preview.contains("secret_cookie"));
+
+    let mut transport = RecordingTransport::always_accept();
+    assert_eq!(guard.shutdown(&mut transport)?.accepted_events, 2);
+    Ok(())
+}
+```
+</CodeGroup>
+
+LogBrew 还会在服务端对常见密钥和 Bearer 令牌进行脱敏。参见[安全采集](/zh-Hans/guides/safe-capture)与[结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时日志流与 MCP 验证上报</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）确认 API 连通性、鉴权、项目访问与上报就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 与 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="读取 Axum 链路、日志、指标与问题">
+    查询匹配路由 Span、读取关联的 `axum.` 日志、查看耗时指标，或使用[实时日志流](/zh-Hans/guides/live-tail)跟踪错误：
+
+    ```bash
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read logs --service orders-api --search "axum." --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点：** `logbrew read traces` 返回不含原始订单 ID 的 `POST /orders/{order_id}` Span，`logbrew read logs` 显示 `warn` 级别的 `axum.request.rejected` 与 `error` 级别的 `axum.upstream.failed`，且不含查询参数、鉴权请求头或原始 JSON 请求体。
+  </Step>
+
+  <Step title="通过托管 MCP 排查路由延迟、拒绝与 panic">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp`，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性工具）。入口工具（`projects_list`、`issues_list`、`issues_investigate`）即时加载，`logs_list`、`traces_list` 与 `metrics_list` 按需加载：
+
+    ```text
+    In my orders-api LogBrew project, group 5xx issues and tower.catch_panic incidents from the last 24 hours by route_template, compare p95 http.server.duration spikes against linked traces, and list the top axum.request.rejected rejection_kind counts. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 作用域参见[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Span 显示 `/orders/ord_123` 而非 `/orders/{order_id}` | `TowerRequestTelemetryLayer` 或 `TraceLayer` 在 `MatchedPath` 填充前通过 `Router::layer()` 挂载。 | 改用 `Router::route_layer()` 挂载这两个层，并使用 Axum 0.8 `{param}` 路径语法。 |
+| 查询参数、`Authorization`、`Cookie` 或原始 JSON 出现在日志中 | 中间件记录了 `req.uri().query()`、请求头或 `JsonRejection::body_text()`。 | 仅记录 `MatchedPath`、`req.method()`、状态码与 `JsonRejection` 变体名称，并用 `preview_json()` 校验。 |
+| `400` 或 `404` 响应淹没 LogBrew 问题列表 | 启用 `with_error_issues()` 时 `AppError::into_response` 以 `tracing::error!` 记录了 `4xx` 错误。 | 对 `4xx` 客户端拒绝使用 `tracing::warn!`，仅对 `5xx` 服务端故障使用 `tracing::error!`。 |
+| 并发 Tokio 请求之间链路或标签串线 | 同步 `activate_telemetry_context` 守卫跨越了 `.await` 挂起点。 | 在 `from_fn_with_state` 中使用 `with_telemetry_context_async` 包装 `next.run(req)`。 |
+| 处理器 panic 导致断连且未记录问题 | 缺少 `CatchPanicLayer`，或直接格式化 panic 文本而非构建 `IssueEvent`。 | 在 `Router::route_layer()` 中添加结合 `IssueEvent::from_panic_payload_with_mechanism` 的 `CatchPanicLayer::custom`。 |
+| 发布或收到 `SIGTERM` 时丢失末尾 Span、日志或问题 | 丢弃 `LogBrewClient` 只会停止后台线程而不会排空队列。 | 为 `axum::serve(...).with_graceful_shutdown(...)` 传入停机信号，并在 `main()` 退出前调用 `client.shutdown_owned()?`。 |
+
+相关文档：[Rust](/zh-Hans/guides/rust)、[Rust SQLx](/zh-Hans/guides/sqlx)、[Rust SeaORM](/zh-Hans/guides/sea-orm)、[Rust Diesel](/zh-Hans/guides/diesel)、[Go Gin](/zh-Hans/guides/gin)、[FastAPI](/zh-Hans/guides/fastapi)、[Hono](/zh-Hans/guides/hono)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)与[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
