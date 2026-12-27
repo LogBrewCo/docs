@@ -1,0 +1,311 @@
+---
+title: "TypeORM query lente, errori e metriche di pool"
+sidebarTitle: "TypeORM"
+description: "Registra query lente TypeORM, codici QueryFailedError, migrazioni e metriche pool pg su LogBrew senza PII o DSN, poi indaga con CLI o MCP."
+---
+
+<section>
+
+LogBrew è una piattaforma di osservabilità per sviluppatori e agenti di programmazione AI, con un generoso piano gratuito senza carta di credito.
+
+I servizi TypeScript con TypeORM (`typeorm` `1.1.4`) su [PostgreSQL](/it/guides/postgresql) (`pg` `8.23.1`) o [MySQL](/it/guides/mysql) si basano su `DataSource`, repository e migrazioni per gestire il traffico di produzione. I logger predefiniti di TypeORM stampano array `parameters` grezzi con e-mail, token di sessione e dati cliente, mentre gli errori di connessione possono esporre password dell'`url` di `DataSource` o valori `driverError.detail` di PostgreSQL. Collega un `Logger` TypeORM personalizzato, `maxQueryExecutionTime`, `databaseOperationWithLogBrewSpan()` e metriche limitate di `pg.Pool` con `@logbrew/node` (`0.1.40`) e `@logbrew/sdk` (`0.1.60`) affinché template SQL lenti, errori `QueryFailedError` classificati e pressione del pool arrivino su LogBrew senza fughe di PII o DSN.
+
+| Segnale TypeORM | Pattern consigliato | Destinazione | Cosa rileva |
+| --- | --- | --- | --- |
+| SQL lento e fallito | `Logger` personalizzato (`logQuerySlow`, `logQueryError`, `logMigration`) con `captureLogBrewLog()` e `client.issue()` | `logs`, `issues` | SQL parametrizzato, `duration_ms`, `param_count`, `error_class`, `sqlstate` e `trace_id` senza valori bind |
+| Span DB per richiesta | `databaseOperationWithLogBrewSpan()` intorno a chiamate di repository o `QueryRunner` | `traces` | Span figli `postgresql` collegati alle trace di Express, Fastify o [NestJS](/it/guides/nestjs) |
+| Saturazione del pool | Intervallo limitato che legge `PostgresDriver.master` (`pg.Pool`) tramite `client.metric()` | `metrics` | `totalCount`, `idleCount`, `in_use` e `waitingCount` prima che scadano i timeout |
+| Test zero PII | `createLogBrewNodeClient({ automaticDelivery: false })`, `client.previewJson()` e `RecordingTransport.alwaysAccept()` | Test locale | Dimostra che bind sintetici, `driverError.detail` e password DSN non entrano nei batch |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Prima di iniziare</h2>
+
+- Usa Node.js `20.19+`, `22.13+` o `24.11+` (requisito motore di `typeorm` `1.1.4`) con `pg` (`8.23.1`), `@logbrew/node` (`0.1.40`) e `@logbrew/sdk` (`0.1.60`).
+- Crea un progetto e una chiave di ingestione `server` (`lbw_ingest_...`) con la [CLI di LogBrew](/it/guides/cli) (`v0.1.102`). Anche una chiave `sdk` funziona; una chiave `read` può solo leggere la telemetria. Vedi [Tipi di chiave progetto](/it/guides/verify-setup#project-key-kinds).
+- Conserva `LOGBREW_SERVER_API_KEY` e `DATABASE_URL` nel secret manager o in un file `0600`, mai nel repository Git.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders"
+npm install typeorm pg reflect-metadata @logbrew/node @logbrew/sdk
+```
+
+In un progetto Bun installa gli stessi pacchetti con `bun add`. Quando `serverApiKey` è omesso in `createLogBrewNodeClient()`, `@logbrew/node` legge automaticamente `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT` e `LOGBREW_RELEASE`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Implementa un Logger TypeORM e DataSource senza PII</h2>
+
+L'interfaccia `Logger` di TypeORM espone 6 hook: `logQuery`, `logQueryError`, `logQuerySlow`, `logSchemaBuild`, `logMigration` e `log`. In `logQuery`, `logQueryError` e `logQuerySlow`, l'argomento `parameters` (`unknown[] | ObjectLiteral`) contiene valori bind grezzi come e-mail, token e segreti dei clienti. Mantieni `logQuery` silenzioso in produzione, imposta `maxQueryExecutionTime` affinché SQL lenti chiamino `logQuerySlow`, classifica `QueryFailedError` tramite codici strutturati del driver invece di `driverError.detail` e sopprimi stringhe grezze `url` o `password` di `DataSource` in `logSchemaBuild` e `log`.
+
+<Steps>
+  <Step title="Crea il Logger personalizzato e configura DataSource">
+    Salva `src/typeorm-logger.ts` e `src/db.ts`. `LogBrewTypeOrmLogger` acquisisce template SQL parametrizzati, conteggio parametri e metadati classificati di `QueryFailedError` senza leggere `parameters` né `driverError.detail`. `findOrderStatus()` racchiude le query del repository con `databaseOperationWithLogBrewSpan()`, tratta `EntityNotFoundError` come assenza prevista e chiude `appDataSource` e LogBrew su `SIGTERM`.
+
+    <CodeGroup>
+
+    ```ts src/typeorm-logger.ts
+    import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import { QueryFailedError, type Logger, type ObjectLiteral, type QueryRunner } from "typeorm";
+
+    type DriverErr = { code?: unknown; table?: unknown; constraint?: unknown };
+    const PG_CLASSES: Record<string, string> = {
+      "23505": "unique_violation", "23503": "foreign_key_violation", "23514": "check_violation",
+      "40P01": "deadlock_detected", "40001": "serialization_failure", "57014": "query_canceled",
+      "53300": "too_many_connections"
+    };
+
+    export const sanitizeSql = (raw: string): string => raw.replaceAll(/\s+/gu, " ").trim().slice(0, 300);
+    const paramCount = (p?: unknown[] | ObjectLiteral): number =>
+      Array.isArray(p) ? p.length : p && typeof p === "object" ? Object.keys(p).length : 0;
+
+    export function classifyTypeOrmError(error: string | Error) {
+      const d = (error instanceof QueryFailedError ? error.driverError : error) as DriverErr | undefined;
+      const code = typeof d?.code === "string" ? d.code : "";
+      return {
+        errorClass: PG_CLASSES[code] ?? (code ? "driver_error" : "typeorm_error"),
+        sqlstate: code || "UNKNOWN",
+        table: typeof d?.table === "string" ? d.table : undefined,
+        constraint: typeof d?.constraint === "string" ? d.constraint : undefined
+      };
+    }
+
+    export class LogBrewTypeOrmLogger implements Logger {
+      constructor(private readonly client: LogBrewClient, private readonly dbName: string) {}
+      logQuery(_q: string, _p?: unknown[] | ObjectLiteral, _qr?: QueryRunner): void {}
+
+      logQuerySlow(time: number, query: string, params?: unknown[] | ObjectLiteral): void {
+        const trace = getActiveLogBrewTrace();
+        captureLogBrewLog(this.client, {
+          message: "typeorm.query.slow", level: "warn", logger: "typeorm",
+          metadata: {
+            db_system: "postgresql", db_name: this.dbName, sql: sanitizeSql(query),
+            duration_ms: Math.round(time), param_count: paramCount(params),
+            ...(trace ? { trace_id: trace.traceId } : {})
+          }
+        });
+      }
+
+      logQueryError(error: string | Error, query: string, params?: unknown[] | ObjectLiteral): void {
+        const info = classifyTypeOrmError(error);
+        const trace = getActiveLogBrewTrace();
+        const metadata = {
+          db_system: "postgresql", db_name: this.dbName, sql: sanitizeSql(query),
+          param_count: paramCount(params), error_class: info.errorClass, sqlstate: info.sqlstate,
+          ...(info.table ? { table_name: info.table } : {}),
+          ...(info.constraint ? { constraint_name: info.constraint } : {}),
+          ...(trace ? { trace_id: trace.traceId } : {})
+        };
+        captureLogBrewLog(this.client, { message: "typeorm.query.failed", level: "error", logger: "typeorm", metadata });
+        this.client.issue(createIssueAttributesFromError(new Error(`typeorm query failed: ${info.errorClass}`), {
+          mechanism: "typeorm.query", handled: true, metadata
+        }));
+      }
+
+      logMigration(message: string): void {
+        captureLogBrewLog(this.client, {
+          message: "typeorm.migration", level: "info", logger: "typeorm-migration",
+          metadata: { db_name: this.dbName, event: sanitizeSql(message).slice(0, 120) }
+        });
+      }
+
+      // Drop raw startup or schema strings so DSNs and passwords never enter logs.
+      logSchemaBuild(_message: string, _qr?: QueryRunner): void {}
+      log(_level: "log" | "info" | "warn", _message: unknown, _qr?: QueryRunner): void {}
+    }
+    ```
+
+    ```ts src/db.ts
+    import "reflect-metadata";
+    import { DataSource, EntityNotFoundError } from "typeorm";
+    import { createLogBrewNodeClient, databaseOperationWithLogBrewSpan } from "@logbrew/node";
+    import { LogBrewTypeOrmLogger } from "./typeorm-logger";
+    import { Order } from "./entities/Order";
+
+    export const logbrew = createLogBrewNodeClient();
+    export const appDataSource = new DataSource({
+      type: "postgres",
+      url: process.env.DATABASE_URL,
+      synchronize: false,
+      poolSize: 25,
+      maxQueryExecutionTime: 200,
+      logging: ["error", "warn", "migration"],
+      logger: new LogBrewTypeOrmLogger(logbrew, "orders"),
+      entities: [Order],
+      migrations: ["dist/migrations/*.js"]
+    });
+
+    export async function findOrderStatus(orderId: string): Promise<string | null> {
+      try {
+        return await databaseOperationWithLogBrewSpan("orders.find_status", {
+          client: logbrew, system: "postgresql", operationKind: "SELECT", databaseName: "orders",
+          statementTemplate: "SELECT status FROM orders WHERE id = $1 LIMIT 1",
+          operation: async () => (await appDataSource.getRepository(Order).findOneByOrFail({ id: orderId })).status
+        });
+      } catch (err) {
+        if (err instanceof EntityNotFoundError) return null;
+        throw err;
+      }
+    }
+
+    process.once("SIGTERM", async () => {
+      if (appDataSource.isInitialized) await appDataSource.destroy();
+      await logbrew.shutdown();
+    });
+    ```
+
+    </CodeGroup>
+
+    **Punto di controllo:** esegui in staging una query oltre `200` ms o provoca una violazione di vincolo univoco. LogBrew riceve `typeorm.query.slow` o `typeorm.query.failed` con SQL parametrizzato, `param_count`, `error_class` e `sqlstate`, collegati allo span `postgresql` e senza valori bind.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Traccia metriche del pool e verifica zero PII</h2>
+
+La saturazione del pool emerge prima che le query falliscano: `waitingCount` sale quando i chiamanti attendono dietro `poolSize`, mentre `idleCount` scende a zero. Campiona `PostgresDriver.master` (`pg.Pool`) a intervalli limitati con `client.metric()` e dimostra offline nei test che bind sintetici, `driverError.detail` e credenziali `DataSource` non entrano nei batch usando `client.previewJson()` e `RecordingTransport.alwaysAccept()`.
+
+<CodeGroup>
+
+```ts src/pool-metrics.ts
+import type { DataSource } from "typeorm";
+import type { LogBrewClient } from "@logbrew/sdk";
+
+type PgPool = { totalCount: number; idleCount: number; waitingCount: number };
+
+export function startTypeOrmPoolMetrics(
+  dataSource: DataSource, client: LogBrewClient, dbName: string, intervalMs = 30_000
+): () => void {
+  const timer = setInterval(() => {
+    const pool = (dataSource.driver as { master?: Partial<PgPool> } | undefined)?.master;
+    if (!pool || typeof pool.totalCount !== "number" || typeof pool.idleCount !== "number" || typeof pool.waitingCount !== "number") return;
+    const metadata = { db_system: "postgresql", db_name: dbName };
+    const emit = (name: string, value: number) =>
+      client.metric({ name, kind: "gauge", value, unit: "connections", temporality: "instant", metadata });
+    emit("typeorm.pool.connections.total", pool.totalCount);
+    emit("typeorm.pool.connections.idle", pool.idleCount);
+    emit("typeorm.pool.connections.in_use", Math.max(0, pool.totalCount - pool.idleCount));
+    emit("typeorm.pool.connections.waiting", pool.waitingCount);
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+```
+
+```ts tests/typeorm-privacy.test.ts
+import assert from "node:assert/strict";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import { QueryFailedError } from "typeorm";
+import { LogBrewTypeOrmLogger } from "../src/typeorm-logger";
+
+const client = createLogBrewNodeClient({ serverApiKey: "lbw_ingest_example", automaticDelivery: false });
+const logger = new LogBrewTypeOrmLogger(client, "orders");
+const secretBind = "SYNTHETIC_SECRET_BIND_VALUE";
+const secretDetail = "SYNTHETIC_DETAIL_EMAIL";
+const secretDsn = "postgres://app:SYNTHETIC_DSN_PASS@127.0.0.1:5432/orders";
+
+logger.log("warn", `Failed connecting to ${secretDsn}`);
+logger.logQuerySlow(245, "SELECT id FROM orders WHERE email = $1", [secretBind]);
+const driverErr = Object.assign(new Error("duplicate key"), {
+  code: "23505", detail: `Key (email)=(${secretDetail}) already exists.`, table: "orders", constraint: "orders_email_key"
+});
+logger.logQueryError(new QueryFailedError("INSERT INTO orders (email) VALUES ($1)", [secretBind], driverErr), "INSERT INTO orders (email) VALUES ($1)", [secretBind]);
+
+const preview = client.previewJson();
+assert.equal(preview.includes("typeorm.query.slow") && preview.includes("typeorm.query.failed"), true);
+assert.equal(preview.includes("unique_violation") && preview.includes("23505"), true);
+assert.equal(preview.includes(secretBind) || preview.includes(secretDetail) || preview.includes(secretDsn), false);
+assert.equal((await client.shutdown(RecordingTransport.alwaysAccept())).statusCode, 202);
+```
+
+</CodeGroup>
+
+| Controllo | Impostazione o pattern | Perché conta |
+| --- | --- | --- |
+| Solo SQL parametrizzato | Scarta `parameters` in `logQuery`, `logQueryError` e `logQuerySlow` | Mantiene e-mail, chiavi API e argomenti fuori dai log LogBrew. |
+| Codici errore sicuri | Leggi `driverError.code`, `table` e `constraint`; ignora `detail` | Cattura cause `23505`, `23503` e `40P01` senza ripetere valori di riga in conflitto. |
+| Esclusione DSN | Mantieni `log()` e `logSchemaBuild()` silenziosi per stringhe di connessione | Impedisce che `url` o `password` di `DataSource` entrino nella telemetria. |
+| Filtro assenze previste | Intercetta `EntityNotFoundError` su `findOneByOrFail` | Evita che normali ricerche `404` creino problemi di errore superflui. |
+| Test offline di redazione | Verifica `client.previewJson()` e `RecordingTransport.alwaysAccept()` in CI | Rileva il logging accidentale di parametri o DSN prima del rilascio. |
+
+LogBrew redige inoltre `authorization`, `cookie`, `password`, `secret`, `api_key` e `*token` lato server. Vedi [Cattura sicura](/it/guides/safe-capture) e [Logging strutturato](/it/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica l'invio con CLI, Live tail e MCP</h2>
+
+<Steps>
+  <Step title="Esegui logbrew doctor">
+    Conferma connettività API, autenticazione, accesso al progetto e prontezza dell'ingestione:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Punto di controllo:** `logbrew doctor` segnala il superamento di `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` e `logs`.
+  </Step>
+
+  <Step title="Leggi query lente, metriche pool, trace e problemi TypeORM">
+    Interroga i log `typeorm.query.slow`, `typeorm.query.failed` e `typeorm.migration`, controlla i gauge `pg.Pool`, leggi le trace collegate o segui gli errori con [Live tail](/it/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "typeorm.query" --since 15m --json
+    logbrew read metrics --name typeorm.pool.connections.waiting --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Punto di controllo:** `logbrew read logs` restituisce `typeorm.query.slow` e `typeorm.query.failed` con SQL parametrizzato, `error_class` e `sqlstate`, `logbrew read metrics` restituisce `typeorm.pool.connections.waiting` e `logbrew read traces` collega gli span `postgresql` alle richieste HTTP.
+  </Step>
+
+  <Step title="Analizza query lente e attese del pool con MCP ospitato">
+    Collega qualsiasi agente di programmazione AI al server MCP ospitato di LogBrew su `https://logbrew.co/mcp` per interrogare tutti i 40 strumenti MCP ospitati (28 lettura, 9 scrittura e 3 distruttivi). Gli strumenti iniziali (`projects_list`, `issues_list` e `issues_investigate`) si caricano subito, mentre `logs_list`, `traces_list` e `metrics_list` si caricano su richiesta:
+
+    ```text
+    In my orders-api LogBrew project, group typeorm.query.slow and typeorm.query.failed logs from the last 24 hours by sql template, error_class, and sqlstate, compare timestamps against typeorm.pool.connections.waiting spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    Vedi [Collega un agente IA con MCP](/it/guides/mcp) per la configurazione OAuth e gli ambiti URL di sola lettura.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Risoluzione dei problemi</h2>
+
+| Sintomo | Causa | Soluzione |
+| --- | --- | --- |
+| E-mail, token o password di `DataSource` compaiono nei log | Il codice ha registrato `parameters`, `driverError.detail` o messaggi grezzi di `log()`. | Registra solo `sanitizeSql(query)`, `paramCount(params)` e `driverError.code`, poi verifica con `client.previewJson()`. |
+| `logQuerySlow` non scatta mai per SQL lenti | `maxQueryExecutionTime` è stato omesso dalle opzioni di `DataSource`. | Imposta `maxQueryExecutionTime: 200` (millisecondi) in `new DataSource(...)`. |
+| Ricerche senza risultati riempiono i problemi di errore | `findOneOrFail` o `findOneByOrFail` ha sollevato `EntityNotFoundError` fino al gestore errori. | Intercetta `EntityNotFoundError` come `404` o `null` prima del reporting degli errori. |
+| I log `typeorm.query.slow` non hanno `trace_id` | TypeORM è stato eseguito fuori da un contesto di trace HTTP attivo di `@logbrew/node`. | Registra il middleware HTTP `@logbrew/node` o un'integrazione framework prima degli handler di rotta. |
+| `typeorm.pool.connections.waiting` cresce sotto carico | `poolSize` è esaurito da query lente o istanze manuali di `QueryRunner` non rilasciate. | Chiama sempre `await queryRunner.release()` in `finally`, aggiungi gli indici mancanti e regola `poolSize`. |
+| Script di migrazione o worker perdono gli ultimi errori all'uscita | Il processo è terminato prima di inviare i batch in coda di LogBrew. | Ferma il campionamento del pool, chiama `await appDataSource.destroy()` e `await logbrew.shutdown()` in `finally` o `SIGTERM`. |
+
+Documenti correlati: [Prisma](/it/guides/prisma), [Drizzle ORM](/it/guides/drizzle), [Kysely](/it/guides/kysely), [PostgreSQL](/it/guides/postgresql), [MySQL](/it/guides/mysql), [NestJS](/it/guides/nestjs), [Logging Node.js](/it/guides/node-logging), [Go GORM](/it/guides/gorm), [Rust SQLx](/it/guides/sqlx), [SQLAlchemy](/it/guides/sqlalchemy), [Cattura sicura](/it/guides/safe-capture), [Logging strutturato](/it/concepts/structured-logging), [Avvisi](/it/guides/alerting), [Live tail](/it/guides/live-tail), [OpenTelemetry (OTLP)](/it/guides/opentelemetry), [Integrazione SDK](/it/guides/sdk-ingestion), [Verifica configurazione](/it/guides/verify-setup), [Usa la CLI](/it/guides/cli) e [Collega un agente IA con MCP](/it/guides/mcp).
+
+Altro su logbrew.co: [Esempi di formato log strutturato](https://logbrew.co/en/guides/log-format), [Guida alla propagazione Trace ID](https://logbrew.co/en/guides/trace-id) e [Prezzi LogBrew](https://logbrew.co/en/pricing).
+
+</section>

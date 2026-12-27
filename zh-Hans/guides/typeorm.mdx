@@ -1,0 +1,311 @@
+---
+title: "TypeORM 慢查询、错误与连接池指标"
+sidebarTitle: "TypeORM"
+description: "使用自定义 Logger、maxQueryExecutionTime、QueryFailedError 错误分类与 pg.Pool 连接池指标将 TypeORM 慢查询、迁移日志和链路安全接入 LogBrew，零参数 PII 与 DSN 泄露，并用 CLI 或 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程智能体的可观测性平台，提供慷慨的免费额度，无需绑定信用卡。
+
+在 [PostgreSQL](/zh-Hans/guides/postgresql)（`pg` `8.23.1`）或 [MySQL](/zh-Hans/guides/mysql) 上运行 TypeORM（`typeorm` `1.1.4`）的 TypeScript 服务依赖 `DataSource`、仓储和迁移处理生产流量。默认的 TypeORM 日志器会打印包含邮箱、会话令牌和客户数据的原始 `parameters` 数组，连接错误也可能泄露 `DataSource` 的 `url` 密码或 PostgreSQL `driverError.detail`。借助 `@logbrew/node`（`0.1.40`）和 `@logbrew/sdk`（`0.1.60`）接入自定义 TypeORM `Logger`、`maxQueryExecutionTime`、`databaseOperationWithLogBrewSpan()` 和有界 `pg.Pool` 指标，将慢 SQL 模板、分类后的 `QueryFailedError` 错误和连接池压力安全送入 LogBrew，零绑定 PII 或 DSN 泄露。
+
+| TypeORM 信号 | 推荐模式 | 去向 | 捕获内容 |
+| --- | --- | --- | --- |
+| 慢查询与失败 SQL | 自定义 `Logger`（`logQuerySlow`、`logQueryError`、`logMigration`）调用 `captureLogBrewLog()` 与 `client.issue()` | `logs`, `issues` | 参数化 SQL、`duration_ms`、`param_count`、`error_class`、`sqlstate` 和 `trace_id`，不含绑定值 |
+| 请求级 DB Span | 用 `databaseOperationWithLogBrewSpan()` 包裹仓储或 `QueryRunner` 调用 | `traces` | 关联至 Express、Fastify 或 [NestJS](/zh-Hans/guides/nestjs) 链路的 `postgresql` 子 Span |
+| 连接池饱和度 | 定时读取 `PostgresDriver.master`（`pg.Pool`）并调用 `client.metric()` | `metrics` | 在超时前捕捉 `totalCount`、`idleCount`、`in_use` 和 `waitingCount` |
+| 零 PII 离线测试 | `createLogBrewNodeClient({ automaticDelivery: false })`、`client.previewJson()` 与 `RecordingTransport.alwaysAccept()` | 本地测试 | 证明合成绑定值、`driverError.detail` 和 DSN 密码不会进入待发批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始前准备</h2>
+
+- 使用 Node.js `20.19+`、`22.13+` 或 `24.11+`（`typeorm` `1.1.4` 运行时要求），以及 `pg`（`8.23.1`）、`@logbrew/node`（`0.1.40`）和 `@logbrew/sdk`（`0.1.60`）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 密钥同样可用于写入；`read` 密钥仅用于查询遥测数据。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 和 `DATABASE_URL` 保存在密钥管理器或 `0600` 权限文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders"
+npm install typeorm pg reflect-metadata @logbrew/node @logbrew/sdk
+```
+
+在 Bun 项目中使用 `bun add` 安装相同依赖。在 `createLogBrewNodeClient()` 中省略 `serverApiKey` 时，`@logbrew/node` 会自动读取 `LOGBREW_SERVER_API_KEY`、`LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT` 和 `LOGBREW_RELEASE`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>实现 PII 安全的 TypeORM Logger 与 DataSource</h2>
+
+TypeORM 的 `Logger` 接口提供 6 个钩子：`logQuery`、`logQueryError`、`logQuerySlow`、`logSchemaBuild`、`logMigration` 和 `log`。在 `logQuery`、`logQueryError` 和 `logQuerySlow` 中，`parameters` 参数（`unknown[] | ObjectLiteral`）包含邮箱、令牌和客户敏感数据等原始绑定值。在生产环境中保持 `logQuery` 静默，配置 `maxQueryExecutionTime` 让慢 SQL 触发 `logQuerySlow`，使用结构化驱动错误码而非 `driverError.detail` 对 `QueryFailedError` 分类，并在 `logSchemaBuild` 与 `log` 中屏蔽原始 `DataSource` `url` 或 `password` 字符串。
+
+<Steps>
+  <Step title="创建自定义 Logger 并配置 DataSource">
+    保存 `src/typeorm-logger.ts` 与 `src/db.ts`。`LogBrewTypeOrmLogger` 在不读取 `parameters` 或 `driverError.detail` 的前提下记录参数化 SQL 模板、参数数量和分类后的 `QueryFailedError` 元数据。`findOrderStatus()` 用 `databaseOperationWithLogBrewSpan()` 包裹仓储查询，将 `EntityNotFoundError` 视为预期未命中，并在收到 `SIGTERM` 时关闭 `appDataSource` 与 LogBrew 客户端。
+
+    <CodeGroup>
+
+    ```ts src/typeorm-logger.ts
+    import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import { QueryFailedError, type Logger, type ObjectLiteral, type QueryRunner } from "typeorm";
+
+    type DriverErr = { code?: unknown; table?: unknown; constraint?: unknown };
+    const PG_CLASSES: Record<string, string> = {
+      "23505": "unique_violation", "23503": "foreign_key_violation", "23514": "check_violation",
+      "40P01": "deadlock_detected", "40001": "serialization_failure", "57014": "query_canceled",
+      "53300": "too_many_connections"
+    };
+
+    export const sanitizeSql = (raw: string): string => raw.replaceAll(/\s+/gu, " ").trim().slice(0, 300);
+    const paramCount = (p?: unknown[] | ObjectLiteral): number =>
+      Array.isArray(p) ? p.length : p && typeof p === "object" ? Object.keys(p).length : 0;
+
+    export function classifyTypeOrmError(error: string | Error) {
+      const d = (error instanceof QueryFailedError ? error.driverError : error) as DriverErr | undefined;
+      const code = typeof d?.code === "string" ? d.code : "";
+      return {
+        errorClass: PG_CLASSES[code] ?? (code ? "driver_error" : "typeorm_error"),
+        sqlstate: code || "UNKNOWN",
+        table: typeof d?.table === "string" ? d.table : undefined,
+        constraint: typeof d?.constraint === "string" ? d.constraint : undefined
+      };
+    }
+
+    export class LogBrewTypeOrmLogger implements Logger {
+      constructor(private readonly client: LogBrewClient, private readonly dbName: string) {}
+      logQuery(_q: string, _p?: unknown[] | ObjectLiteral, _qr?: QueryRunner): void {}
+
+      logQuerySlow(time: number, query: string, params?: unknown[] | ObjectLiteral): void {
+        const trace = getActiveLogBrewTrace();
+        captureLogBrewLog(this.client, {
+          message: "typeorm.query.slow", level: "warn", logger: "typeorm",
+          metadata: {
+            db_system: "postgresql", db_name: this.dbName, sql: sanitizeSql(query),
+            duration_ms: Math.round(time), param_count: paramCount(params),
+            ...(trace ? { trace_id: trace.traceId } : {})
+          }
+        });
+      }
+
+      logQueryError(error: string | Error, query: string, params?: unknown[] | ObjectLiteral): void {
+        const info = classifyTypeOrmError(error);
+        const trace = getActiveLogBrewTrace();
+        const metadata = {
+          db_system: "postgresql", db_name: this.dbName, sql: sanitizeSql(query),
+          param_count: paramCount(params), error_class: info.errorClass, sqlstate: info.sqlstate,
+          ...(info.table ? { table_name: info.table } : {}),
+          ...(info.constraint ? { constraint_name: info.constraint } : {}),
+          ...(trace ? { trace_id: trace.traceId } : {})
+        };
+        captureLogBrewLog(this.client, { message: "typeorm.query.failed", level: "error", logger: "typeorm", metadata });
+        this.client.issue(createIssueAttributesFromError(new Error(`typeorm query failed: ${info.errorClass}`), {
+          mechanism: "typeorm.query", handled: true, metadata
+        }));
+      }
+
+      logMigration(message: string): void {
+        captureLogBrewLog(this.client, {
+          message: "typeorm.migration", level: "info", logger: "typeorm-migration",
+          metadata: { db_name: this.dbName, event: sanitizeSql(message).slice(0, 120) }
+        });
+      }
+
+      // Drop raw startup or schema strings so DSNs and passwords never enter logs.
+      logSchemaBuild(_message: string, _qr?: QueryRunner): void {}
+      log(_level: "log" | "info" | "warn", _message: unknown, _qr?: QueryRunner): void {}
+    }
+    ```
+
+    ```ts src/db.ts
+    import "reflect-metadata";
+    import { DataSource, EntityNotFoundError } from "typeorm";
+    import { createLogBrewNodeClient, databaseOperationWithLogBrewSpan } from "@logbrew/node";
+    import { LogBrewTypeOrmLogger } from "./typeorm-logger";
+    import { Order } from "./entities/Order";
+
+    export const logbrew = createLogBrewNodeClient();
+    export const appDataSource = new DataSource({
+      type: "postgres",
+      url: process.env.DATABASE_URL,
+      synchronize: false,
+      poolSize: 25,
+      maxQueryExecutionTime: 200,
+      logging: ["error", "warn", "migration"],
+      logger: new LogBrewTypeOrmLogger(logbrew, "orders"),
+      entities: [Order],
+      migrations: ["dist/migrations/*.js"]
+    });
+
+    export async function findOrderStatus(orderId: string): Promise<string | null> {
+      try {
+        return await databaseOperationWithLogBrewSpan("orders.find_status", {
+          client: logbrew, system: "postgresql", operationKind: "SELECT", databaseName: "orders",
+          statementTemplate: "SELECT status FROM orders WHERE id = $1 LIMIT 1",
+          operation: async () => (await appDataSource.getRepository(Order).findOneByOrFail({ id: orderId })).status
+        });
+      } catch (err) {
+        if (err instanceof EntityNotFoundError) return null;
+        throw err;
+      }
+    }
+
+    process.once("SIGTERM", async () => {
+      if (appDataSource.isInitialized) await appDataSource.destroy();
+      await logbrew.shutdown();
+    });
+    ```
+
+    </CodeGroup>
+
+    **检查点：** 在预发布环境执行超过 `200` ms 的查询或触发唯一约束冲突。LogBrew 会收到携带参数化 SQL、`param_count`、`error_class` 和 `sqlstate` 的 `typeorm.query.slow` 或 `typeorm.query.failed`，与 `postgresql` Span 关联且不含绑定值。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>采集驱动连接池指标并验证零 PII</h2>
+
+连接池饱和往往早于查询失败：当调用在 `poolSize` 后排队时，`waitingCount` 上升而 `idleCount` 降至零。通过 `client.metric()` 定期采样 `PostgresDriver.master`（`pg.Pool`），并使用 `client.previewJson()` 和 `RecordingTransport.alwaysAccept()` 在本地测试中离线验证合成绑定值、`driverError.detail` 和 `DataSource` 凭据不会进入批次。
+
+<CodeGroup>
+
+```ts src/pool-metrics.ts
+import type { DataSource } from "typeorm";
+import type { LogBrewClient } from "@logbrew/sdk";
+
+type PgPool = { totalCount: number; idleCount: number; waitingCount: number };
+
+export function startTypeOrmPoolMetrics(
+  dataSource: DataSource, client: LogBrewClient, dbName: string, intervalMs = 30_000
+): () => void {
+  const timer = setInterval(() => {
+    const pool = (dataSource.driver as { master?: Partial<PgPool> } | undefined)?.master;
+    if (!pool || typeof pool.totalCount !== "number" || typeof pool.idleCount !== "number" || typeof pool.waitingCount !== "number") return;
+    const metadata = { db_system: "postgresql", db_name: dbName };
+    const emit = (name: string, value: number) =>
+      client.metric({ name, kind: "gauge", value, unit: "connections", temporality: "instant", metadata });
+    emit("typeorm.pool.connections.total", pool.totalCount);
+    emit("typeorm.pool.connections.idle", pool.idleCount);
+    emit("typeorm.pool.connections.in_use", Math.max(0, pool.totalCount - pool.idleCount));
+    emit("typeorm.pool.connections.waiting", pool.waitingCount);
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+```
+
+```ts tests/typeorm-privacy.test.ts
+import assert from "node:assert/strict";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import { QueryFailedError } from "typeorm";
+import { LogBrewTypeOrmLogger } from "../src/typeorm-logger";
+
+const client = createLogBrewNodeClient({ serverApiKey: "lbw_ingest_example", automaticDelivery: false });
+const logger = new LogBrewTypeOrmLogger(client, "orders");
+const secretBind = "SYNTHETIC_SECRET_BIND_VALUE";
+const secretDetail = "SYNTHETIC_DETAIL_EMAIL";
+const secretDsn = "postgres://app:SYNTHETIC_DSN_PASS@127.0.0.1:5432/orders";
+
+logger.log("warn", `Failed connecting to ${secretDsn}`);
+logger.logQuerySlow(245, "SELECT id FROM orders WHERE email = $1", [secretBind]);
+const driverErr = Object.assign(new Error("duplicate key"), {
+  code: "23505", detail: `Key (email)=(${secretDetail}) already exists.`, table: "orders", constraint: "orders_email_key"
+});
+logger.logQueryError(new QueryFailedError("INSERT INTO orders (email) VALUES ($1)", [secretBind], driverErr), "INSERT INTO orders (email) VALUES ($1)", [secretBind]);
+
+const preview = client.previewJson();
+assert.equal(preview.includes("typeorm.query.slow") && preview.includes("typeorm.query.failed"), true);
+assert.equal(preview.includes("unique_violation") && preview.includes("23505"), true);
+assert.equal(preview.includes(secretBind) || preview.includes(secretDetail) || preview.includes(secretDsn), false);
+assert.equal((await client.shutdown(RecordingTransport.alwaysAccept())).statusCode, 202);
+```
+
+</CodeGroup>
+
+| 控制项 | 配置或模式 | 作用 |
+| --- | --- | --- |
+| 仅记录参数化 SQL | 在 `logQuery`、`logQueryError`、`logQuerySlow` 中丢弃 `parameters` | 避免邮箱、API 密钥和查询参数进入 LogBrew 日志。 |
+| 安全错误码 | 读取 `driverError.code`、`table` 和 `constraint`，忽略 `detail` | 捕获 `23505`、`23503`、`40P01` 根因而不回显冲突行内容。 |
+| 排除 DSN | 对连接字符串保持 `log()` 与 `logSchemaBuild()` 静默 | 防止 `DataSource` 的 `url` 或 `password` 流入遥测数据。 |
+| 过滤预期未命中 | 在 `findOneByOrFail` 上捕获 `EntityNotFoundError` | 防止正常的 `404` 查询产生噪声错误问题。 |
+| 离线脱敏测试 | 在 CI 中断言 `client.previewJson()` 与 `RecordingTransport.alwaysAccept()` | 在上线前拦截误记参数或 DSN 的回归。 |
+
+LogBrew 服务端也会自动脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 和 `*token` 元数据键。参见[安全采集](/zh-Hans/guides/safe-capture)与[结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时尾随和 MCP 验证送达</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、认证、项目访问和写入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="读取 TypeORM 慢查询、连接池指标、链路与问题">
+    查询 `typeorm.query.slow`、`typeorm.query.failed` 与 `typeorm.migration` 日志，检查 `pg.Pool` 仪表盘指标，查看关联链路或通过[实时尾随](/zh-Hans/guides/live-tail)流式观察错误：
+
+    ```bash
+    logbrew read logs --service orders-api --search "typeorm.query" --since 15m --json
+    logbrew read metrics --name typeorm.pool.connections.waiting --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回带参数化 SQL、`error_class` 和 `sqlstate` 的 `typeorm.query.slow` 与 `typeorm.query.failed`，`logbrew read metrics` 返回 `typeorm.pool.connections.waiting`，`logbrew read traces` 将 `postgresql` Span 关联到 HTTP 请求。
+  </Step>
+
+  <Step title="使用托管 MCP 排查慢查询与连接池等待">
+    将任意 AI 编程智能体连接到位于 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，调用全部 40 个托管 MCP 工具（28 个只读、9 个写入和 3 个破坏性工具）。入口工具（`projects_list`、`issues_list` 和 `issues_investigate`）立即加载，`logs_list`、`traces_list` 和 `metrics_list` 按需加载：
+
+    ```text
+    In my orders-api LogBrew project, group typeorm.query.slow and typeorm.query.failed logs from the last 24 hours by sql template, error_class, and sqlstate, compare timestamps against typeorm.pool.connections.waiting spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参见[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 日志中出现原始邮箱、令牌或 `DataSource` 密码 | 代码记录了 `parameters`、`driverError.detail` 或原始 `log()` 消息。 | 仅记录 `sanitizeSql(query)`、`paramCount(params)` 和 `driverError.code`，并用 `client.previewJson()` 验证。 |
+| 慢 SQL 从未触发 `logQuerySlow` | `DataSource` 选项中遗漏了 `maxQueryExecutionTime`。 | 在 `new DataSource(...)` 中设置 `maxQueryExecutionTime: 200`（毫秒）。 |
+| 未找到记录的查询刷屏 LogBrew 错误问题 | `findOneOrFail` 或 `findOneByOrFail` 抛出的 `EntityNotFoundError` 落入全局错误边界。 | 在上报错误前捕获 `EntityNotFoundError` 并返回 `404` 或 `null`。 |
+| `typeorm.query.slow` 日志缺少 `trace_id` | TypeORM 在活跃的 `@logbrew/node` 请求链路上下文之外运行。 | 在路由处理程序之前注册 `@logbrew/node` HTTP 中间件或框架集成。 |
+| 高负载下 `typeorm.pool.connections.waiting` 持续攀升 | 慢查询或未释放的手动 `QueryRunner` 耗尽了 `poolSize`。 | 始终在 `finally` 中调用 `await queryRunner.release()`，补齐索引并调优 `poolSize`。 |
+| 迁移脚本或工作进程退出时丢失末尾错误 | 进程在 LogBrew 缓冲批次刷新前退出。 | 在 `finally` 或 `SIGTERM` 中停止连接池采样，调用 `await appDataSource.destroy()` 与 `await logbrew.shutdown()`。 |
+
+相关文档：[Prisma](/zh-Hans/guides/prisma)、[Drizzle ORM](/zh-Hans/guides/drizzle)、[Kysely](/zh-Hans/guides/kysely)、[PostgreSQL](/zh-Hans/guides/postgresql)、[MySQL](/zh-Hans/guides/mysql)、[NestJS](/zh-Hans/guides/nestjs)、[Node.js 日志](/zh-Hans/guides/node-logging)、[Go GORM](/zh-Hans/guides/gorm)、[Rust SQLx](/zh-Hans/guides/sqlx)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时尾随](/zh-Hans/guides/live-tail)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 以及 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id) 与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
