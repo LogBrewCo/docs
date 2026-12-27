@@ -1,0 +1,343 @@
+---
+title: "MikroORM SQL 查询日志、慢查询与错误追踪"
+sidebarTitle: "MikroORM"
+description: "使用 @logbrew/node 0.1.40 与 @mikro-orm/core 7.2.16 在 LogBrew 中记录 MikroORM SQL 查询日志、慢查询直方图、Unit of Work 刷新链路追踪与事务回滚异常，同时彻底禁用 query-params 并脱敏绑定参数、邮箱和令牌。"
+---
+
+<section>
+
+基于 MikroORM 的 Node.js API 在高负载下变慢、Unit of Work 刷新因约束冲突回滚时，默认调试日志要么打印包含客户邮箱与令牌的原始查询参数，要么无法将慢 SQL 关联回来源 HTTP 请求。开发者可在 LogBrew 的慷慨免费额度下（无需信用卡）追踪 [MikroORM](https://mikro-orm.io/) SQL 查询、慢查询告警、Unit of Work 刷新 Span 与分类驱动错误。
+
+<h2 noAnchor>安装 SDK 并配置 MikroORM 遥测</h2>
+
+在 Node.js 22.17 及以上版本安装 `@mikro-orm/core` 7.2.16、所用 SQL 驱动（如 `@mikro-orm/postgresql` 7.2.16 或 `@mikro-orm/sqlite` 7.2.16）、`@logbrew/node` 0.1.40 与 `@logbrew/sdk` 0.1.60。将 `LOGBREW_SERVER_API_KEY` 导出为[服务端密钥](/zh-Hans/guides/verify-setup#project-key-kinds)，并设置 `LOGBREW_SERVICE_NAME`、`LOGBREW_ENVIRONMENT`、`LOGBREW_RELEASE` 与 `DATABASE_URL`。切勿将凭据提交到版本控制。
+
+MikroORM 通过 `context.params` 传递绑定参数，并在启用 `query-params` 命名空间（包括 `debug: true`）时将参数插值进 `context.query`。`LogBrewMikroOrmLogger` 在 `isEnabled()` 中直接禁用 `query-params`，忽略参数值，脱敏 SQL 字符串字面量、DSN 凭据、敏感键模式与邮箱地址，记录 `mikro_orm.query.duration_ms` 直方图，并输出关联当前链路的 `mikro_orm.query.slow` 与 `mikro_orm.query.failed` 日志。`LogBrewFlushSubscriber` 与 `flushWithLogBrewSpan()` 用于追踪 Unit of Work 刷新耗时、事务回滚与分类驱动异常。
+
+```bash
+npm install @mikro-orm/core @mikro-orm/postgresql @logbrew/node @logbrew/sdk
+```
+
+<CodeGroup>
+
+```ts src/orm.ts
+import { MikroORM, RequestContext } from "@mikro-orm/core";
+import { PostgreSqlDriver } from "@mikro-orm/postgresql";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { LogBrewMikroOrmLogger } from "./mikro-orm-logger";
+import { LogBrewFlushSubscriber } from "./mikro-orm-subscriber";
+import { Order } from "./entities/Order";
+
+export const logbrew = createLogBrewNodeClient();
+
+export async function initOrm() {
+  const logger = new LogBrewMikroOrmLogger(logbrew, "postgresql", "orders", 200);
+  const orm = await MikroORM.init({
+    driver: PostgreSqlDriver,
+    clientUrl: process.env.DATABASE_URL,
+    entities: [Order],
+    debug: ["query"],
+    slowQueryThreshold: 200,
+    loggerFactory: () => logger,
+    slowQueryLoggerFactory: () => logger,
+    subscribers: [new LogBrewFlushSubscriber(logbrew, "postgresql", "orders")]
+  });
+
+  process.once("SIGTERM", async () => {
+    await orm.close(true);
+    await logbrew.shutdown();
+  });
+
+  return orm;
+}
+
+export function withOrmRequestContext<T>(orm: MikroORM, handler: () => Promise<T>): Promise<T> {
+  return RequestContext.create(orm.em, handler);
+}
+```
+
+```ts src/mikro-orm-logger.ts
+import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+import type { LogBrewClient } from "@logbrew/sdk";
+import type { LogContext, Logger, LoggerNamespace } from "@mikro-orm/core";
+
+const SECRET_RE = /(authorization|api[_-]?key|bearer|cookie|password|secret|session|token)\s*[:=\s][^\s;,)]+/giu;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
+const DSN_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+@)/giu;
+const OPS = new Set(["SELECT", "INSERT", "UPDATE", "DELETE", "BEGIN", "COMMIT", "ROLLBACK"]);
+
+export function sanitizeSql(raw: string): string {
+  return raw
+    .replaceAll(/'(?:''|[^'])*'/gu, "'?'")
+    .replaceAll(DSN_RE, "$1[redacted]@")
+    .replaceAll(SECRET_RE, "[redacted]")
+    .replaceAll(EMAIL_RE, "[redacted-email]")
+    .replaceAll(/\s+/gu, " ")
+    .trim()
+    .slice(0, 300);
+}
+
+export class LogBrewMikroOrmLogger implements Logger {
+  private debugMode: boolean | LoggerNamespace[] = ["query", "slow-query"];
+
+  constructor(
+    private readonly client: LogBrewClient,
+    private readonly dbSystem: string,
+    private readonly dbName: string,
+    private readonly slowQueryThresholdMs = 200
+  ) {}
+
+  setDebugMode(mode: boolean | LoggerNamespace[]): void {
+    this.debugMode = mode;
+  }
+
+  isEnabled(namespace: LoggerNamespace, context?: LogContext): boolean {
+    if (namespace === "query-params") return false;
+    if (context?.enabled !== undefined) return context.enabled;
+    const mode = context?.debugMode ?? this.debugMode;
+    return mode === true || (Array.isArray(mode) && mode.includes(namespace));
+  }
+
+  logQuery(context: LogContext): void {
+    const namespace = context.namespace ?? "query";
+    if (!this.isEnabled(namespace, context)) return;
+    const rawSql = typeof context.query === "string" ? context.query : "";
+    const first = rawSql.trim().split(/\s+/, 1)[0]?.toUpperCase() ?? "";
+    const operation = OPS.has(first) ? first : "OTHER";
+    const durationMs = typeof context.took === "number" ? Math.round(context.took) : 0;
+    const isError = context.level === "error";
+    const isSlow = namespace === "slow-query" || durationMs >= this.slowQueryThresholdMs;
+
+    if (namespace !== "slow-query") {
+      this.client.metric({
+        name: "mikro_orm.query.duration_ms",
+        kind: "histogram",
+        value: durationMs,
+        unit: "ms",
+        temporality: "delta",
+        metadata: {
+          db_system: this.dbSystem,
+          db_operation: operation,
+          status: isError ? "error" : "ok"
+        }
+      });
+    }
+
+    if (!isError && !isSlow) return;
+    if (!isError && namespace === "query" && durationMs >= this.slowQueryThresholdMs) return;
+
+    const trace = getActiveLogBrewTrace();
+    captureLogBrewLog(this.client, {
+      message: isError ? "mikro_orm.query.failed" : "mikro_orm.query.slow",
+      level: isError ? "error" : "warn",
+      logger: "mikro-orm",
+      metadata: {
+        db_system: this.dbSystem,
+        db_name: this.dbName,
+        db_operation: operation,
+        sql: sanitizeSql(rawSql),
+        duration_ms: durationMs,
+        param_count: Array.isArray(context.params) ? context.params.length : 0,
+        ...(typeof context.results === "number" ? { row_count: context.results } : {}),
+        ...(typeof context.affected === "number" ? { affected_rows: context.affected } : {}),
+        ...(trace ? { trace_id: trace.traceId, span_id: trace.spanId } : {})
+      }
+    });
+  }
+
+  log(): void {}
+
+  warn(namespace: LoggerNamespace | string, message: string): void {
+    this.emit("warn", namespace, message);
+  }
+
+  error(namespace: LoggerNamespace | string, message: string): void {
+    this.emit("error", namespace, message);
+  }
+
+  private emit(level: "warn" | "error", namespace: LoggerNamespace | string, message: string): void {
+    captureLogBrewLog(this.client, {
+      message: `mikro_orm.${level}`,
+      level,
+      logger: "mikro-orm",
+      metadata: {
+        namespace: String(namespace),
+        detail: sanitizeSql(message).slice(0, 160)
+      }
+    });
+  }
+}
+```
+
+```ts src/mikro-orm-subscriber.ts
+import { captureLogBrewLog, databaseOperationWithLogBrewSpan, getActiveLogBrewTrace } from "@logbrew/node";
+import type { LogBrewClient } from "@logbrew/sdk";
+import {
+  ConnectionException,
+  DeadlockException,
+  DriverException,
+  ForeignKeyConstraintViolationException,
+  LockWaitTimeoutException,
+  NotFoundError,
+  NotNullConstraintViolationException,
+  OptimisticLockError,
+  UniqueConstraintViolationException,
+  type EntityManager,
+  type EventSubscriber,
+  type FlushEventArgs,
+  type TransactionEventArgs
+} from "@mikro-orm/core";
+
+export function classifyMikroOrmError(err: unknown) {
+  if (err instanceof UniqueConstraintViolationException) {
+    return { errorClass: "unique_violation", driverCode: String(err.code ?? "UNIQUE"), sqlState: err.sqlState ?? "23505" };
+  }
+  if (err instanceof ForeignKeyConstraintViolationException) {
+    return { errorClass: "foreign_key_violation", driverCode: String(err.code ?? "FK"), sqlState: err.sqlState ?? "23503" };
+  }
+  if (err instanceof NotNullConstraintViolationException) {
+    return { errorClass: "not_null_violation", driverCode: String(err.code ?? "NOT_NULL"), sqlState: err.sqlState ?? "23502" };
+  }
+  if (err instanceof DeadlockException) {
+    return { errorClass: "deadlock_detected", driverCode: String(err.code ?? "DEADLOCK"), sqlState: err.sqlState ?? "40P01" };
+  }
+  if (err instanceof LockWaitTimeoutException) {
+    return { errorClass: "lock_wait_timeout", driverCode: String(err.code ?? "LOCK_TIMEOUT"), sqlState: err.sqlState ?? "55P03" };
+  }
+  if (err instanceof ConnectionException) {
+    return { errorClass: "connection_error", driverCode: String(err.code ?? "CONN"), sqlState: err.sqlState ?? "08006" };
+  }
+  if (err instanceof OptimisticLockError) {
+    return { errorClass: "optimistic_lock_error", driverCode: "OPTIMISTIC_LOCK", sqlState: "UNKNOWN" };
+  }
+  if (err instanceof DriverException) {
+    return { errorClass: "driver_error", driverCode: String(err.code ?? "DRIVER"), sqlState: err.sqlState ?? "UNKNOWN" };
+  }
+  return { errorClass: "mikro_orm_error", driverCode: "UNKNOWN", sqlState: "UNKNOWN" };
+}
+
+export class LogBrewFlushSubscriber implements EventSubscriber {
+  private readonly flushStartedAt = new WeakMap<FlushEventArgs["uow"], number>();
+
+  constructor(
+    private readonly client: LogBrewClient,
+    private readonly dbSystem: string,
+    private readonly dbName: string
+  ) {}
+
+  beforeFlush(args: FlushEventArgs): void {
+    this.flushStartedAt.set(args.uow, Date.now());
+  }
+
+  afterFlush(args: FlushEventArgs): void {
+    const startedAt = this.flushStartedAt.get(args.uow);
+    this.flushStartedAt.delete(args.uow);
+    const durationMs = startedAt != null ? Math.max(0, Date.now() - startedAt) : 0;
+    const changeSetCount = args.uow.getChangeSets().length;
+
+    this.client.metric({
+      name: "mikro_orm.uow.flush_ms",
+      kind: "histogram",
+      value: durationMs,
+      unit: "ms",
+      temporality: "delta",
+      metadata: { db_system: this.dbSystem, db_name: this.dbName }
+    });
+
+    if (changeSetCount > 0) {
+      const trace = getActiveLogBrewTrace();
+      captureLogBrewLog(this.client, {
+        message: "mikro_orm.uow.flushed",
+        level: "info",
+        logger: "mikro-orm",
+        metadata: {
+          db_system: this.dbSystem,
+          db_name: this.dbName,
+          changeset_count: changeSetCount,
+          duration_ms: durationMs,
+          ...(trace ? { trace_id: trace.traceId } : {})
+        }
+      });
+    }
+  }
+
+  afterTransactionRollback(_args: TransactionEventArgs): void {
+    const trace = getActiveLogBrewTrace();
+    captureLogBrewLog(this.client, {
+      message: "mikro_orm.uow.rollback",
+      level: "warn",
+      logger: "mikro-orm",
+      metadata: {
+        db_system: this.dbSystem,
+        db_name: this.dbName,
+        ...(trace ? { trace_id: trace.traceId } : {})
+      }
+    });
+  }
+}
+
+export async function flushWithLogBrewSpan(
+  em: EntityManager,
+  client: LogBrewClient,
+  dbSystem: string,
+  dbName: string
+): Promise<void> {
+  try {
+    await databaseOperationWithLogBrewSpan("mikro_orm.uow.flush", {
+      client,
+      system: dbSystem,
+      operationKind: "FLUSH",
+      databaseName: dbName,
+      operation: () => em.flush()
+    });
+  } catch (err) {
+    if (err instanceof NotFoundError) throw err;
+    const info = classifyMikroOrmError(err);
+    const trace = getActiveLogBrewTrace();
+    captureLogBrewLog(client, {
+      message: "mikro_orm.uow.failed",
+      level: "error",
+      logger: "mikro-orm",
+      metadata: {
+        db_system: dbSystem,
+        db_name: dbName,
+        error_class: info.errorClass,
+        driver_code: info.driverCode,
+        sql_state: info.sqlState,
+        ...(trace ? { trace_id: trace.traceId } : {})
+      }
+    });
+    throw err;
+  }
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>追踪 Unit of Work 刷新、RequestContext 与优雅退出</h2>
+
+在活跃的 `@logbrew/node` 链路上下文内（来自 `runWithLogBrewTrace()` 或 Express、Fastify、[NestJS](/zh-Hans/guides/nestjs) 集成）使用 `RequestContext.create(orm.em, next)` 包裹每个 HTTP 请求。`RequestContext` 为每次请求分配独立的 `EntityManager` 与 Identity Map，`getActiveLogBrewTrace()` 则将 `mikro_orm.query.slow`、`mikro_orm.query.failed`、`mikro_orm.uow.rollback` 日志以及 `mikro_orm.uow.flush` 子 Span 关联至同一 HTTP 链路 ID。
+
+`databaseOperationWithLogBrewSpan()` 会为 `em.flush()` 记录一个子 Span，并在 Unit of Work 抛出 `DriverException` 或 `OptimisticLockError` 时创建一条带 `messageState: "redacted"` 的去重已处理问题。`classifyMikroOrmError()` 向 `mikro_orm.uow.failed` 日志附加低基数 `error_class`、`driver_code` 与 `sql_state` 字段，避免回显冲突行数据。请将 `findOneOrFail()` 抛出的 `NotFoundError` 映射为 404 响应，以免缺失记录产生无意义的错误问题。
+
+迁移脚本、初始化任务与滚动发布可能在缓冲事件发送前退出。请在 `finally` 或 `SIGTERM` 处理器中先调用 `await orm.close(true)`，再调用 `await logbrew.shutdown()`，以安全关闭连接池并将待发送的 Span、直方图与问题刷新到 LogBrew。
+
+</section>
+
+<section>
+
+<h2 noAnchor>验证慢查询、Unit of Work 错误与隐私脱敏</h2>
+
+在 LogBrew 中打开一条请求链路，确认 `mikro_orm.uow.flush` Span 位于 HTTP Span 之下，并与 `mikro_orm.query.slow` 或 `mikro_orm.uow.rollback` 日志关联。按 `db_system`、`db_operation`、`status` 监控 `mikro_orm.query.duration_ms`，按 `db_system` 与 `db_name` 追踪 `mikro_orm.uow.flush_ms`。请勿将 SQL 文本、实体 ID 或客户标识放入指标标签，以控制基数规模。
+
+要在 CI 中离线验证脱敏效果，可使用 `@mikro-orm/sqlite` 并以 `dbName: ":memory:"`、`debug: ["query", "query-params"]` 和 `slowQueryThreshold: 0` 初始化 MikroORM，创建 `createLogBrewNodeClient({ serverApiKey: "lbw_ingest_example", automaticDelivery: false })`，使用合成邮箱、密码、令牌与 DSN 凭据执行一次 `flushWithLogBrewSpan()` 插入及一次重复键冲突刷新。断言 `client.previewJson()` 包含 `mikro_orm.query.slow`、`mikro_orm.query.failed`、`mikro_orm.query.duration_ms`、`mikro_orm.uow.flush_ms`、`mikro_orm.uow.rollback`、`unique_violation` 与活跃 `traceId` 且不含任何合成敏感值，再通过 `RecordingTransport.alwaysAccept()` 刷新并断言 HTTP 202。服务端脱敏规则参见[安全采集](/zh-Hans/guides/safe-capture)。
+
+使用 [LogBrew CLI](/zh-Hans/guides/cli)（`logbrew read logs --search "mikro_orm.query.slow"`、`logbrew read metrics --name mikro_orm.query.duration_ms --since 1h --json` 或 `logbrew read issues --service orders-api --since 1h --json`）检索慢 SQL 模板、Unit of Work 回滚与驱动问题，或按[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)将任意 AI 编程代理连接至 `https://logbrew.co/mcp`，关联分析慢查询、刷新抖动与约束冲突。
+
+相关指南：[Prisma](/zh-Hans/guides/prisma)、[TypeORM](/zh-Hans/guides/typeorm)、[Drizzle ORM](/zh-Hans/guides/drizzle)、[Kysely](/zh-Hans/guides/kysely)、[NestJS](/zh-Hans/guides/nestjs)、[PostgreSQL](/zh-Hans/guides/postgresql)。
+
+</section>
