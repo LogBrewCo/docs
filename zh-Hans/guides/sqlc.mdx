@@ -1,0 +1,578 @@
+---
+title: "Go sqlc 查询追踪、错误分类与连接池指标"
+sidebarTitle: "Go sqlc"
+description: "使用 LogBrew Go SDK 通过 pgx.QueryTracer 或 DBTX 包装器追踪 Go sqlc 查询，无绑定参数 PII 解析 -- name 注释头，分类 SQLSTATE 错误并导出连接池指标，结合 CLI 与托管 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程代理的可观测性平台，提供无需绑卡的慷慨免费额度。
+
+Go 服务使用 `sqlc`（`v1.32.0`）在 `github.com/jackc/pgx/v5`（`v5.14.1`）或 `database/sql` 上为 [PostgreSQL](/zh-Hans/guides/postgresql) 与 [MySQL](/zh-Hans/guides/mysql) 生成类型安全的查询方法。每条生成的 SQL 常量顶部都带有 `-- name: GetOrder :one` 注释头。生产环境中，慢查询、锁超时与连接池等待常隐藏在生成方法之后，而直接记录查询日志会泄露原始 SQL 字面量、`TraceQueryStartData.Args`、`args ...any`、`pgconn.PgError.Detail` 或 `DATABASE_URL` 凭据。使用 `github.com/LogBrewCo/sdk/go/logbrew`（`v0.2.7`）将 `pgx.QueryTracer` 或 `DBTX` 包装器与 `logbrew.DatabaseOperationWithLogBrewSpan()` 以及 `pgxpool.Stat()` / `sql.DBStats` 结合，让每条具名 `sqlc` 查询、SQLSTATE 错误与连接池波动安全上报到 LogBrew 且零 PII 泄露。
+
+| sqlc 信号 | 推荐方案 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 具名慢查询与失败查询 | 解析 `-- name:` 注释头的 `pgx.QueryTracer`（`pgx/v5`）或 `DBTX` 包装器（`database/sql`） | `logs`, `issues` | 零绑定参数的低基数 `query_name`、`query_cmd`、`duration_ms`、`param_count`、`sqlstate` 与活动 `traceId` |
+| 请求级数据库 Span | 在生成的 `Queries` 调用外层包裹 `logbrew.DatabaseOperationWithLogBrewSpan()` | `traces` | 关联至 `net/http`、[Go Gin](/zh-Hans/guides/gin) 或 Asynq 链路的子 `postgresql` Span |
+| 连接池饱和指标 | 定时采集 `pool.Stat()`（`pgxpool`）或 `sqlDB.Stats()`（`database/sql`）的有界 Ticker | `metrics` | `AcquiredConns()`、`EmptyAcquireCount()`、`CanceledAcquireCount()`、`InUse`、`WaitCount` 与 `WaitDuration` |
+| CI 零 PII 离线验证 | 在 `go test` 中运行 `logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 本地测试 | 证明测试用 `Args`、`pgErr.Detail` 与 `DATABASE_URL` 绝不进入上报批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始前准备</h2>
+
+- 使用 Go `1.26.0` 或更新版本（`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` 要求 `go.mod` 为 `go 1.26.0`）、`sqlc`（`v1.32.0`）以及 `github.com/jackc/pgx/v5`（`v5.14.1`）或 `database/sql`。
+- 通过 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目与 `server` 接入密钥（`lbw_ingest_...`）。`sdk` 密钥也可用于上报，`read` 密钥仅支持查询遥测数据。参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 与 `DATABASE_URL` 存放在密钥管理器或仅属主可读的 `0600` 文件中，切勿提交到代码库或写入遥测。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/jackc/pgx/v5/pgxpool@v5.14.1
+```
+
+当 `logbrew.Config.APIKey` 为空时，`NewClient`、`NewAutomaticClient` 和 `NewPersistentAutomaticClient` 会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 pgx.QueryTracer 或 DBTX 包装器接入 sqlc</h2>
+
+对于 `sql_package: "pgx/v5"`，`sqlc` 生成包含 `Exec`、`Query` 与 `QueryRow`（使用批量功能时附加 `CopyFrom` 或 `SendBatch`）的 `DBTX` 接口。对于 `sql_package: "database/sql"`，`sqlc` 生成包含 `ExecContext`、`PrepareContext`、`QueryContext` 与 `QueryRowContext` 的 `DBTX`。两种驱动生成的 SQL 常量首行都是 `-- name: <MethodName> <Cmd>`（例如 `-- name: GetOrder :one`）。解析该首行即可用低基数 `query_name` 与 `query_cmd` 标记日志、问题与 Span，无需记录原始 SQL。
+
+切勿记录 `TraceQueryStartData.Args`、传入 `DBTX` 的 `args ...any`、`pgconn.PgError.Detail` 或 `DATABASE_URL`。绑定参数包含邮箱、令牌和客户数据，`pgErr.Detail` 可能回显冲突列值，而 `DATABASE_URL` 包含数据库凭据。仅记录 `query_name`、`query_cmd`、`len(args)`、`duration_ms`、`pgErr.SQLState()`、`pgErr.TableName` 与 `pgErr.ConstraintName`。
+
+<Steps>
+  <Step title="添加 sqlc QueryTracer、DBTX 包装器与连接池指标">
+    在生成的 `sqlc` 包旁保存 `sqlc_tracer.go`、`dbtx_wrapper.go` 与 `pool_metrics.go`。使用 `pgx/v5` 时将 `LogBrewSQLCTracer` 挂载到 `pgxpool.Config.ConnConfig.Tracer`（推荐，因为 `TraceQueryEnd` 会在 `QueryRow().Scan()` 完成后触发）；使用 `database/sql` 时将 `ObservedDBTX` 传入 `db.New(wrapped)`。两者均会跳过正常的 `pgx.ErrNoRows` 和 `sql.ErrNoRows` 并对 PostgreSQL SQLSTATE 分类。
+
+    <CodeGroup>
+
+    ```go sqlc_tracer.go
+    package observability
+
+    import (
+    	"context"
+    	"database/sql"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5"
+    	"github.com/jackc/pgx/v5/pgconn"
+    )
+
+    type sqlcTraceKey struct{}
+
+    type sqlcTraceState struct {
+    	queryName string
+    	queryCmd  string
+    	argCount  int
+    	startedAt time.Time
+    }
+
+    type LogBrewSQLCTracer struct {
+    	Client             *logbrew.Client
+    	SlowQueryThreshold time.Duration
+    	DatabaseName       string
+    	seq                atomic.Uint64
+    }
+
+    // parseSQLCHeader extracts "-- name: GetOrder :one" from sqlc query constants.
+    func parseSQLCHeader(raw string) (queryName, queryCmd string) {
+    	firstLine, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
+    	rest, ok := strings.CutPrefix(strings.TrimSpace(firstLine), "-- name:")
+    	if !ok {
+    		return "unknown", "unknown"
+    	}
+    	fields := strings.Fields(rest)
+    	if len(fields) >= 2 {
+    		return fields[0], fields[1]
+    	}
+    	if len(fields) == 1 {
+    		return fields[0], "unknown"
+    	}
+    	return "unknown", "unknown"
+    }
+
+    func classifySQLState(err error) (code, category, table, constraint string) {
+    	var pgErr *pgconn.PgError
+    	if !errors.As(err, &pgErr) {
+    		switch {
+    		case errors.Is(err, context.DeadlineExceeded):
+    			return "TIMEOUT", "client_timeout", "", ""
+    		case errors.Is(err, context.Canceled):
+    			return "CANCELED", "client_canceled", "", ""
+    		default:
+    			return "UNKNOWN", "driver_error", "", ""
+    		}
+    	}
+    	code = pgErr.SQLState()
+    	switch code {
+    	case "23505":
+    		category = "unique_violation"
+    	case "23503":
+    		category = "foreign_key_violation"
+    	case "40P01":
+    		category = "deadlock_detected"
+    	case "40001":
+    		category = "serialization_failure"
+    	case "55P03":
+    		category = "lock_not_available"
+    	case "57014":
+    		category = "query_canceled"
+    	case "53300":
+    		category = "too_many_connections"
+    	default:
+    		category = "postgres_error"
+    	}
+    	// Never read pgErr.Detail because it can echo conflicting row values.
+    	return code, category, pgErr.TableName, pgErr.ConstraintName
+    }
+
+    func (t *LogBrewSQLCTracer) TraceQueryStart(
+    	ctx context.Context,
+    	_ *pgx.Conn,
+    	data pgx.TraceQueryStartData,
+    ) context.Context {
+    	// Never log data.Args or raw SQL literals; keep only query_name, query_cmd, and count.
+    	name, cmd := parseSQLCHeader(data.SQL)
+    	return context.WithValue(ctx, sqlcTraceKey{}, sqlcTraceState{
+    		queryName: name,
+    		queryCmd:  cmd,
+    		argCount:  len(data.Args),
+    		startedAt: time.Now(),
+    	})
+    }
+
+    func (t *LogBrewSQLCTracer) TraceQueryEnd(
+    	ctx context.Context,
+    	_ *pgx.Conn,
+    	data pgx.TraceQueryEndData,
+    ) {
+    	if t.Client == nil {
+    		return
+    	}
+    	state, ok := ctx.Value(sqlcTraceKey{}).(sqlcTraceState)
+    	if !ok {
+    		return
+    	}
+    	recordSQLCOutcome(
+    		ctx, t.Client, &t.seq, t.DatabaseName, t.SlowQueryThreshold,
+    		state.queryName, state.queryCmd, state.argCount,
+    		time.Since(state.startedAt), data.CommandTag.RowsAffected(), data.Err,
+    	)
+    }
+
+    func recordSQLCOutcome(
+    	ctx context.Context,
+    	client *logbrew.Client,
+    	seq *atomic.Uint64,
+    	dbName string,
+    	threshold time.Duration,
+    	queryName, queryCmd string,
+    	argCount int,
+    	elapsed time.Duration,
+    	rowsAffected int64,
+    	err error,
+    ) {
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	if err != nil {
+    		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
+    			return
+    		}
+    		sqlState, category, table, constraint := classifySQLState(err)
+    		meta := map[string]any{
+    			"db_system":   "postgresql",
+    			"db_name":     dbName,
+    			"query_name":  queryName,
+    			"query_cmd":   queryCmd,
+    			"duration_ms": elapsed.Milliseconds(),
+    			"param_count": argCount,
+    			"sqlstate":    sqlState,
+    			"category":    category,
+    		}
+    		if table != "" {
+    			meta["table_name"] = table
+    		}
+    		if constraint != "" {
+    			meta["constraint_name"] = constraint
+    		}
+    		_ = client.LogContext(ctx, fmt.Sprintf("sqlc_log_%d", seq.Add(1)), now, logbrew.LogAttributes{
+    			Message:  "sqlc.query.failed",
+    			Level:    "error",
+    			Logger:   "sqlc",
+    			Metadata: meta,
+    		})
+    		if attrs, issueErr := logbrew.IssueAttributesFromError(
+    			err,
+    			"sqlc "+queryName+" failed: "+category,
+    			"sqlc.query",
+    			true,
+    		); issueErr == nil {
+    			attrs.Metadata = meta
+    			_ = client.IssueContext(ctx, fmt.Sprintf("sqlc_iss_%d", seq.Add(1)), now, attrs)
+    		}
+    		return
+    	}
+
+    	if threshold <= 0 {
+    		threshold = 200 * time.Millisecond
+    	}
+    	if elapsed < threshold {
+    		return
+    	}
+    	_ = client.LogContext(ctx, fmt.Sprintf("sqlc_slow_%d", seq.Add(1)), now, logbrew.LogAttributes{
+    		Message: "sqlc.query.slow",
+    		Level:   "warn",
+    		Logger:  "sqlc",
+    		Metadata: map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       dbName,
+    			"query_name":    queryName,
+    			"query_cmd":     queryCmd,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"param_count":   argCount,
+    			"rows_affected": rowsAffected,
+    		},
+    	})
+    }
+    ```
+
+    ```go dbtx_wrapper.go
+    package observability
+
+    import (
+    	"context"
+    	"database/sql"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    )
+
+    // StdDBTX matches the database/sql DBTX interface generated by sqlc.
+    type StdDBTX interface {
+    	ExecContext(context.Context, string, ...any) (sql.Result, error)
+    	PrepareContext(context.Context, string) (*sql.Stmt, error)
+    	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+    	QueryRowContext(context.Context, string, ...any) *sql.Row
+    }
+
+    type ObservedDBTX struct {
+    	inner              StdDBTX
+    	client             *logbrew.Client
+    	dbName             string
+    	slowQueryThreshold time.Duration
+    	seq                atomic.Uint64
+    }
+
+    func NewObservedDBTX(inner StdDBTX, client *logbrew.Client, dbName string, slowThreshold time.Duration) *ObservedDBTX {
+    	return &ObservedDBTX{inner: inner, client: client, dbName: dbName, slowQueryThreshold: slowThreshold}
+    }
+
+    func (w *ObservedDBTX) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+    	name, cmd := parseSQLCHeader(query)
+    	start := time.Now()
+    	res, err := w.inner.ExecContext(ctx, query, args...)
+    	var rows int64
+    	if err == nil && res != nil {
+    		rows, _ = res.RowsAffected()
+    	}
+    	if w.client != nil {
+    		// Never log args or raw query literals.
+    		recordSQLCOutcome(ctx, w.client, &w.seq, w.dbName, w.slowQueryThreshold, name, cmd, len(args), time.Since(start), rows, err)
+    	}
+    	return res, err
+    }
+
+    func (w *ObservedDBTX) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+    	return w.inner.PrepareContext(ctx, query)
+    }
+
+    func (w *ObservedDBTX) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+    	name, cmd := parseSQLCHeader(query)
+    	start := time.Now()
+    	rows, err := w.inner.QueryContext(ctx, query, args...)
+    	if w.client != nil {
+    		recordSQLCOutcome(ctx, w.client, &w.seq, w.dbName, w.slowQueryThreshold, name, cmd, len(args), time.Since(start), 0, err)
+    	}
+    	return rows, err
+    }
+
+    // QueryRowContext returns *sql.Row whose error surfaces on Scan(); wrap :one callers with RunSQLCSpan.
+    func (w *ObservedDBTX) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+    	return w.inner.QueryRowContext(ctx, query, args...)
+    }
+
+    func RunSQLCSpan[T any](
+    	ctx context.Context,
+    	client *logbrew.Client,
+    	dbName, queryName, operationKind string,
+    	fn func(context.Context) (T, error),
+    ) (T, error) {
+    	return logbrew.DatabaseOperationWithLogBrewSpan(ctx, client, "sqlc."+queryName, fn, logbrew.DatabaseOperationConfig{
+    		System:        "postgresql",
+    		OperationKind: operationKind,
+    		DatabaseName:  dbName,
+    		Metadata:      map[string]any{"query_name": queryName},
+    	})
+    }
+    ```
+
+    ```go pool_metrics.go
+    package observability
+
+    import (
+    	"context"
+    	"database/sql"
+    	"fmt"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5/pgxpool"
+    )
+
+    func StartPGXPoolMetrics(ctx context.Context, pool *pgxpool.Pool, client *logbrew.Client, dbName string, interval time.Duration) {
+    	if interval <= 0 {
+    		interval = 30 * time.Second
+    	}
+    	var seq atomic.Uint64
+    	go func() {
+    		ticker := time.NewTicker(interval)
+    		defer ticker.Stop()
+    		for {
+    			select {
+    			case <-ctx.Done():
+    				return
+    			case <-ticker.C:
+    				stat := pool.Stat()
+    				now := time.Now().UTC().Format(time.RFC3339Nano)
+    				meta := map[string]any{"db_system": "postgresql", "db_name": dbName}
+    				emit := func(name, kind, unit, temporality string, value float64) {
+    					_ = client.MetricContext(ctx, fmt.Sprintf("sqlc_pgx_%d", seq.Add(1)), now, logbrew.MetricAttributes{
+    						Name: name, Kind: kind, Value: value, Unit: unit, Temporality: temporality, Metadata: meta,
+    					})
+    				}
+    				emit("sqlc.pgxpool.connections.acquired", "gauge", "connections", "instant", float64(stat.AcquiredConns()))
+    				emit("sqlc.pgxpool.connections.idle", "gauge", "connections", "instant", float64(stat.IdleConns()))
+    				emit("sqlc.pgxpool.empty_acquire.count", "counter", "1", "cumulative", float64(stat.EmptyAcquireCount()))
+    				emit("sqlc.pgxpool.canceled_acquire.count", "counter", "1", "cumulative", float64(stat.CanceledAcquireCount()))
+    			}
+    		}
+    	}()
+    }
+
+    func StartSQLDBMetrics(ctx context.Context, sqlDB *sql.DB, client *logbrew.Client, dbName string, interval time.Duration) {
+    	if interval <= 0 {
+    		interval = 30 * time.Second
+    	}
+    	var seq atomic.Uint64
+    	go func() {
+    		ticker := time.NewTicker(interval)
+    		defer ticker.Stop()
+    		for {
+    			select {
+    			case <-ctx.Done():
+    				return
+    			case <-ticker.C:
+    				stats := sqlDB.Stats()
+    				now := time.Now().UTC().Format(time.RFC3339Nano)
+    				meta := map[string]any{"db_system": "postgresql", "db_name": dbName}
+    				emit := func(name, kind, unit, temporality string, value float64) {
+    					_ = client.MetricContext(ctx, fmt.Sprintf("sqlc_sql_%d", seq.Add(1)), now, logbrew.MetricAttributes{
+    						Name: name, Kind: kind, Value: value, Unit: unit, Temporality: temporality, Metadata: meta,
+    					})
+    				}
+    				emit("sqlc.sqldb.connections.in_use", "gauge", "connections", "instant", float64(stats.InUse))
+    				emit("sqlc.sqldb.connections.idle", "gauge", "connections", "instant", float64(stats.Idle))
+    				emit("sqlc.sqldb.wait.count", "counter", "1", "cumulative", float64(stats.WaitCount))
+    				emit("sqlc.sqldb.wait.duration_ms", "counter", "ms", "cumulative", float64(stats.WaitDuration.Milliseconds()))
+    			}
+    		}
+    	}()
+    }
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="连接 pgxpool 或 database/sql 并在 SIGTERM 时刷新队列">
+    对于 `pgx/v5`，使用 `pgxpool.ParseConfig()` 解析 `DATABASE_URL`，设置 `cfg.ConnConfig.Tracer = &LogBrewSQLCTracer{...}`，通过 `pgxpool.NewWithConfig()` 打开连接池并将 `pool` 传入 `db.New(pool)`（`queries.WithTx(tx)` 会自动继承 `ConnConfig.Tracer`）。对于 `database/sql`，将 `NewObservedDBTX(sqlDB, client, "orders", 200*time.Millisecond)` 传入 `db.New(...)`，并用 `NewObservedDBTX(tx, ...)` 包装事务。在 `main.go` 中用 `signal.NotifyContext` 捕获 `os.Interrupt` 与 `syscall.SIGTERM`，依次停止 HTTP 服务、关闭连接池（`pool.Close()` 或 `sqlDB.Close()`）并调用 `client.Shutdown(nil)`。完整 `net/http` 与 `log/slog` 示例见[Go SDK](/zh-Hans/guides/go)。
+
+    **检查点：**在预发环境执行一条耗时超过 `200` ms 的 `sqlc` 查询或触发唯一约束冲突。LogBrew 将收到关联至 `postgresql` Span、包含 `query_name`、`query_cmd`、`param_count` 与 `sqlstate` 且零绑定值的 `sqlc.query.slow` 或 `sqlc.query.failed`。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>在 go test 中离线验证零 PII 采集</h2>
+
+在 CI 中使用 `logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` 运行离线测试，证明合成的 `TraceQueryStartData.Args`、`pgErr.Detail` 与 `DATABASE_URL` 凭据绝不进入批次，且 `pgx.ErrNoRows` 被过滤。
+
+```go sqlc_tracer_test.go
+package observability
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func TestLogBrewSQLCTracerExtractsQueryNameAndRedactsPII(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	tracer := &LogBrewSQLCTracer{
+		Client:             client,
+		SlowQueryThreshold: time.Millisecond,
+		DatabaseName:       "orders",
+	}
+
+	const secretBind = "SYNTHETIC_SECRET_EMAIL@example.com"
+	const secretDetail = "SYNTHETIC_ROW_DETAIL_VALUE"
+	const secretDSN = "postgres://app:SYNTHETIC_DB_PASS@127.0.0.1:5432/orders"
+
+	// Expected missing-row misses must not create logs or issues.
+	missCtx := tracer.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+		SQL:  "-- name: GetOrder :one\nSELECT id, status FROM orders WHERE id = $1\n",
+		Args: []any{"ord_404"},
+	})
+	tracer.TraceQueryEnd(missCtx, nil, pgx.TraceQueryEndData{Err: pgx.ErrNoRows})
+
+	// Constraint failures keep query_name, query_cmd, and sqlstate with zero bind PII.
+	failCtx := tracer.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{
+		SQL:  "-- name: CreateOrder :one\nINSERT INTO orders (email, total_cents) VALUES ($1, $2) RETURNING id\n",
+		Args: []any{secretBind, 4200},
+	})
+	tracer.TraceQueryEnd(failCtx, nil, pgx.TraceQueryEndData{
+		Err: &pgconn.PgError{
+			Severity:       "ERROR",
+			Code:           "23505",
+			Message:        "duplicate key value violates unique constraint",
+			Detail:         "Key (email)=(" + secretDetail + ") already exists (" + secretDSN + ")",
+			TableName:      "orders",
+			ConstraintName: "orders_email_key",
+		},
+	})
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	for _, want := range []string{"sqlc.query.failed", "CreateOrder", ":one", "23505", "unique_violation"} {
+		if !strings.Contains(preview, want) {
+			t.Fatalf("expected %q in telemetry batch: %s", want, preview)
+		}
+	}
+	if strings.Contains(preview, "GetOrder") {
+		t.Fatalf("pgx.ErrNoRows should not emit telemetry")
+	}
+	for _, secret := range []string{secretBind, secretDetail, secretDSN} {
+		if strings.Contains(preview, secret) {
+			t.Fatalf("sensitive value %q leaked into telemetry batch", secret)
+		}
+	}
+
+	resp, err := client.Shutdown(logbrew.AlwaysAcceptTransport())
+	if err != nil || resp == nil || resp.StatusCode != 202 {
+		t.Fatalf("expected 202 shutdown response, got resp=%v err=%v", resp, err)
+	}
+}
+```
+
+| 控制项 | 设置或模式 | 作用 |
+| --- | --- | --- |
+| `-- name:` 注释头解析 | 从生成 SQL 常量第 1 行提取 `query_name` 与 `query_cmd` | 按稳定的 `sqlc` 方法名分组慢查询和错误，无需输出原始 SQL。 |
+| 零绑定与零 DSN 记录 | 仅记录 `len(args)`、`pgErr.SQLState()`、`TableName` 与 `ConstraintName` | 将 `TraceQueryStartData.Args`、`DBTX` `args ...any`、`pgErr.Detail` 与 `DATABASE_URL` 排除在遥测之外。 |
+| 过滤预期空结果 | 在 `errors.Is(err, pgx.ErrNoRows)` 与 `errors.Is(err, sql.ErrNoRows)` 时提前返回 | 避免正常的 `404` 或空 `:one` 查询产生误报问题。 |
+| 有界连接池指标 | 每 30 秒采集 `pool.Stat()` 或 `sqlDB.Stats()` 并在 `ctx.Done()` 停止 | 在请求超时前发现连接池枯竭，同时避免高基数事件洪峰。 |
+| 离线脱敏测试 | 在 `go test` 中断言 `client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 在发布前验证合成的绑定值、详情与 DSN 均被排除。 |
+
+LogBrew 服务端还会自动脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 与 `*token` 元数据键。参见[安全采集](/zh-Hans/guides/safe-capture)与[结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、实时日志流与 MCP 验证上报</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、鉴权、项目访问与接入状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：**`logbrew doctor` 显示 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="读取 sqlc 查询日志、连接池指标、链路与问题">
+    查询 `sqlc.query.slow` 与 `sqlc.query.failed` 日志、检查连接池指标、读取关联链路，或使用[实时日志流](/zh-Hans/guides/live-tail)实时观察错误：
+
+    ```bash
+    logbrew read logs --service orders-api --search "sqlc.query" --since 15m --json
+    logbrew read metrics --name sqlc.pgxpool.connections.acquired --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点：**`logbrew read logs` 返回带有 `query_name`、`query_cmd`、`param_count` 和 `sqlstate` 的 `sqlc.query.slow` 与 `sqlc.query.failed`，`logbrew read metrics` 返回连接池指标，`logbrew read traces` 显示与 HTTP 请求关联的 `postgresql` Span。
+  </Step>
+
+  <Step title="通过托管 MCP 排查慢 sqlc 查询与连接池等待">
+    将任意 AI 编程代理连接到 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务，即可使用全部 40 个 MCP 工具（28 只读、9 写入、3 破坏性）。入口工具（`projects_list`、`issues_list`、`issues_investigate`）立即可用，`logs_list`、`traces_list` 与 `metrics_list` 按需加载：
+
+    ```text
+    In my orders-api LogBrew project, group sqlc.query.slow and sqlc.query.failed logs from the last 24 hours by query_name, query_cmd, and sqlstate, compare timestamps against sqlc.pgxpool.empty_acquire.count and sqlc.sqldb.wait.count spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围见[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 日志中 `query_name` 显示 `"unknown"` | 查询来自 `sqlc` 之外，或中间件移除了开头的 `-- name:` 注释。 | 保留 `sqlc` 生成的 `-- name:` 注释头，并将查询直接传入 `pgxpool` 或 `ObservedDBTX`。 |
+| 日志中出现邮箱、令牌或 `DATABASE_URL` | 代码记录了 `TraceQueryStartData.Args`、`DBTX` `args ...any`、`pgErr.Detail` 或连接串。 | 仅记录 `query_name`、`query_cmd`、`len(args)`、`pgErr.SQLState()`、`TableName` 与 `ConstraintName`，并用 `client.PreviewJSON()` 验证。 |
+| 无返回行的 `:one` 查询创建了错误问题 | 追踪器或包装器未忽略 `pgx.ErrNoRows` 或 `sql.ErrNoRows`。 | 在记录日志或问题前对 `errors.Is(err, pgx.ErrNoRows) || errors.Is(err, sql.ErrNoRows)` 提前返回。 |
+| `ObservedDBTX` 未捕获 `QueryRowContext` 错误 | `database/sql` 会将 `QueryRowContext` 错误延迟到生成方法内部的 `row.Scan()` 时返回。 | 改用 `sql_package: "pgx/v5"` 与 `pgx.QueryTracer`，或用 `RunSQLCSpan()` 包裹 `:one` 调用并记录非 `sql.ErrNoRows` 错误。 |
+| `sqlc.query.slow` 日志缺少 `traceId` 与 `spanId` | 生成方法传入了 `context.Background()` 而非请求或 Span 上下文。 | 在每次 `queries.*` 调用中传入 `r.Context()` 或 `RunSQLCSpan()` 提供的 `spanCtx`。 |
+| 发布停机时尾部日志或指标丢失 | Go 在收到 `SIGTERM` 时不会执行 `defer`。 | 用 `signal.NotifyContext` 捕获 `SIGTERM`，先关闭 HTTP 服务和连接池（`pool.Close()` 或 `sqlDB.Close()`），再调用 `client.Shutdown(nil)`。 |
+
+相关文档：[Go SDK](/zh-Hans/guides/go)、[Go pgx](/zh-Hans/guides/pgx)、[Go GORM](/zh-Hans/guides/gorm)、[Go Gin](/zh-Hans/guides/gin)、[Go slog](/zh-Hans/guides/slog)、[PostgreSQL](/zh-Hans/guides/postgresql)、[MySQL](/zh-Hans/guides/mysql)、[Rust SQLx](/zh-Hans/guides/sqlx)、[Rust SeaORM](/zh-Hans/guides/sea-orm)、[Rust Diesel](/zh-Hans/guides/diesel)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[Kysely](/zh-Hans/guides/kysely)、[Prisma](/zh-Hans/guides/prisma)、[Drizzle ORM](/zh-Hans/guides/drizzle)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)、[LogBrew 日志管理](https://logbrew.co/en/logs) 与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
