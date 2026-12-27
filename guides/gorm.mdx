@@ -1,0 +1,535 @@
+---
+title: "Go GORM slow queries, errors, and pool metrics"
+sidebarTitle: "Go GORM"
+description: "Trace Go GORM slow queries and sql.DB pool stats with LogBrew, redact SQL binds via ParamsFilter, classify GORM and PgError codes, and triage via CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Go services use `gorm.io/gorm` (`v1.31.2`) and `gorm.io/driver/postgres` (`v1.6.3`) for model-based access to [PostgreSQL](/guides/postgresql), [MySQL](/guides/mysql), and SQLite. In production, slow queries, constraint violations, and `database/sql` pool waits often hide until requests time out. Default GORM logging formats interpolated bind values through `ExplainSQL`, and `pgconn.PgError.Detail` can echo conflicting row fields into error logs. Wire a custom `logger.Interface` with `gorm.ParamsFilter`, `gorm.Config{TranslateError: true}`, `sqlDB.Stats()`, and `logbrew.DatabaseOperationWithLogBrewSpan()` with `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) so slow SQL templates, classified errors, and pool saturation metrics reach LogBrew with zero raw bind values or DSNs.
+
+| GORM signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Slow and failed SQL queries | Custom `logger.Interface` with `Trace()` and `ParamsFilter()` calling `client.LogContext()` and `client.IssueContext()` | `logs`, `issues` | Parameterized `$1` SQL, `duration_ms`, `rows_affected`, `error_class`, `sqlstate`, and active `traceId` with zero bind values |
+| Request-scoped DB spans | `logbrew.DatabaseOperationWithLogBrewSpan()` around `db.WithContext(spanCtx)` calls | `traces` | Child `postgresql` spans linked to `net/http`, [Go Gin](/guides/gin), or Asynq traces |
+| Pool saturation telemetry | Bounded ticker reading `sqlDB.Stats()` and calling `client.MetricContext()` | `metrics` | `InUse`, `Idle`, `OpenConnections`, `WaitCount`, `WaitDuration`, and `MaxIdleClosed` before callers stall |
+| Zero-PII verification in tests | `logbrew.NewClient()`, `client.PreviewJSON()`, and `logbrew.AlwaysAcceptTransport()` in `go test` | Local test | Proves synthetic bind values, DSNs, and `pgErr.Detail` text never enter queued batches |
+
+- **Implement `gorm.ParamsFilter` on your logger so `fc()` never interpolates bind values.** Returning `sql, nil` from `ParamsFilter` keeps emails, tokens, and customer payloads out of slow-query and error logs.
+- **Enable `TranslateError: true` and classify errors without `Detail` or DSNs.** Match `gorm.ErrDuplicatedKey`, `gorm.ErrForeignKeyViolated`, and `*pgconn.PgError` (`SQLState()`, `TableName`, `ConstraintName`), skip `gorm.ErrRecordNotFound`, and ignore raw driver strings that can echo row values or connection credentials.
+- **Close `*sql.DB` and drain `*logbrew.Client` on `SIGTERM`.** Go does not run `defer` on `SIGTERM`, so stop your HTTP server, call `sqlDB.Close()`, and call `client.Shutdown(nil)` before exit.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Go `1.26.0` or newer (`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` requires `go 1.26.0` in `go.mod`), `gorm.io/gorm` (`v1.31.2`), and `gorm.io/driver/postgres` (`v1.6.3`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` and `DATABASE_URL` in your secret manager or an owner-only `0600` file, never in source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+```
+
+Install the Go SDK, GORM, and the PostgreSQL driver:
+
+```bash
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get gorm.io/gorm@v1.31.2
+go get gorm.io/driver/postgres@v1.6.3
+```
+
+When `logbrew.Config.APIKey` is empty, `NewClient`, `NewAutomaticClient`, and `NewPersistentAutomaticClient` read `LOGBREW_SERVER_API_KEY` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Instrument GORM logger.Interface, error classification, and DB spans</h2>
+
+Attach a custom `logger.Interface` that also implements `gorm.ParamsFilter` in `gorm.Config`, enable `TranslateError: true`, and wrap repository queries with `logbrew.DatabaseOperationWithLogBrewSpan()`. Because `client.LogContext()` and `client.IssueContext()` read the active trace from `ctx`, queries invoked with `db.WithContext(spanCtx)` inherit `traceId` and `spanId` automatically from `net/http` or [Go Gin](/guides/gin).
+
+<Steps>
+  <Step title="Add a PII-safe GORM logger, ParamsFilter, and DB opener">
+    Save `gorm_logger.go` and `db.go`. `ParamsFilter` drops all bind parameters before `fc()` runs so GORM returns only parameterized SQL templates. `Info`, `Warn`, and `Error` stay silent so startup or connection messages never copy raw DSNs into telemetry. `Trace` skips `gorm.ErrRecordNotFound`, emits `gorm.query.slow` warnings above your threshold, and sends `gorm.query.failed` logs plus grouped issues for real database errors.
+
+    <CodeGroup>
+
+    ```go gorm_logger.go
+    package db
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5/pgconn"
+    	"gorm.io/gorm"
+    	gormlogger "gorm.io/gorm/logger"
+    )
+
+    type LogBrewGormLogger struct {
+    	Client             *logbrew.Client
+    	SlowQueryThreshold time.Duration
+    	DatabaseName       string
+    	Level              gormlogger.LogLevel
+    	seq                *atomic.Uint64
+    }
+
+    func NewLogBrewGormLogger(client *logbrew.Client, dbName string, slowThreshold time.Duration) *LogBrewGormLogger {
+    	if slowThreshold <= 0 {
+    		slowThreshold = 200 * time.Millisecond
+    	}
+    	return &LogBrewGormLogger{
+    		Client:             client,
+    		SlowQueryThreshold: slowThreshold,
+    		DatabaseName:       dbName,
+    		Level:              gormlogger.Warn,
+    		seq:                &atomic.Uint64{},
+    	}
+    }
+
+    func (l *LogBrewGormLogger) nextID(prefix string) string {
+    	if l.seq == nil {
+    		l.seq = &atomic.Uint64{}
+    	}
+    	return fmt.Sprintf("%s_%d", prefix, l.seq.Add(1))
+    }
+
+    // ParamsFilter satisfies gorm.ParamsFilter so fc() never interpolates bind values.
+    func (l *LogBrewGormLogger) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+    	return sql, nil
+    }
+
+    func (l *LogBrewGormLogger) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
+    	clone := *l
+    	clone.Level = level
+    	return &clone
+    }
+
+    // Keep Info, Warn, and Error silent so raw connection DSNs never enter telemetry.
+    func (l *LogBrewGormLogger) Info(context.Context, string, ...any)  {}
+    func (l *LogBrewGormLogger) Warn(context.Context, string, ...any)  {}
+    func (l *LogBrewGormLogger) Error(context.Context, string, ...any) {}
+
+    func sanitizeSQLTemplate(raw string) string {
+    	collapsed := strings.Join(strings.Fields(raw), " ")
+    	if len(collapsed) > 300 {
+    		return collapsed[:300]
+    	}
+    	return collapsed
+    }
+
+    func classifyGormError(err error) (errorClass, sqlState, table, constraint string) {
+    	var pgErr *pgconn.PgError
+    	if errors.As(err, &pgErr) {
+    		// Never read pgErr.Detail because it can echo conflicting column values.
+    		sqlState = pgErr.SQLState()
+    		table = pgErr.TableName
+    		constraint = pgErr.ConstraintName
+    	}
+
+    	switch {
+    	case errors.Is(err, gorm.ErrDuplicatedKey):
+    		return "duplicated_key", sqlState, table, constraint
+    	case errors.Is(err, gorm.ErrForeignKeyViolated):
+    		return "foreign_key_violated", sqlState, table, constraint
+    	case errors.Is(err, gorm.ErrCheckConstraintViolated):
+    		return "check_constraint_violated", sqlState, table, constraint
+    	case errors.Is(err, gorm.ErrInvalidField):
+    		return "invalid_field", sqlState, table, constraint
+    	case errors.Is(err, context.DeadlineExceeded):
+    		return "client_timeout", "TIMEOUT", table, constraint
+    	case errors.Is(err, context.Canceled):
+    		return "client_canceled", "CANCELED", table, constraint
+    	case sqlState == "40P01":
+    		return "deadlock_detected", sqlState, table, constraint
+    	case sqlState == "40001":
+    		return "serialization_failure", sqlState, table, constraint
+    	case sqlState == "57014":
+    		return "query_canceled", sqlState, table, constraint
+    	case sqlState == "53300":
+    		return "too_many_connections", sqlState, table, constraint
+    	case sqlState != "":
+    		return "postgres_error", sqlState, table, constraint
+    	default:
+    		return "gorm_error", "UNKNOWN", table, constraint
+    	}
+    }
+
+    func (l *LogBrewGormLogger) Trace(
+    	ctx context.Context,
+    	begin time.Time,
+    	fc func() (string, int64),
+    	err error,
+    ) {
+    	if l.Client == nil || l.Level <= gormlogger.Silent {
+    		return
+    	}
+    	elapsed := time.Since(begin)
+    	sqlText, rows := fc()
+    	sqlTemplate := sanitizeSQLTemplate(sqlText)
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+    	if err != nil {
+    		if errors.Is(err, gorm.ErrRecordNotFound) {
+    			return
+    		}
+    		errorClass, sqlState, table, constraint := classifyGormError(err)
+    		meta := map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       l.DatabaseName,
+    			"sql":           sqlTemplate,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"rows_affected": rows,
+    			"error_class":   errorClass,
+    			"sqlstate":      sqlState,
+    		}
+    		if table != "" {
+    			meta["table_name"] = table
+    		}
+    		if constraint != "" {
+    			meta["constraint_name"] = constraint
+    		}
+    		_ = l.Client.LogContext(ctx, l.nextID("gorm_log"), now, logbrew.LogAttributes{
+    			Message:  "gorm.query.failed",
+    			Level:    "error",
+    			Logger:   "gorm",
+    			Metadata: meta,
+    		})
+    		if attrs, issueErr := logbrew.IssueAttributesFromError(
+    			err,
+    			"gorm query failed: "+errorClass,
+    			"gorm.query",
+    			true,
+    		); issueErr == nil {
+    			attrs.Metadata = meta
+    			_ = l.Client.IssueContext(ctx, l.nextID("gorm_iss"), now, attrs)
+    		}
+    		return
+    	}
+
+    	threshold := l.SlowQueryThreshold
+    	if threshold <= 0 {
+    		threshold = 200 * time.Millisecond
+    	}
+    	if elapsed < threshold || l.Level < gormlogger.Warn {
+    		return
+    	}
+    	_ = l.Client.LogContext(ctx, l.nextID("gorm_slow"), now, logbrew.LogAttributes{
+    		Message: "gorm.query.slow",
+    		Level:   "warn",
+    		Logger:  "gorm",
+    		Metadata: map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       l.DatabaseName,
+    			"sql":           sqlTemplate,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"rows_affected": rows,
+    		},
+    	})
+    }
+    ```
+
+    ```go db.go
+    package db
+
+    import (
+    	"context"
+    	"database/sql"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"gorm.io/driver/postgres"
+    	"gorm.io/gorm"
+    )
+
+    func OpenDB(dsn string, dbName string, client *logbrew.Client) (*gorm.DB, *sql.DB, error) {
+    	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+    		Logger:         NewLogBrewGormLogger(client, dbName, 200*time.Millisecond),
+    		TranslateError: true,
+    		PrepareStmt:    true,
+    	})
+    	if err != nil {
+    		return nil, nil, err
+    	}
+    	sqlDB, err := db.DB()
+    	if err != nil {
+    		return nil, nil, err
+    	}
+    	sqlDB.SetMaxOpenConns(25)
+    	sqlDB.SetMaxIdleConns(5)
+    	sqlDB.SetConnMaxLifetime(time.Hour)
+    	sqlDB.SetConnMaxIdleTime(30 * time.Minute)
+    	return db, sqlDB, nil
+    }
+
+    func FindOrderStatus(ctx context.Context, db *gorm.DB, client *logbrew.Client, orderID string) (string, error) {
+    	const template = "SELECT status FROM orders WHERE id = $1 LIMIT 1"
+    	return logbrew.DatabaseOperationWithLogBrewSpan(
+    		ctx,
+    		client,
+    		"find order status",
+    		func(spanCtx context.Context) (string, error) {
+    			var status string
+    			err := db.WithContext(spanCtx).
+    				Table("orders").
+    				Select("status").
+    				Where("id = ?", orderID).
+    				Take(&status).Error
+    			return status, err
+    		},
+    		logbrew.DatabaseOperationConfig{
+    			System:            "postgresql",
+    			OperationKind:     "select",
+    			DatabaseName:      "orders",
+    			StatementTemplate: template,
+    		},
+    	)
+    }
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Close sql.DB and drain LogBrew on SIGTERM">
+    In `main.go`, catch `os.Interrupt` and `syscall.SIGTERM` with `signal.NotifyContext`, stop your HTTP server, call `sqlDB.Close()`, and then call `client.Shutdown(nil)` so trailing slow-query logs, issues, and pool metrics flush before exit. See [Go SDK](/guides/go) for the full `net/http` and `log/slog` server bootstrap.
+
+    **Checkpoint:** run a query slower than `200` ms or trigger a duplicate-key write in staging. LogBrew receives `gorm.query.slow` or `gorm.query.failed` with parameterized SQL, `duration_ms`, `error_class`, and `sqlstate`, linked to the `postgresql` span with zero raw bind values.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Export sql.DB pool metrics and verify zero PII</h2>
+
+Pool pressure appears before queries time out: `WaitCount` and `WaitDuration` climb when goroutines block waiting for a free connection, while `InUse` approaches `MaxOpenConnections`. Sample `sqlDB.Stats()` on a bounded ticker with `client.MetricContext()` and verify zero bind or `Detail` leakage offline with `client.PreviewJSON()` and `logbrew.AlwaysAcceptTransport()`.
+
+<CodeGroup>
+
+```go pool_metrics.go
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+)
+
+func StartPoolMetrics(
+	ctx context.Context,
+	sqlDB *sql.DB,
+	client *logbrew.Client,
+	dbName string,
+	interval time.Duration,
+) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	var seq atomic.Uint64
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stats := sqlDB.Stats()
+				now := time.Now().UTC().Format(time.RFC3339Nano)
+				meta := map[string]any{"db_system": "postgresql", "db_name": dbName}
+				emit := func(name, kind, unit, temporality string, value float64) {
+					_ = client.MetricContext(ctx, fmt.Sprintf("gorm_met_%d", seq.Add(1)), now, logbrew.MetricAttributes{
+						Name:        name,
+						Kind:        kind,
+						Value:       value,
+						Unit:        unit,
+						Temporality: temporality,
+						Metadata:    meta,
+					})
+				}
+				emit("gorm.pool.connections.in_use", "gauge", "connections", "instant", float64(stats.InUse))
+				emit("gorm.pool.connections.idle", "gauge", "connections", "instant", float64(stats.Idle))
+				emit("gorm.pool.connections.open", "gauge", "connections", "instant", float64(stats.OpenConnections))
+				emit("gorm.pool.connections.max_open", "gauge", "connections", "instant", float64(stats.MaxOpenConnections))
+				emit("gorm.pool.wait.count", "counter", "1", "cumulative", float64(stats.WaitCount))
+				emit("gorm.pool.wait.duration_ms", "counter", "ms", "cumulative", float64(stats.WaitDuration.Milliseconds()))
+				emit("gorm.pool.closed.max_idle", "counter", "1", "cumulative", float64(stats.MaxIdleClosed))
+			}
+		}
+	}()
+}
+```
+
+```go gorm_logger_test.go
+package db
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
+)
+
+func TestLogBrewGormLoggerRedactsBindsAndDetail(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	logger := NewLogBrewGormLogger(client, "orders", time.Millisecond)
+
+	const secretBind = "SYNTHETIC_SECRET_BIND_VALUE"
+	const secretDetail = "SYNTHETIC_DETAIL_EMAIL"
+
+	filteredSQL, filteredArgs := logger.ParamsFilter(
+		context.Background(),
+		"INSERT INTO orders (email, total_cents) VALUES ($1, $2)",
+		secretBind,
+		4200,
+	)
+	if len(filteredArgs) != 0 {
+		t.Fatalf("expected ParamsFilter to drop bind args, got %d", len(filteredArgs))
+	}
+
+	// Expected missing rows must not emit error logs or issues.
+	logger.Trace(context.Background(), time.Now(), func() (string, int64) {
+		return "SELECT status FROM orders WHERE id = $1 LIMIT 1", 0
+	}, gorm.ErrRecordNotFound)
+
+	pgErr := &pgconn.PgError{
+		Severity:       "ERROR",
+		Code:           "23505",
+		Message:        "duplicate key value violates unique constraint",
+		Detail:         "Key (email)=(" + secretDetail + ") already exists.",
+		TableName:      "orders",
+		ConstraintName: "orders_email_key",
+	}
+	translatedErr := fmt.Errorf("%w: %w", gorm.ErrDuplicatedKey, pgErr)
+
+	logger.Trace(context.Background(), time.Now().Add(-5*time.Millisecond), func() (string, int64) {
+		return filteredSQL, 0
+	}, translatedErr)
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	if !strings.Contains(preview, "gorm.query.failed") || !strings.Contains(preview, "duplicated_key") || !strings.Contains(preview, "23505") {
+		t.Fatalf("expected gorm.query.failed with duplicated_key and 23505 in batch: %s", preview)
+	}
+	if strings.Contains(preview, "ErrRecordNotFound") {
+		t.Fatalf("gorm.ErrRecordNotFound should not emit telemetry")
+	}
+	if strings.Contains(preview, secretBind) || strings.Contains(preview, secretDetail) {
+		t.Fatalf("sensitive bind or detail value leaked into telemetry batch")
+	}
+
+	transport := logbrew.AlwaysAcceptTransport()
+	resp, err := client.Shutdown(transport)
+	if err != nil || resp == nil || resp.StatusCode != 202 {
+		t.Fatalf("expected 202 shutdown response, got resp=%v err=%v", resp, err)
+	}
+}
+```
+
+</CodeGroup>
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Parameterized SQL only | Implement `gorm.ParamsFilter` returning `sql, nil` | Stops GORM `ExplainSQL` from interpolating emails, API keys, and query arguments into logs. |
+| Translated errors over `Detail` | Enable `TranslateError: true` and read `SQLState()`, `TableName`, and `ConstraintName` | Classifies `ErrDuplicatedKey`, `ErrForeignKeyViolated`, and deadlocks without copying row values from `pgErr.Detail`. |
+| Expected-miss filtering | Return early on `errors.Is(err, gorm.ErrRecordNotFound)` | Prevents normal `404` or empty lookups from creating noisy error issues. |
+| Bounded pool metrics | Sample `sqlDB.Stats()` every 30s and stop on `ctx.Done()` | Catches connection waits (`WaitCount`, `WaitDuration`) early without flooding high-cardinality events. |
+| Offline redaction test | Assert `client.PreviewJSON()` and `logbrew.AlwaysAcceptTransport()` in `go test` | Proves synthetic bind and detail markers stay excluded before code deploys. |
+
+LogBrew also redacts `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` metadata keys server-side. See [Safe capture](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm API connectivity, authentication, project access, and ingest readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read GORM slow-query logs, pool metrics, traces, and issues">
+    Query `gorm.query.slow` and `gorm.query.failed` logs, inspect `sql.DB` pool metrics, read linked request traces, or stream errors with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "gorm.query" --since 15m --json
+    logbrew read metrics --name gorm.pool.connections.in_use --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns `gorm.query.slow` and `gorm.query.failed` entries with parameterized SQL, `error_class`, and `sqlstate` metadata, `logbrew read metrics` returns `gorm.pool.connections.in_use`, and `logbrew read traces` shows `postgresql` spans linked to HTTP requests.
+  </Step>
+
+  <Step title="Triage slow queries and pool waits with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and `issues_investigate`) load immediately, while `logs_list`, `traces_list`, and `metrics_list` load on demand:
+
+    ```text
+    In my orders-api LogBrew project, group gorm.query.slow and gorm.query.failed logs from the last 24 hours by sql template, error_class, and sqlstate, compare timestamps against gorm.pool.wait.count and gorm.pool.wait.duration_ms spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Raw emails or tokens appear in GORM query logs | Custom logger did not implement `gorm.ParamsFilter` or logged raw `pgErr.Detail`. | Implement `ParamsFilter(ctx, sql, params...)` returning `sql, nil`, keep `Info`/`Warn`/`Error` silent for raw DSNs, and verify with `client.PreviewJSON()`. |
+| `gorm.ErrDuplicatedKey` or `gorm.ErrForeignKeyViolated` never matches | `TranslateError: true` was not set in `gorm.Config`. | Pass `&gorm.Config{TranslateError: true}` to `gorm.Open(...)` so `gorm.io/driver/postgres` translates `23505` and `23503` into GORM sentinel errors. |
+| Normal missing-row lookups create error issues | `Trace` treated `gorm.ErrRecordNotFound` as a database failure. | Return early when `errors.Is(err, gorm.ErrRecordNotFound)` before emitting logs or issues. |
+| `gorm.query.slow` logs lack `traceId` and `spanId` | Queries ran on the base `*gorm.DB` without binding the request or span context. | Pass `r.Context()` or `spanCtx` via `db.WithContext(...)` on every query. |
+| `gorm.pool.wait.count` climbs under traffic | `SetMaxOpenConns` is saturated by slow queries or unclosed `*sql.Rows`. | Always close `rows.Close()`, add missing indexes, and tune `SetMaxOpenConns`, `SetMaxIdleConns`, and `SetConnMaxLifetime`. |
+| Trailing logs or pool metrics drop during shutdown | Go does not execute `defer` on `SIGTERM`. | Catch `SIGTERM` with `signal.NotifyContext`, stop the HTTP server, call `sqlDB.Close()`, then call `client.Shutdown(nil)`. |
+
+Related docs: [Go SDK](/guides/go), [Go pgx](/guides/pgx), [Go Gin](/guides/gin), [Go slog](/guides/slog), [PostgreSQL](/guides/postgresql), [MySQL](/guides/mysql), [Rust SQLx](/guides/sqlx), [Rust SeaORM](/guides/sea-orm), [Rust Diesel](/guides/diesel), [Safe capture](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Live tail](/guides/live-tail), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Kysely](/guides/kysely), [Prisma](/guides/prisma), [Drizzle ORM](/guides/drizzle), [SQLAlchemy](/guides/sqlalchemy), [SDK integration](/guides/sdk-ingestion), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Trace ID propagation guide](https://logbrew.co/en/guides/trace-id), [Log management in LogBrew](https://logbrew.co/en/logs), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>

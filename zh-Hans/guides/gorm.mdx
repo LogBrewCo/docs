@@ -1,0 +1,535 @@
+---
+title: "Go GORM 慢查询、错误分类与连接池指标"
+sidebarTitle: "Go GORM"
+description: "使用 LogBrew Go SDK 采集 Go GORM 慢查询与 sql.DB 连接池饱和指标，通过 gorm.ParamsFilter 阻止绑定参数泄露，分类 GORM 与 PostgreSQL PgError 错误码，并使用 CLI、实时日志流或托管 MCP 快速排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程代理的可观测性平台，提供无需绑卡的慷慨免费额度。
+
+Go 服务常用 `gorm.io/gorm` (`v1.31.2`) 和 `gorm.io/driver/postgres` (`v1.6.3`) 以模型方式访问 [PostgreSQL](/zh-Hans/guides/postgresql)、[MySQL](/zh-Hans/guides/mysql) 和 SQLite。在生产环境中，慢查询、约束冲突和 `database/sql` 连接池等待往往直到请求超时才暴露；同时 GORM 默认日志会通过 `ExplainSQL` 将真实绑定值拼入 SQL，而 `pgconn.PgError.Detail` 可能把冲突行的字段值写入错误日志。结合 `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`)、实现 `gorm.ParamsFilter` 的自定义 `logger.Interface`、`gorm.Config{TranslateError: true}`、`sqlDB.Stats()` 以及 `logbrew.DatabaseOperationWithLogBrewSpan()`，可将慢 SQL 模板、分类错误与连接池饱和指标发送至 LogBrew，同时避免泄露任何绑定值或 DSN。
+
+| GORM 信号 | 推荐模式 | 上报目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 慢查询与失败 SQL | 实现 `Trace()` 和 `ParamsFilter()` 并调用 `client.LogContext()`、`client.IssueContext()` 的自定义 `logger.Interface` | `logs`, `issues` | 参数化 `$1` SQL、`duration_ms`、`rows_affected`、`error_class`、`sqlstate` 及活跃 `traceId`，不含绑定值 |
+| 请求级数据库 Span | 用 `logbrew.DatabaseOperationWithLogBrewSpan()` 包裹 `db.WithContext(spanCtx)` 调用 | `traces` | 关联至 `net/http`、[Go Gin](/zh-Hans/guides/gin) 或 Asynq 链路的子 `postgresql` Span |
+| 连接池饱和遥测 | 受控定时器读取 `sqlDB.Stats()` 并调用 `client.MetricContext()` | `metrics` | 在调用方阻塞前观测 `InUse`、`Idle`、`OpenConnections`、`WaitCount`、`WaitDuration` 与 `MaxIdleClosed` |
+| 测试阶段零 PII 验证 | 在 `go test` 中结合 `logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 本地测试 | 验证模拟绑定值、DSN 与 `pgErr.Detail` 文本不会进入待发批次 |
+
+- **在日志器上实现 `gorm.ParamsFilter`，阻止 `fc()` 拼接绑定参数。** 在 `ParamsFilter` 中返回 `sql, nil` 可让邮箱、令牌与客户数据远离慢查询和错误日志。
+- **开启 `TranslateError: true`，在不读取 `Detail` 或 DSN 的前提下分类错误。** 匹配 `gorm.ErrDuplicatedKey`、`gorm.ErrForeignKeyViolated` 和 `*pgconn.PgError`（`SQLState()`、`TableName`、`ConstraintName`），忽略 `gorm.ErrRecordNotFound`，不记录可能包含行值或凭据的驱动原始文本。
+- **收到 `SIGTERM` 时关闭 `*sql.DB` 并刷空 `*logbrew.Client`。** Go 在 `SIGTERM` 下不会执行 `defer`，因此退出前先停掉 HTTP 服务，再依次调用 `sqlDB.Close()` 和 `client.Shutdown(nil)`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始前准备</h2>
+
+- 使用 Go `1.26.0` 或更高版本（`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` 要求 `go.mod` 为 `go 1.26.0`）、`gorm.io/gorm` (`v1.31.2`) 与 `gorm.io/driver/postgres` (`v1.6.3`)。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建项目及 `server` 接入密钥 (`lbw_ingest_...`)。`sdk` 密钥也可用于 SDK 上报，而 `read` 密钥仅支持查询遥测。详见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 和 `DATABASE_URL` 保存在密钥管理器或仅属主可读的 `0600` 文件中，切勿提交到代码库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+```
+
+安装 Go SDK、GORM 与 PostgreSQL 驱动：
+
+```bash
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get gorm.io/gorm@v1.31.2
+go get gorm.io/driver/postgres@v1.6.3
+```
+
+当 `logbrew.Config.APIKey` 为空时，`NewClient`、`NewAutomaticClient` 和 `NewPersistentAutomaticClient` 会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 GORM logger.Interface、错误分类与数据库 Span</h2>
+
+在 `gorm.Config` 中挂载同时实现 `gorm.ParamsFilter` 的自定义 `logger.Interface`，启用 `TranslateError: true`，并用 `logbrew.DatabaseOperationWithLogBrewSpan()` 包裹仓储查询。因为 `client.LogContext()` 和 `client.IssueContext()` 会从 `ctx` 读取当前链路，使用 `db.WithContext(spanCtx)` 执行的查询会自动继承来自 `net/http` 或 [Go Gin](/zh-Hans/guides/gin) 的 `traceId` 与 `spanId`。
+
+<Steps>
+  <Step title="添加无 PII 泄露的 GORM 日志器、ParamsFilter 与数据库连接初始化">
+    保存 `gorm_logger.go` 和 `db.go`。`ParamsFilter` 在 `fc()` 运行前清空全部绑定参数，使 GORM 只输出参数化 SQL 模板。`Info`、`Warn` 和 `Error` 保持静默，防止启动或连接日志将原始 DSN 写入遥测。`Trace` 跳过 `gorm.ErrRecordNotFound`，超出阈值时输出 `gorm.query.slow` 警告，遇到真实数据库错误时同时上报 `gorm.query.failed` 日志与归类问题。
+
+    <CodeGroup>
+
+    ```go gorm_logger.go
+    package db
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/jackc/pgx/v5/pgconn"
+    	"gorm.io/gorm"
+    	gormlogger "gorm.io/gorm/logger"
+    )
+
+    type LogBrewGormLogger struct {
+    	Client             *logbrew.Client
+    	SlowQueryThreshold time.Duration
+    	DatabaseName       string
+    	Level              gormlogger.LogLevel
+    	seq                *atomic.Uint64
+    }
+
+    func NewLogBrewGormLogger(client *logbrew.Client, dbName string, slowThreshold time.Duration) *LogBrewGormLogger {
+    	if slowThreshold <= 0 {
+    		slowThreshold = 200 * time.Millisecond
+    	}
+    	return &LogBrewGormLogger{
+    		Client:             client,
+    		SlowQueryThreshold: slowThreshold,
+    		DatabaseName:       dbName,
+    		Level:              gormlogger.Warn,
+    		seq:                &atomic.Uint64{},
+    	}
+    }
+
+    func (l *LogBrewGormLogger) nextID(prefix string) string {
+    	if l.seq == nil {
+    		l.seq = &atomic.Uint64{}
+    	}
+    	return fmt.Sprintf("%s_%d", prefix, l.seq.Add(1))
+    }
+
+    // ParamsFilter satisfies gorm.ParamsFilter so fc() never interpolates bind values.
+    func (l *LogBrewGormLogger) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+    	return sql, nil
+    }
+
+    func (l *LogBrewGormLogger) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
+    	clone := *l
+    	clone.Level = level
+    	return &clone
+    }
+
+    // Keep Info, Warn, and Error silent so raw connection DSNs never enter telemetry.
+    func (l *LogBrewGormLogger) Info(context.Context, string, ...any)  {}
+    func (l *LogBrewGormLogger) Warn(context.Context, string, ...any)  {}
+    func (l *LogBrewGormLogger) Error(context.Context, string, ...any) {}
+
+    func sanitizeSQLTemplate(raw string) string {
+    	collapsed := strings.Join(strings.Fields(raw), " ")
+    	if len(collapsed) > 300 {
+    		return collapsed[:300]
+    	}
+    	return collapsed
+    }
+
+    func classifyGormError(err error) (errorClass, sqlState, table, constraint string) {
+    	var pgErr *pgconn.PgError
+    	if errors.As(err, &pgErr) {
+    		// Never read pgErr.Detail because it can echo conflicting column values.
+    		sqlState = pgErr.SQLState()
+    		table = pgErr.TableName
+    		constraint = pgErr.ConstraintName
+    	}
+
+    	switch {
+    	case errors.Is(err, gorm.ErrDuplicatedKey):
+    		return "duplicated_key", sqlState, table, constraint
+    	case errors.Is(err, gorm.ErrForeignKeyViolated):
+    		return "foreign_key_violated", sqlState, table, constraint
+    	case errors.Is(err, gorm.ErrCheckConstraintViolated):
+    		return "check_constraint_violated", sqlState, table, constraint
+    	case errors.Is(err, gorm.ErrInvalidField):
+    		return "invalid_field", sqlState, table, constraint
+    	case errors.Is(err, context.DeadlineExceeded):
+    		return "client_timeout", "TIMEOUT", table, constraint
+    	case errors.Is(err, context.Canceled):
+    		return "client_canceled", "CANCELED", table, constraint
+    	case sqlState == "40P01":
+    		return "deadlock_detected", sqlState, table, constraint
+    	case sqlState == "40001":
+    		return "serialization_failure", sqlState, table, constraint
+    	case sqlState == "57014":
+    		return "query_canceled", sqlState, table, constraint
+    	case sqlState == "53300":
+    		return "too_many_connections", sqlState, table, constraint
+    	case sqlState != "":
+    		return "postgres_error", sqlState, table, constraint
+    	default:
+    		return "gorm_error", "UNKNOWN", table, constraint
+    	}
+    }
+
+    func (l *LogBrewGormLogger) Trace(
+    	ctx context.Context,
+    	begin time.Time,
+    	fc func() (string, int64),
+    	err error,
+    ) {
+    	if l.Client == nil || l.Level <= gormlogger.Silent {
+    		return
+    	}
+    	elapsed := time.Since(begin)
+    	sqlText, rows := fc()
+    	sqlTemplate := sanitizeSQLTemplate(sqlText)
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+    	if err != nil {
+    		if errors.Is(err, gorm.ErrRecordNotFound) {
+    			return
+    		}
+    		errorClass, sqlState, table, constraint := classifyGormError(err)
+    		meta := map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       l.DatabaseName,
+    			"sql":           sqlTemplate,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"rows_affected": rows,
+    			"error_class":   errorClass,
+    			"sqlstate":      sqlState,
+    		}
+    		if table != "" {
+    			meta["table_name"] = table
+    		}
+    		if constraint != "" {
+    			meta["constraint_name"] = constraint
+    		}
+    		_ = l.Client.LogContext(ctx, l.nextID("gorm_log"), now, logbrew.LogAttributes{
+    			Message:  "gorm.query.failed",
+    			Level:    "error",
+    			Logger:   "gorm",
+    			Metadata: meta,
+    		})
+    		if attrs, issueErr := logbrew.IssueAttributesFromError(
+    			err,
+    			"gorm query failed: "+errorClass,
+    			"gorm.query",
+    			true,
+    		); issueErr == nil {
+    			attrs.Metadata = meta
+    			_ = l.Client.IssueContext(ctx, l.nextID("gorm_iss"), now, attrs)
+    		}
+    		return
+    	}
+
+    	threshold := l.SlowQueryThreshold
+    	if threshold <= 0 {
+    		threshold = 200 * time.Millisecond
+    	}
+    	if elapsed < threshold || l.Level < gormlogger.Warn {
+    		return
+    	}
+    	_ = l.Client.LogContext(ctx, l.nextID("gorm_slow"), now, logbrew.LogAttributes{
+    		Message: "gorm.query.slow",
+    		Level:   "warn",
+    		Logger:  "gorm",
+    		Metadata: map[string]any{
+    			"db_system":     "postgresql",
+    			"db_name":       l.DatabaseName,
+    			"sql":           sqlTemplate,
+    			"duration_ms":   elapsed.Milliseconds(),
+    			"rows_affected": rows,
+    		},
+    	})
+    }
+    ```
+
+    ```go db.go
+    package db
+
+    import (
+    	"context"
+    	"database/sql"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"gorm.io/driver/postgres"
+    	"gorm.io/gorm"
+    )
+
+    func OpenDB(dsn string, dbName string, client *logbrew.Client) (*gorm.DB, *sql.DB, error) {
+    	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+    		Logger:         NewLogBrewGormLogger(client, dbName, 200*time.Millisecond),
+    		TranslateError: true,
+    		PrepareStmt:    true,
+    	})
+    	if err != nil {
+    		return nil, nil, err
+    	}
+    	sqlDB, err := db.DB()
+    	if err != nil {
+    		return nil, nil, err
+    	}
+    	sqlDB.SetMaxOpenConns(25)
+    	sqlDB.SetMaxIdleConns(5)
+    	sqlDB.SetConnMaxLifetime(time.Hour)
+    	sqlDB.SetConnMaxIdleTime(30 * time.Minute)
+    	return db, sqlDB, nil
+    }
+
+    func FindOrderStatus(ctx context.Context, db *gorm.DB, client *logbrew.Client, orderID string) (string, error) {
+    	const template = "SELECT status FROM orders WHERE id = $1 LIMIT 1"
+    	return logbrew.DatabaseOperationWithLogBrewSpan(
+    		ctx,
+    		client,
+    		"find order status",
+    		func(spanCtx context.Context) (string, error) {
+    			var status string
+    			err := db.WithContext(spanCtx).
+    				Table("orders").
+    				Select("status").
+    				Where("id = ?", orderID).
+    				Take(&status).Error
+    			return status, err
+    		},
+    		logbrew.DatabaseOperationConfig{
+    			System:            "postgresql",
+    			OperationKind:     "select",
+    			DatabaseName:      "orders",
+    			StatementTemplate: template,
+    		},
+    	)
+    }
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="收到 SIGTERM 时关闭 sql.DB 并刷空 LogBrew">
+    在 `main.go` 中使用 `signal.NotifyContext` 捕获 `os.Interrupt` 和 `syscall.SIGTERM`，停止 HTTP 服务，调用 `sqlDB.Close()`，再调用 `client.Shutdown(nil)`，确保退出前送达末尾慢查询日志、问题与连接池指标。完整的 `net/http` 与 `log/slog` 启动示例见 [Go SDK](/zh-Hans/guides/go)。
+
+    **验证检查点：** 在预发布环境运行超过 `200` ms 的查询或触发唯一键冲突。LogBrew 会收到携带参数化 SQL、`duration_ms`、`error_class`、`sqlstate` 且关联到 `postgresql` Span 的 `gorm.query.slow` 或 `gorm.query.failed`，且不包含任何原始绑定值。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>导出 sql.DB 连接池指标并验证零 PII</h2>
+
+连接池压力通常早于查询超时显现：当协程等待空闲连接时，`WaitCount` 和 `WaitDuration` 会上升，同时 `InUse` 逼近 `MaxOpenConnections`。通过受控定时器采集 `sqlDB.Stats()` 并调用 `client.MetricContext()` 上报，再用 `client.PreviewJSON()` 和 `logbrew.AlwaysAcceptTransport()` 离线验证不泄露任何绑定参数或 `Detail` 内容。
+
+<CodeGroup>
+
+```go pool_metrics.go
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+)
+
+func StartPoolMetrics(
+	ctx context.Context,
+	sqlDB *sql.DB,
+	client *logbrew.Client,
+	dbName string,
+	interval time.Duration,
+) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	var seq atomic.Uint64
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stats := sqlDB.Stats()
+				now := time.Now().UTC().Format(time.RFC3339Nano)
+				meta := map[string]any{"db_system": "postgresql", "db_name": dbName}
+				emit := func(name, kind, unit, temporality string, value float64) {
+					_ = client.MetricContext(ctx, fmt.Sprintf("gorm_met_%d", seq.Add(1)), now, logbrew.MetricAttributes{
+						Name:        name,
+						Kind:        kind,
+						Value:       value,
+						Unit:        unit,
+						Temporality: temporality,
+						Metadata:    meta,
+					})
+				}
+				emit("gorm.pool.connections.in_use", "gauge", "connections", "instant", float64(stats.InUse))
+				emit("gorm.pool.connections.idle", "gauge", "connections", "instant", float64(stats.Idle))
+				emit("gorm.pool.connections.open", "gauge", "connections", "instant", float64(stats.OpenConnections))
+				emit("gorm.pool.connections.max_open", "gauge", "connections", "instant", float64(stats.MaxOpenConnections))
+				emit("gorm.pool.wait.count", "counter", "1", "cumulative", float64(stats.WaitCount))
+				emit("gorm.pool.wait.duration_ms", "counter", "ms", "cumulative", float64(stats.WaitDuration.Milliseconds()))
+				emit("gorm.pool.closed.max_idle", "counter", "1", "cumulative", float64(stats.MaxIdleClosed))
+			}
+		}
+	}()
+}
+```
+
+```go gorm_logger_test.go
+package db
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
+)
+
+func TestLogBrewGormLoggerRedactsBindsAndDetail(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	logger := NewLogBrewGormLogger(client, "orders", time.Millisecond)
+
+	const secretBind = "SYNTHETIC_SECRET_BIND_VALUE"
+	const secretDetail = "SYNTHETIC_DETAIL_EMAIL"
+
+	filteredSQL, filteredArgs := logger.ParamsFilter(
+		context.Background(),
+		"INSERT INTO orders (email, total_cents) VALUES ($1, $2)",
+		secretBind,
+		4200,
+	)
+	if len(filteredArgs) != 0 {
+		t.Fatalf("expected ParamsFilter to drop bind args, got %d", len(filteredArgs))
+	}
+
+	// Expected missing rows must not emit error logs or issues.
+	logger.Trace(context.Background(), time.Now(), func() (string, int64) {
+		return "SELECT status FROM orders WHERE id = $1 LIMIT 1", 0
+	}, gorm.ErrRecordNotFound)
+
+	pgErr := &pgconn.PgError{
+		Severity:       "ERROR",
+		Code:           "23505",
+		Message:        "duplicate key value violates unique constraint",
+		Detail:         "Key (email)=(" + secretDetail + ") already exists.",
+		TableName:      "orders",
+		ConstraintName: "orders_email_key",
+	}
+	translatedErr := fmt.Errorf("%w: %w", gorm.ErrDuplicatedKey, pgErr)
+
+	logger.Trace(context.Background(), time.Now().Add(-5*time.Millisecond), func() (string, int64) {
+		return filteredSQL, 0
+	}, translatedErr)
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	if !strings.Contains(preview, "gorm.query.failed") || !strings.Contains(preview, "duplicated_key") || !strings.Contains(preview, "23505") {
+		t.Fatalf("expected gorm.query.failed with duplicated_key and 23505 in batch: %s", preview)
+	}
+	if strings.Contains(preview, "ErrRecordNotFound") {
+		t.Fatalf("gorm.ErrRecordNotFound should not emit telemetry")
+	}
+	if strings.Contains(preview, secretBind) || strings.Contains(preview, secretDetail) {
+		t.Fatalf("sensitive bind or detail value leaked into telemetry batch")
+	}
+
+	transport := logbrew.AlwaysAcceptTransport()
+	resp, err := client.Shutdown(transport)
+	if err != nil || resp == nil || resp.StatusCode != 202 {
+		t.Fatalf("expected 202 shutdown response, got resp=%v err=%v", resp, err)
+	}
+}
+```
+
+</CodeGroup>
+
+| 控制项 | 配置或模式 | 作用说明 |
+| --- | --- | --- |
+| 仅记录参数化 SQL | 实现返回 `sql, nil` 的 `gorm.ParamsFilter` | 阻止 GORM `ExplainSQL` 将邮箱、API 密钥和查询参数拼入日志。 |
+| 优先使用转换后错误而非 `Detail` | 启用 `TranslateError: true` 并读取 `SQLState()`、`TableName`、`ConstraintName` | 分类 `ErrDuplicatedKey`、`ErrForeignKeyViolated` 和死锁，不复制 `pgErr.Detail` 中的行值。 |
+| 过滤正常未命中查询 | 在 `errors.Is(err, gorm.ErrRecordNotFound)` 时提前返回 | 避免常规 `404` 或空查询产生干扰性错误问题。 |
+| 受控连接池指标 | 每 30 秒采样 `sqlDB.Stats()` 并在 `ctx.Done()` 时退出 | 提前捕获连接等待（`WaitCount`、`WaitDuration`）且不产生高基数事件洪峰。 |
+| 离线脱敏测试 | 在 `go test` 中断言 `client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 在上线前证明模拟绑定值与详情文本已被完全剔除。 |
+
+LogBrew 还会在服务端自动脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 和 `*token` 元数据键。详见[安全采集](/zh-Hans/guides/safe-capture)与[结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、实时日志流与 MCP 验证上报</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、鉴权、项目权限与接入状态正常：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **验证检查点：** `logbrew doctor` 报告 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 全部通过。
+  </Step>
+
+  <Step title="查询 GORM 慢查询日志、连接池指标、链路与问题">
+    检索 `gorm.query.slow` 和 `gorm.query.failed` 日志、查看 `sql.DB` 连接池指标、读取关联请求链路，或用[实时日志流](/zh-Hans/guides/live-tail)实时查看错误：
+
+    ```bash
+    logbrew read logs --service orders-api --search "gorm.query" --since 15m --json
+    logbrew read metrics --name gorm.pool.connections.in_use --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **验证检查点：** `logbrew read logs` 返回带参数化 SQL、`error_class` 和 `sqlstate` 元数据的 `gorm.query.slow` 与 `gorm.query.failed`，`logbrew read metrics` 返回 `gorm.pool.connections.in_use`，`logbrew read traces` 显示与 HTTP 请求关联的 `postgresql` Span。
+  </Step>
+
+  <Step title="使用托管 MCP 排查慢查询与连接池等待">
+    将任意 AI 编程代理连接到位于 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性操作）。入口工具（`projects_list`、`issues_list` 和 `issues_investigate`）默认即加载，`logs_list`、`traces_list` 和 `metrics_list` 按需加载：
+
+    ```text
+    In my orders-api LogBrew project, group gorm.query.slow and gorm.query.failed logs from the last 24 hours by sql template, error_class, and sqlstate, compare timestamps against gorm.pool.wait.count and gorm.pool.wait.duration_ms spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围限制见[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| GORM 查询日志中出现原始邮箱或令牌 | 自定义日志器未实现 `gorm.ParamsFilter`，或记录了原始 `pgErr.Detail`。 | 实现返回 `sql, nil` 的 `ParamsFilter(ctx, sql, params...)`，对原始 DSN 保持 `Info`/`Warn`/`Error` 静默，并用 `client.PreviewJSON()` 验证。 |
+| `gorm.ErrDuplicatedKey` 或 `gorm.ErrForeignKeyViolated` 从未命中 | 未在 `gorm.Config` 中开启 `TranslateError: true`。 | 向 `gorm.Open(...)` 传入 `&gorm.Config{TranslateError: true}`，让 `gorm.io/driver/postgres` 将 `23505` 和 `23503` 映射为 GORM 哨兵错误。 |
+| 正常查无记录产生错误问题 | `Trace` 把 `gorm.ErrRecordNotFound` 当作数据库故障处理。 | 在上报日志或问题前对 `errors.Is(err, gorm.ErrRecordNotFound)` 提前返回。 |
+| `gorm.query.slow` 日志缺少 `traceId` 和 `spanId` | 查询直接运行在基础 `*gorm.DB` 上，未绑定请求或 Span 上下文。 | 每次查询都通过 `db.WithContext(...)` 传入 `r.Context()` 或 `spanCtx`。 |
+| 高流量下 `gorm.pool.wait.count` 持续攀升 | 慢查询或未关闭的 `*sql.Rows` 占满 `SetMaxOpenConns`。 | 始终调用 `rows.Close()`，补齐缺失索引，并合理配置 `SetMaxOpenConns`、`SetMaxIdleConns` 与 `SetConnMaxLifetime`。 |
+| 进程关闭时末尾日志或连接池指标丢失 | Go 收到 `SIGTERM` 时不执行 `defer`。 | 用 `signal.NotifyContext` 捕获 `SIGTERM`，先停 HTTP 服务并调用 `sqlDB.Close()`，再调用 `client.Shutdown(nil)`。 |
+
+相关文档：[Go SDK](/zh-Hans/guides/go)、[Go pgx](/zh-Hans/guides/pgx)、[Go Gin](/zh-Hans/guides/gin)、[Go slog](/zh-Hans/guides/slog)、[PostgreSQL](/zh-Hans/guides/postgresql)、[MySQL](/zh-Hans/guides/mysql)、[Rust SQLx](/zh-Hans/guides/sqlx)、[Rust SeaORM](/zh-Hans/guides/sea-orm)、[Rust Diesel](/zh-Hans/guides/diesel)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[Kysely](/zh-Hans/guides/kysely)、[Prisma](/zh-Hans/guides/prisma)、[Drizzle ORM](/zh-Hans/guides/drizzle)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)、[LogBrew 日志管理](https://logbrew.co/en/logs) 与 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
