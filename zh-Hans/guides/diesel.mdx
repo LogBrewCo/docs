@@ -1,0 +1,499 @@
+---
+title: "Rust Diesel 慢查询、错误分类与连接池指标"
+sidebarTitle: "Rust Diesel"
+description: "配置 Rust Diesel Instrumentation 慢查询耗时与绑定参数防泄漏，按白名单分类 DatabaseErrorKind 与 sqlstate，采集 r2d2 连接池指标到 LogBrew，并通过 CLI 与 MCP 排查问题。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编码代理的可观测性平台，提供慷慨的免费额度，无需绑定银行卡。
+
+Rust 服务使用 `diesel` (`2.4.1`) 对 [PostgreSQL](/zh-Hans/guides/postgresql)、[MySQL](/zh-Hans/guides/mysql) 和 SQLite 执行编译期校验的 SQL 查询。在生产环境中，慢查询、约束冲突、事务回滚以及 `r2d2` 连接池耗尽往往在请求失败后才暴露出来。对 `InstrumentationEvent::StartQuery` 或 `FinishQuery` 使用 `Display` (`{query}`) 或 `Debug` (`{query:?}`) 格式化会将 `-- binds: [...]` 参数值写入日志，而 `DatabaseErrorInformation::details()` 也可能输出冲突行数据。将 `diesel` 与 `logbrew` crate (`0.2.8`, `--features http,tracing`) 结合使用，即可在不泄漏绑定参数的前提下采集慢查询告警、白名单错误分类和 `r2d2` 连接池指标。
+
+| Diesel 信号 | 推荐方案 | LogBrew 目标 | 可捕获的问题 |
+| --- | --- | --- | --- |
+| 慢查询与事务回滚告警 | 通过 `Connection::set_instrumentation` 注册自定义 `diesel::connection::Instrumentation` | `logs` | 超过耗时阈值的查询与事务回滚，不输出绑定参数 |
+| 防参数泄漏查询追踪 | 在 `on_connection_event` 中禁止格式化 `DebugQuery` 并忽略 `StartEstablishConnection` URL | `logs` | 仅记录耗时、事务深度和失败状态，不含 SQL 参数或数据库密码 |
+| 安全错误分类 | 匹配 `Error::DatabaseError(kind, info)`，仅允许 `sqlstate`、`table_name`、`column_name` 与 `constraint_name` | `logs` 与 `issues` | 记录 `DatabaseErrorKind` 与 PostgreSQL SQLSTATE 码，避免 `details()` 行隐私数据 |
+| 连接池饱和度指标 | 定期读取 `diesel::r2d2::Pool::state()` (`connections`, `idle_connections`) | `metrics` | 在发生 `PoolError` 超时前对比活跃、空闲连接与 `pool.max_size()` |
+| 离线载荷校验 | `LogBrewClient::builder()`、`preview_json()` 与 `RecordingTransport::always_accept()` | 本地 `cargo test` | 证明测试邮箱、`-- binds:` 和 `DETAIL:` 字符串不会进入待发批次 |
+
+- **切勿在 `Instrumentation` 中格式化 `DebugQuery` 或连接 URL。** 在 Diesel 中，`&dyn DebugQuery` 的 `Display` 与 `Debug` 都会输出绑定参数值，`StartEstablishConnection` 则包含原始数据库 URL。请仅输出 `duration_ms`、`tx_depth`、`query_failed` 等白名单字段。
+- **按 `DatabaseErrorKind` 与结构化元数据分类 `Error::DatabaseError`。** 仅从 `DatabaseErrorInformation` 读取 `sqlstate()`、`table_name()`、`column_name()` 和 `constraint_name()`，跳过可能包含冲突列值的 `details()` 和 `message()`。
+- **关闭进程前先释放 `r2d2` 连接池并刷空 `LogBrewClient`。** 直接 drop `LogBrewClient` 只会通知后台线程停止。请先结束查询任务并释放连接池，再在退出前调用 `client.shutdown_owned()?`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Rust `1.88` 或更高版本（`logbrew` `0.2.8` 需要 edition `2024`）以及 `diesel` (`2.4.1`，启用 `postgres` 和 `r2d2` 特性)。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建项目和 `server` 写入密钥 (`lbw_ingest_...`)。`sdk` 密钥也可用于 SDK 写入，而 `read` 密钥仅用于查询遥测数据。请参阅 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 与 `DATABASE_URL` 存放在密钥管理器或仅所有者可读的 `0600` 文件中，切勿将写入密钥或数据库凭据提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime rust \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders?sslmode=require"
+```
+
+添加 `logbrew` (`--features http,tracing`)、`diesel` (`--features postgres,r2d2`) 及 tracing 依赖：
+
+```bash
+cargo add logbrew --features http,tracing
+cargo add diesel --features postgres,r2d2
+cargo add serde_json tracing tracing-subscriber
+```
+
+在 `LogBrewClient::builder(...)` 中省略 `.api_key(...)` 时，`build()` 与 `build_with_owned_transport(...)` 都会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 Diesel Instrumentation、错误分类与连接池指标</h2>
+
+通过 `CustomizeConnection::on_acquire` 为连接池中的每条 `PgConnection` 挂载自定义 `Instrumentation`，将 `diesel::result::Error` 映射为白名单字段，并在连接超时影响请求前采样 `diesel::r2d2::Pool::state()`。
+
+<Steps>
+  <Step title="添加 Instrumentation、错误分类、连接池指标与 tracing 配置">
+    保存 `src/db.rs`、`src/telemetry.rs` 与 `src/main.rs`。`SafeQueryInstrumentation` 在 `StartQuery`、`FinishQuery`、`BeginTransaction`、`CommitTransaction` 和 `RollbackTransaction` 事件中统计查询耗时和嵌套事务深度，且不格式化 `query` 或 `url`。`TelemetryCustomizer` 通过 `conn.set_instrumentation(...)` 将其挂载到每条池化连接。`record_diesel_error` 会忽略 `diesel::result::Error::NotFound`，仅记录白名单内的 `DatabaseErrorKind` 和 `DatabaseErrorInformation` 字段（`sqlstate`、`table`、`column`、`constraint`）。`record_pool_metrics` 读取 `pool.state()` 并以 `"instant"` 时间性上报活跃和空闲连接仪表盘。Axum `TowerRequestTelemetryLayer` 路由和 `with_telemetry_context_async` 上下文隔离请参见 [Rust](/zh-Hans/guides/rust)。
+
+    <CodeGroup>
+    ```rust src/db.rs
+    use diesel::connection::{Connection, Instrumentation, InstrumentationEvent};
+    use diesel::pg::PgConnection;
+    use diesel::r2d2::{ConnectionManager, CustomizeConnection, Error as R2d2Error, Pool, PoolError};
+    use std::time::{Duration, Instant};
+
+    pub type PgPool = Pool<ConnectionManager<PgConnection>>;
+
+    pub struct SafeQueryInstrumentation {
+        slow_threshold: Duration,
+        query_started_at: Option<Instant>,
+        tx_depth: u32,
+    }
+
+    impl SafeQueryInstrumentation {
+        pub fn new(slow_threshold: Duration) -> Self {
+            Self {
+                slow_threshold,
+                query_started_at: None,
+                tx_depth: 0,
+            }
+        }
+    }
+
+    impl Instrumentation for SafeQueryInstrumentation {
+        fn on_connection_event(&mut self, event: InstrumentationEvent<'_>) {
+            match event {
+                // Never format `query` with `{}` or `{:?}` because DebugQuery includes bind values.
+                InstrumentationEvent::StartQuery { .. } => {
+                    self.query_started_at = Some(Instant::now());
+                }
+                InstrumentationEvent::FinishQuery { error, .. } => {
+                    let elapsed = self
+                        .query_started_at
+                        .take()
+                        .map(|started| started.elapsed())
+                        .unwrap_or_default();
+                    if elapsed >= self.slow_threshold {
+                        tracing::warn!(
+                            db_system = "postgresql",
+                            db_operation = "diesel.query",
+                            duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                            tx_depth = self.tx_depth,
+                            query_failed = error.is_some(),
+                            "diesel.query.slow"
+                        );
+                    }
+                }
+                InstrumentationEvent::BeginTransaction { depth, .. } => {
+                    self.tx_depth = depth.get();
+                }
+                InstrumentationEvent::CommitTransaction { depth, .. } => {
+                    self.tx_depth = depth.get().saturating_sub(1);
+                }
+                InstrumentationEvent::RollbackTransaction { depth, .. } => {
+                    self.tx_depth = depth.get().saturating_sub(1);
+                    tracing::warn!(
+                        db_system = "postgresql",
+                        db_operation = "transaction.rollback",
+                        tx_depth = depth.get(),
+                        "diesel.transaction.rolled_back"
+                    );
+                }
+                // Skip StartEstablishConnection / FinishEstablishConnection so URLs never reach logs.
+                _ => {}
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct TelemetryCustomizer {
+        slow_threshold: Duration,
+    }
+
+    impl CustomizeConnection<PgConnection, R2d2Error> for TelemetryCustomizer {
+        fn on_acquire(&self, conn: &mut PgConnection) -> Result<(), R2d2Error> {
+            conn.set_instrumentation(SafeQueryInstrumentation::new(self.slow_threshold));
+            Ok(())
+        }
+    }
+
+    pub fn build_pool(database_url: &str, slow_threshold: Duration) -> Result<PgPool, PoolError> {
+        let manager = ConnectionManager::<PgConnection>::new(database_url);
+        Pool::builder()
+            .max_size(20)
+            .connection_timeout(Duration::from_secs(3))
+            .connection_customizer(Box::new(TelemetryCustomizer { slow_threshold }))
+            .build(manager)
+    }
+    ```
+
+    ```rust src/telemetry.rs
+    use crate::db::PgPool;
+    use diesel::result::{DatabaseErrorKind, Error as DieselError};
+    use logbrew::{IssueEvent, LogBrewClient, LogEvent, MetricEvent, SdkError};
+    use serde_json::{Map, Value};
+
+    fn db_error_kind_label(kind: DatabaseErrorKind) -> &'static str {
+        match kind {
+            DatabaseErrorKind::UniqueViolation => "unique_violation",
+            DatabaseErrorKind::ForeignKeyViolation => "foreign_key_violation",
+            DatabaseErrorKind::NotNullViolation => "not_null_violation",
+            DatabaseErrorKind::CheckViolation => "check_violation",
+            DatabaseErrorKind::ExclusionViolation => "exclusion_violation",
+            DatabaseErrorKind::RestrictViolation => "restrict_violation",
+            DatabaseErrorKind::SerializationFailure => "serialization_failure",
+            DatabaseErrorKind::ReadOnlyTransaction => "read_only_transaction",
+            DatabaseErrorKind::UnableToSendCommand => "unable_to_send_command",
+            DatabaseErrorKind::ClosedConnection => "closed_connection",
+            _ => "database_error",
+        }
+    }
+
+    pub fn classify_diesel_error(err: &DieselError) -> Option<Map<String, Value>> {
+        let mut meta = Map::new();
+        match err {
+            DieselError::NotFound => return None,
+            DieselError::DatabaseError(kind, info) => {
+                meta.insert("error_class".into(), Value::String("database".into()));
+                meta.insert(
+                    "db_error_kind".into(),
+                    Value::String(db_error_kind_label(*kind).into()),
+                );
+                if let Some(code) = info.sqlstate() {
+                    meta.insert("sqlstate".into(), Value::String(code.as_str().to_owned()));
+                }
+                if let Some(table) = info.table_name() {
+                    meta.insert("table".into(), Value::String(table.to_owned()));
+                }
+                if let Some(column) = info.column_name() {
+                    meta.insert("column".into(), Value::String(column.to_owned()));
+                }
+                if let Some(constraint) = info.constraint_name() {
+                    meta.insert("constraint".into(), Value::String(constraint.to_owned()));
+                }
+            }
+            DieselError::RollbackTransaction | DieselError::TransactionRolledBackByDatabase => {
+                meta.insert("error_class".into(), Value::String("transaction_rollback".into()));
+            }
+            DieselError::RollbackErrorOnCommit { .. } => {
+                meta.insert("error_class".into(), Value::String("rollback_on_commit".into()));
+            }
+            DieselError::DeserializationError(_) | DieselError::SerializationError(_) => {
+                meta.insert("error_class".into(), Value::String("codec_error".into()));
+            }
+            DieselError::QueryBuilderError(_) => {
+                meta.insert("error_class".into(), Value::String("query_builder".into()));
+            }
+            _ => {
+                meta.insert("error_class".into(), Value::String("diesel_error".into()));
+            }
+        }
+        Some(meta)
+    }
+
+    pub fn record_diesel_error(
+        client: &mut LogBrewClient,
+        operation: &str,
+        err: &DieselError,
+        event_prefix: &str,
+        timestamp: &str,
+    ) -> Result<(), SdkError> {
+        let Some(mut meta) = classify_diesel_error(err) else {
+            return Ok(());
+        };
+        meta.insert("db_system".into(), Value::String("postgresql".into()));
+        meta.insert("db_operation".into(), Value::String(operation.to_owned()));
+
+        let sqlstate = meta
+            .get("sqlstate")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_owned();
+
+        client.log(
+            format!("{event_prefix}_log"),
+            timestamp,
+            LogEvent::new("diesel.query.failed", "error")
+                .with_logger("orders-api")
+                .with_metadata(meta.clone()),
+        )?;
+
+        let issue = IssueEvent::new("Diesel query failed", "error")
+            .with_message(format!("{operation} failed (sqlstate {sqlstate})"))
+            .with_metadata(meta)
+            .with_stack_frame(
+                logbrew::issue_stack_frame!().with_function("record_diesel_error"),
+            );
+
+        client.issue(format!("{event_prefix}_issue"), timestamp, issue)?;
+        Ok(())
+    }
+
+    pub fn record_pool_metrics(
+        client: &mut LogBrewClient,
+        pool: &PgPool,
+        event_prefix: &str,
+        timestamp: &str,
+    ) -> Result<(), SdkError> {
+        let state = pool.state();
+        let active = state.connections.saturating_sub(state.idle_connections);
+        let idle = state.idle_connections;
+
+        let mut meta = Map::new();
+        meta.insert("db_system".into(), Value::String("postgresql".into()));
+        meta.insert("pool_max".into(), Value::from(pool.max_size()));
+
+        client.metric(
+            format!("{event_prefix}_active"),
+            timestamp,
+            MetricEvent::new("diesel.pool.connections.active", "gauge", f64::from(active), "1", "instant")
+                .with_description("Checked-out Diesel r2d2 pool connections")
+                .with_metadata(meta.clone()),
+        )?;
+        client.metric(
+            format!("{event_prefix}_idle"),
+            timestamp,
+            MetricEvent::new("diesel.pool.connections.idle", "gauge", f64::from(idle), "1", "instant")
+                .with_description("Idle Diesel r2d2 pool connections")
+                .with_metadata(meta),
+        )?;
+        Ok(())
+    }
+    ```
+
+    ```rust src/main.rs
+    mod db;
+    mod telemetry;
+
+    use logbrew::{
+        AutomaticDeliveryConfig, HttpTransport, HttpTransportConfig, LogBrewClient,
+        LogBrewTracingLayer, TelemetryContext, TelemetryDeployment, TelemetryNamedVersion,
+        TelemetryResource,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tracing_subscriber::prelude::*;
+
+    fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let transport = HttpTransport::new(HttpTransportConfig::default())?;
+        let context = TelemetryContext::new().with_resource(
+            TelemetryResource::new()
+                .with_service(
+                    TelemetryNamedVersion::new("orders-api").with_version("1.2.3"),
+                )
+                .with_deployment(
+                    TelemetryDeployment::new()
+                        .with_environment("production")
+                        .with_release("orders-api@1.2.3"),
+                ),
+        );
+
+        let client = Arc::new(Mutex::new(
+            LogBrewClient::builder("orders-api", "1.2.3")
+                .context(context)
+                .build_with_owned_transport(transport, AutomaticDeliveryConfig::default())?,
+        ));
+
+        let layer = LogBrewTracingLayer::new(Arc::clone(&client), || {
+            "2026-06-02T10:00:00Z".to_string()
+        })
+        .with_span_events()
+        .with_error_issues()
+        .with_allowed_fields([
+            "db_operation",
+            "db_system",
+            "db_error_kind",
+            "sqlstate",
+            "table",
+            "column",
+            "constraint",
+            "error_class",
+            "duration_ms",
+            "tx_depth",
+            "query_failed",
+        ])
+        .with_logger("orders-api");
+
+        tracing_subscriber::registry().with(layer).init();
+
+        let database_url = std::env::var("DATABASE_URL")?;
+        let pool = db::build_pool(&database_url, Duration::from_millis(200))?;
+
+        {
+            let mut guard = client.lock().expect("logbrew client lock");
+            telemetry::record_pool_metrics(&mut guard, &pool, "evt_pool_001", "2026-06-02T10:00:01Z")?;
+        }
+
+        // Run queries with pool.get()?, then drop the pool and drain telemetry cleanly.
+        drop(pool);
+        client.lock().expect("logbrew client lock").shutdown_owned()?;
+        Ok(())
+    }
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="按固定周期采集连接池指标并在退出时刷空队列">
+    生产环境中将固定时间戳替换为 RFC 3339 时钟，并在收到退出信号时停止的固定间隔（例如每 15 秒）内调用 `record_pool_metrics`。等待在途查询完成并释放 `PgPool` 后，再调用 `shutdown_owned()` 刷出剩余日志、问题与连接池指标。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线校验载荷，避免泄漏绑定参数</h2>
+
+在发送线上流量前，通过 `cargo test` 配合 `preview_json()` 与 `RecordingTransport::always_accept()` 测试 Diesel 遥测辅助函数，证明测试邮箱、`-- binds:` 输出和 PostgreSQL `DETAIL:` 文本都不会进入 LogBrew 待发批次。
+
+<CodeGroup>
+```rust tests/diesel_telemetry.rs
+use logbrew::{IssueEvent, LogBrewClient, LogEvent, MetricEvent, RecordingTransport};
+use serde_json::{Map, Value};
+
+#[test]
+fn diesel_payload_keeps_error_codes_and_drops_binds() -> Result<(), logbrew::SdkError> {
+    let mut client = LogBrewClient::builder("orders-api", "1.2.3")
+        .api_key("lbw_ingest_test_key")
+        .build()?;
+
+    let mut meta = Map::new();
+    meta.insert("db_system".into(), Value::String("postgresql".into()));
+    meta.insert("db_operation".into(), Value::String("orders.insert".into()));
+    meta.insert("db_error_kind".into(), Value::String("unique_violation".into()));
+    meta.insert("sqlstate".into(), Value::String("23505".into()));
+    meta.insert("table".into(), Value::String("orders".into()));
+    meta.insert("constraint".into(), Value::String("orders_email_key".into()));
+
+    client.log(
+        "evt_diesel_log_001",
+        "2026-06-02T10:00:00Z",
+        LogEvent::new("diesel.query.failed", "error")
+            .with_logger("orders-api")
+            .with_metadata(meta.clone()),
+    )?;
+    client.issue(
+        "evt_diesel_issue_001",
+        "2026-06-02T10:00:00Z",
+        IssueEvent::new("Diesel query failed", "error")
+            .with_message("orders.insert failed (sqlstate 23505)")
+            .with_metadata(meta),
+    )?;
+    client.metric(
+        "evt_diesel_metric_001",
+        "2026-06-02T10:00:01Z",
+        MetricEvent::new("diesel.pool.connections.active", "gauge", 14.0, "1", "instant"),
+    )?;
+
+    let preview = client.preview_json()?;
+    assert!(preview.contains("\"db_error_kind\": \"unique_violation\""));
+    assert!(preview.contains("\"sqlstate\": \"23505\""));
+    assert!(preview.contains("\"constraint\": \"orders_email_key\""));
+    assert!(preview.contains("\"diesel.pool.connections.active\""));
+    assert!(!preview.contains("alice@example.com"));
+    assert!(!preview.contains("-- binds:"));
+    assert!(!preview.contains("DETAIL:"));
+
+    let mut transport = RecordingTransport::always_accept();
+    let response = client.shutdown(&mut transport)?;
+    assert_eq!(response.accepted_events, 3);
+    Ok(())
+}
+```
+</CodeGroup>
+
+LogBrew 还会在服务端脱敏常见密钥与 Bearer 令牌。请参阅 [安全采集](/zh-Hans/guides/safe-capture) 与 [结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过 CLI、实时日志流与 MCP 验证上报</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 确认 API 连通性、鉴权、项目访问与写入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：** `logbrew doctor` 显示 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="查看 Diesel 日志、连接池指标、链路与问题">
+    查询 `diesel.query.failed` 与 `diesel.query.slow` 日志、检查 `r2d2` 连接池饱和指标、查看关联链路，或使用 [实时日志流](/zh-Hans/guides/live-tail) 持续跟踪错误：
+
+    ```bash
+    logbrew read logs --service orders-api --search "diesel.query" --since 15m --json
+    logbrew read metrics --name diesel.pool.connections.active --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点：** `logbrew read logs` 返回包含 `db_error_kind`、`sqlstate`、`table`、`column` 和 `constraint` 元数据的 `diesel.query.failed` 记录，`logbrew read metrics` 返回 `diesel.pool.connections.active` 和 `diesel.pool.connections.idle`，且不包含原始绑定参数或 `DETAIL` 文本。
+  </Step>
+
+  <Step title="使用托管 MCP 排查慢查询与连接池耗尽">
+    将任意 AI 编码代理连接到 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个删除）。入口工具（`projects_list`、`issues_list`、`issues_investigate`）立即加载，`logs_list`、`traces_list`、`metrics_list` 按需加载：
+
+    ```text
+    In my orders-api LogBrew project, group diesel.query.failed logs from the last 24 hours by db_operation, db_error_kind, sqlstate, and constraint, compare timestamps against diesel.pool.connections.active spikes, and inspect diesel.query.slow and diesel.transaction.rolled_back events. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参阅 [通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 慢查询未上报到 LogBrew | `set_instrumentation` 仅挂载到单条连接而非 `r2d2` 连接池自定义器，或 `slow_threshold` 高于查询耗时。 | 通过 `Pool::builder().connection_customizer(...)` 注册 `TelemetryCustomizer`，或在启动时调用 `diesel::connection::set_default_instrumentation(...)`。 |
+| 日志中出现绑定参数或数据库凭据 | `on_connection_event` 使用 `{query}` 或 `{query:?}` 格式化了 `query`，或记录了 `StartEstablishConnection { url, .. }`。 | 匹配 `StartQuery { .. }` 和 `FinishQuery { error, .. }` 时不要格式化 `query`，忽略连接 URL，并用 `LogBrewTracingLayer::with_allowed_fields(...)` 限制字段。 |
+| 错误日志中出现客户邮箱或行数据 | 代码记录了 `info.details()`、`info.message()` 或原始 `DieselError::to_string()`。 | 仅白名单采集 `DatabaseErrorKind`、`sqlstate()`、`table_name()`、`column_name()` 和 `constraint_name()`，并用 `preview_json()` 验证。 |
+| 正常的未命中查询刷屏 LogBrew 问题列表 | 错误处理函数将 `diesel::result::Error::NotFound` 记录为错误或问题。 | 在写日志或创建问题前遇到 `DieselError::NotFound` 直接提前返回。 |
+| 高负载下频繁出现 `PoolError` 获取超时 | 慢查询或在外部调用期间持有事务导致 `diesel.pool.connections.active` 达到 `pool.max_size()`。 | 补充索引、缩短事务时长、配置 PostgreSQL `statement_timeout`，并调整 `max_size` 与 `connection_timeout`。 |
+| 退出时丢失最后一批日志或连接池指标 | 直接 drop `LogBrewClient` 会停止后台线程而不刷空队列。 | 等待在途查询结束并释放 `PgPool` 后，在进程退出前调用 `client.shutdown_owned()?`。 |
+
+相关文档：[Rust](/zh-Hans/guides/rust)、[Rust SQLx](/zh-Hans/guides/sqlx)、[Rust SeaORM](/zh-Hans/guides/sea-orm)、[PostgreSQL](/zh-Hans/guides/postgresql)、[MySQL](/zh-Hans/guides/mysql)、[Go pgx](/zh-Hans/guides/pgx)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[Prisma](/zh-Hans/guides/prisma)、[Drizzle ORM](/zh-Hans/guides/drizzle)、[Kysely](/zh-Hans/guides/kysely)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+更多内容见 logbrew.co：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)与[LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
