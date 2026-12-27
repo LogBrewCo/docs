@@ -1,0 +1,532 @@
+---
+title: "Python RQ 日志、链路追踪与错误监控"
+sidebarTitle: "RQ"
+description: "使用 logbrew-sdk 0.1.38 监控 Python RQ 3.1 Redis Queue 工作进程。涵盖 job.meta W3C traceparent 链路传递、on_success/on_failure 回调、重试与最终失败区分、PII 脱敏和 fork 安全退出。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程智能体的可观测性平台，提供慷慨的免费额度，无需绑卡。
+
+Python [RQ (Redis Queue)](https://python-rq.org/)（`3.1.0`）工作进程基于 [Redis](/zh-Hans/guides/redis) 执行同步后台任务，并默认对每个任务 fork 一个短生命周期的 work-horse 子进程。若缺少显式钩子，入队任务会丢失生产者的 W3C `traceparent`，流量高峰下的排队延迟无从察觉，可重试异常会在 `Retry` 完成前制造重复问题，`rq.worker` 日志器会打印包含机密的原始 `args`、`kwargs` 与堆栈，而 fork 子进程也会在 HTTP 批次刷新前退出。将 `job.meta` 链路传递、`on_success` 与 `on_failure` 回调、工作进程 `exception_handlers` 以及 `logbrew-sdk`（`0.1.38`）结合起来，即可跨重试关联生产者与工作进程链路，上报低基数 `rq.job.queue_wait_ms` 与 `rq.job.duration_ms` 直方图，将可重试失败记为 `0` 问题的 `warning` 日志，在最终失败时仅创建 `1` 条脱敏 `rq.job` 问题，并在每个子进程退出前刷出批次。
+
+| RQ 信号 | 推荐模式 | 上报目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 入队与工作进程链路 | `enqueue_with_trace` 将 `traceparent` 存入 `job.meta`；`@observe_job` 通过 `get_current_job()` 绑定 `use_logbrew_trace` | 链路追踪、日志 | 跨重试、任务 Span 与作用域应用日志保持一致的生产者 `traceId` |
+| 排队等待与执行耗时 | `on_job_success`、`on_job_failure` 与 `logbrew_exception_handler` 记录 `rq.job.queue_wait_ms` 与 `rq.job.duration_ms` | 指标、链路追踪 | Redis 队列积压延迟与任务执行耗时，避免 `job_id` 引发基数爆炸 |
+| 重试与最终失败区分 | 在 `handle_job_failure` 前检查 `job.retries_left`：`retries_left > 0` 记为 `warning`，为 `0` 时上报最终问题 | 日志、问题 | 重试时输出 `0` 问题的 `warning` 日志（`rq.job.retrying`）；最终失败输出 `error` 日志并创建 `1` 条聚合 `rq.job` 问题 |
+| PII 与参数脱敏 | `Worker(..., log_job_description=False)`、作用域 `LogBrewLoggingHandler`（`propagate = False`）以及调用 `sanitize_text(record.getMessage())` 的 `TraceContextFilter` | 日志、问题 | 阻止 `rq.worker` 参数转储、邮箱、`Authorization`、`Bearer`、密码、令牌与 Redis URL 泄露 |
+| Fork 安全与退出刷新 | 按 PID 懒初始化 `LogBrewClient`、回调内调用 `runtime.flush()` 并在 `finally` 中执行 `runtime.shutdown()` | 日志、链路、指标、问题 | 每个 fork 子进程独立使用 HTTP 客户端并在退出前刷出末尾批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+使用 Python `3.10` 及以上版本、`rq`（`3.1.0`）与 `logbrew-sdk`（`0.1.38`）。通过 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目和 `server` 上报密钥。密钥权限范围见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。将 `LOGBREW_SERVER_API_KEY` 与 `RQ_REDIS_URL` 保存在密钥管理器或仅限所有者读取的 `0600` 文件中，切勿提交到版本库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" \
+  --json
+python3 -m pip install "rq>=3.1.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_ENVIRONMENT="production"
+export RQ_REDIS_URL="redis://127.0.0.1:6379/0"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，SDK 会自动从环境变量读取 `LOGBREW_SERVER_API_KEY`。如果只需要基础的队列与工作进程 Span 封装而无需自定义重试分类或延迟直方图，`logbrew-sdk`（`0.1.38`）还导出了 `instrument_rq_queue_with_logbrew_spans(queue, client=client)` 与 `instrument_rq_worker_processes_with_logbrew(worker, client_factory=...)`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 RQ 回调、异常处理器与链路传递</h2>
+
+保存 `pyproject.toml`、`observability.py`、`jobs.py` 与 `worker.py`，然后运行 `python3 worker.py` 启动工作进程。
+
+- **在 `job.meta` 中传递 W3C `traceparent`：** `enqueue_with_trace` 从 [Django](/zh-Hans/guides/django)、[FastAPI](/zh-Hans/guides/fastapi) 或 [Sanic](/zh-Hans/guides/sanic) 请求处理器读取 `get_active_logbrew_trace()`，发送 `rq.enqueue <function>` Span，并将 `traceparent` 写入 `job.meta` 而非污染任务参数。由于 RQ 在重试期间保留 `job.meta`，`@observe_job` 每次尝试都会读取 `get_current_job().meta["traceparent"]` 并进入 `use_logbrew_trace(trace)`。
+- **`on_success`、`on_failure` 与 `exception_handlers`：** RQ 在正常返回后执行 `on_success`，抛出异常时先执行 `on_failure`，再在调用 `handle_job_failure` 之前遍历工作进程的 `exception_handlers`。按 `(job.id, job.retries_left)` 去重后，`on_job_failure` 处理带链路的任务，而 `logbrew_exception_handler` 为未挂回调的任务兜底，每次失败仅生成 `1` 条 Span 与 `1` 条日志或问题。
+- **重试告警与最终失败区分：** 在 `on_failure` 与 `exception_handlers` 运行时，`job.retries_left` 仍保持 RQ 递减前的剩余重试次数。`retries_left > 0` 的失败仅输出 `0` 问题的 `warning` 日志（`rq.job.retrying`）并上报 `status="retry"` 指标；最终失败（`retries_left` 为 `0` 或 `None`）输出 `error` 日志 `rq.job.failed`，并以 `message=sanitize_text(str(exc_value)) or "[redacted]"` 创建 `1` 条聚合 `rq.job` 问题，确保每条 `exceptionChain` 均为 `messageState: "redacted"`。
+- **Fork 安全客户端与 work-horse 刷新：** RQ 的 `Worker` 会为每个任务 fork 一个 work-horse 子进程。`LogBrewRqRuntime.client` 返回前检查 `os.getpid()`，每个回调在子进程结束前调用 `runtime.flush()`，`worker.py` 在 `finally` 中调用 `runtime.shutdown()`。
+- **作用域日志与 PII 脱敏：** 为 `Worker` 设置 `log_job_description=False`，并仅将 `LogBrewLoggingHandler` 挂载到应用日志器（`billing.jobs`），同时设置 `propagate = False` 与 `include_exception_text=False`。`TraceContextFilter` 调用 `sanitize_text(record.getMessage())` 并清空 `record.args`，防止 `%s` 格式化参数中的邮箱或令牌泄露。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "billing-worker"
+version = "1.3.0"
+requires-python = ">=3.10"
+dependencies = [
+  "rq>=3.1.0",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python observability.py
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import re
+import time
+import uuid
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from rq import Callback, Queue, Retry, get_current_job
+from rq.job import Job
+
+RQ_VERSION = "3.1.0"
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|redis://\S+|postgres://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _job_function_name(job: Job) -> str:
+    try:
+        name = job.func_name
+        return name.rsplit(".", 1)[-1] if name else "unknown"
+    except Exception:
+        return "unknown"
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        record.msg = sanitize_text(record.getMessage())
+        record.args = ()
+        return True
+
+
+class LogBrewRqRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "billing-worker",
+        service_version: str = "1.3.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "billing.jobs",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+        self._active_attempts: dict[str, tuple[Any, float]] = {}
+        self._reported_failures: set[tuple[str, int | None]] = set()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "rq", "version": RQ_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "rq.log", "framework": "rq"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def flush(self) -> None:
+        if self._client is not None and self._pid == os.getpid():
+            self._client.flush()
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None and self._pid == os.getpid():
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+        self._active_attempts.clear()
+        self._reported_failures.clear()
+
+    def begin_attempt(self, job: Job) -> Any:
+        incoming = job.meta.get("traceparent") if isinstance(job.meta, dict) else None
+        try:
+            trace = create_logbrew_trace_context(incoming if isinstance(incoming, str) else None)
+        except Exception:
+            trace = create_logbrew_trace_context()
+        self._active_attempts[job.id] = (trace, time.perf_counter())
+        return trace
+
+    def _finish_attempt(self, job: Job, *, status: str) -> tuple[Any, float, float]:
+        entry = self._active_attempts.pop(job.id, None)
+        if entry is not None:
+            trace, started_perf = entry
+            duration_ms = round(max(0.0, (time.perf_counter() - started_perf) * 1000.0), 2)
+        else:
+            incoming = job.meta.get("traceparent") if isinstance(job.meta, dict) else None
+            try:
+                trace = create_logbrew_trace_context(incoming if isinstance(incoming, str) else None)
+            except Exception:
+                trace = create_logbrew_trace_context()
+            started = _as_utc(job.started_at)
+            ended = _as_utc(job.ended_at) or datetime.now(timezone.utc)
+            duration_ms = round(max(0.0, (ended - started).total_seconds() * 1000.0), 2) if started else 0.0
+
+        enqueued = _as_utc(job.enqueued_at)
+        started = _as_utc(job.started_at) or datetime.now(timezone.utc)
+        queue_wait_ms = round(max(0.0, (started - enqueued).total_seconds() * 1000.0), 2) if enqueued else 0.0
+
+        queue_name = job.origin or "default"
+        function_name = _job_function_name(job)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        span_meta = {
+            "source": "rq.worker",
+            "framework": "rq",
+            "queue_name": queue_name,
+            "function": function_name,
+            "job_id": job.id,
+            "retries_left": int(job.retries_left or 0),
+            "queue_wait_ms": queue_wait_ms,
+            "status": status,
+        }
+        self.client.span(
+            f"rq_span_{ev_id}",
+            now,
+            span_attributes_from_trace_context(
+                trace,
+                name=f"rq.process {function_name}",
+                status="error" if status in ("error", "retry") else "ok",
+                duration_ms=duration_ms,
+                metadata=span_meta,
+            ),
+        )
+        self.client.metric(
+            f"rq_wait_{ev_id}",
+            now,
+            {
+                "name": "rq.job.queue_wait_ms",
+                "description": "Time spent in the RQ Redis queue before worker execution.",
+                "kind": "histogram",
+                "value": queue_wait_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": queue_name, "function": function_name},
+            },
+        )
+        self.client.metric(
+            f"rq_dur_{ev_id}",
+            now,
+            {
+                "name": "rq.job.duration_ms",
+                "description": "RQ job execution duration.",
+                "kind": "histogram",
+                "value": duration_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": queue_name, "function": function_name, "status": status},
+            },
+        )
+        return trace, queue_wait_ms, duration_ms
+
+    def record_success(self, job: Job) -> None:
+        self._finish_attempt(job, status="ok")
+        self.flush()
+
+    def record_failure(self, job: Job, exc_value: BaseException) -> None:
+        attempt_key = (job.id, job.retries_left)
+        if attempt_key in self._reported_failures:
+            return
+        self._reported_failures.add(attempt_key)
+
+        will_retry = bool(job.retries_left and job.retries_left > 0)
+        status = "retry" if will_retry else "error"
+        trace, _, _ = self._finish_attempt(job, status=status)
+        queue_name = job.origin or "default"
+        function_name = _job_function_name(job)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "rq.worker",
+            "framework": "rq",
+            "queue_name": queue_name,
+            "function": function_name,
+            "job_id": job.id,
+            "retries_left": int(job.retries_left or 0),
+            "errorType": type(exc_value).__name__,
+            "terminal": not will_retry,
+            "traceId": trace.trace_id,
+            "spanId": trace.span_id,
+        }
+        with use_logbrew_trace(trace):
+            if will_retry:
+                self.client.log(
+                    f"rq_retry_{ev_id}",
+                    now,
+                    {"message": "rq.job.retrying", "level": "warning", "logger": "rq.worker", "metadata": meta},
+                )
+            else:
+                self.client.log(
+                    f"rq_err_{ev_id}",
+                    now,
+                    {"message": "rq.job.failed", "level": "error", "logger": "rq.worker", "metadata": meta},
+                )
+                self.client.issue(
+                    f"rq_iss_{ev_id}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        exc_value,
+                        title=f"{type(exc_value).__name__}: {function_name}",
+                        message=sanitize_text(str(exc_value)) or "[redacted]",
+                        mechanism="rq.job",
+                        handled=False,
+                        metadata=meta,
+                    ),
+                )
+        self.flush()
+
+
+runtime = LogBrewRqRuntime(service_name="billing-worker", service_version="1.3.0")
+
+
+def on_job_success(job: Job, connection: Any, result: Any, *args: Any, **kwargs: Any) -> None:
+    runtime.record_success(job)
+
+
+def on_job_failure(job: Job, connection: Any, exc_type: Any, exc_value: BaseException, tb: Any) -> None:
+    runtime.record_failure(job, exc_value)
+
+
+def logbrew_exception_handler(job: Job, exc_type: Any, exc_value: BaseException, tb: Any) -> bool:
+    runtime.record_failure(job, exc_value)
+    return True
+
+
+def enqueue_with_trace(
+    queue: Queue,
+    func: Callable[..., Any] | str,
+    *args: Any,
+    retry: Retry | None = None,
+    meta: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> Job:
+    active = get_active_logbrew_trace()
+    trace = active if active is not None else create_logbrew_trace_context()
+    job_meta = dict(meta or {})
+    job_meta["traceparent"] = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+    function_name = func if isinstance(func, str) else func.__name__
+    job = queue.enqueue(
+        func,
+        *args,
+        retry=retry,
+        meta=job_meta,
+        on_success=Callback(on_job_success),
+        on_failure=Callback(on_job_failure),
+        **kwargs,
+    )
+    runtime.client.span(
+        f"rq_enq_{uuid.uuid4().hex}",
+        _utc_now(),
+        span_attributes_from_trace_context(
+            trace,
+            name=f"rq.enqueue {function_name}",
+            status="ok",
+            duration_ms=0.0,
+            metadata={
+                "source": "rq.producer",
+                "framework": "rq",
+                "queue_name": queue.name,
+                "function": function_name,
+                "job_id": job.id,
+            },
+        ),
+    )
+    return job
+
+
+def observe_job(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        job = get_current_job()
+        if job is None:
+            return fn(*args, **kwargs)
+        trace = runtime.begin_attempt(job)
+        with use_logbrew_trace(trace):
+            return fn(*args, **kwargs)
+
+    return wrapper
+```
+
+```python jobs.py
+from __future__ import annotations
+
+import logging
+
+from rq import get_current_job
+
+from observability import observe_job
+
+logger = logging.getLogger("billing.jobs")
+
+
+@observe_job
+def sync_invoice(invoice_id: str, customer_email: str) -> str:
+    logger.info("invoice.synced invoice_id=%s customer=%s", invoice_id, customer_email)
+    return "synced"
+
+
+@observe_job
+def flaky_webhook(webhook_id: str) -> str:
+    job = get_current_job()
+    if job is not None and (job.retries_left or 0) > 0:
+        raise TimeoutError(f"upstream timeout for {webhook_id}")
+    logger.info("webhook.delivered webhook_id=%s", webhook_id)
+    return "delivered"
+```
+
+```python worker.py
+from __future__ import annotations
+
+import os
+
+from redis import Redis
+from rq import Queue, Worker
+
+from observability import logbrew_exception_handler, runtime
+
+
+def main() -> None:
+    runtime.start()
+    conn = Redis.from_url(os.environ.get("RQ_REDIS_URL", "redis://127.0.0.1:6379/0"))
+    queue = Queue(os.environ.get("RQ_QUEUE_NAME", "billing"), connection=conn)
+    worker = Worker(
+        [queue],
+        connection=conn,
+        exception_handlers=[logbrew_exception_handler],
+        log_job_description=False,
+    )
+    try:
+        worker.work(with_scheduler=True)
+    finally:
+        runtime.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线以及通过 CLI 或 MCP 验证送达与脱敏</h2>
+
+使用 `pytest`、`fakeredis`（`FakeStrictRedis`）、`rq.Queue` 和突发模式（`worker.work(burst=True)`）的 `rq.SimpleWorker(..., exception_handlers=[logbrew_exception_handler], log_job_description=False)`，配合绑定到 `127.0.0.1:0` 的本地 `http.server.ThreadingHTTPServer` 离线测试 `LogBrewRqRuntime`、`enqueue_with_trace`、`@observe_job`、`on_job_success`、`on_job_failure` 与 `logbrew_exception_handler`，确保零遥测数据离开本机。在生产者 `use_logbrew_trace(origin)` 上下文中入队四个带链路任务：一条记录合成邮箱参数的正常任务、一条配置 `Retry(max=1, interval=0)` 首次失败重试成功的任务、一条配置 `Retry(max=1, interval=0)` 每次都失败的任务，以及一条抛出包含合成 `Authorization: Bearer ...`、密码、邮箱与 Redis URL 的链式异常任务，再追加一条无回调的原始 `queue.enqueue(...)` 失败任务。在 `worker.work(burst=True)` 后调用 `runtime.shutdown()`。断言本地接收端收到：入队 Span、重试尝试与 `billing.jobs` 日志中一致的生产者 `traceId`，低基数 `rq.job.queue_wait_ms` 与 `rq.job.duration_ms` 直方图，重试时 `0` 问题的 `warning` 日志（`rq.job.retrying`），`exceptionChain.entries` 全部为 `messageState: "redacted"` 且 `message: "[redacted]"` 的 `1` 条脱敏 `rq.job` 问题，重试耗尽时的 `1` 条最终问题，来自 `logbrew_exception_handler` 的 `1` 条未装饰失败问题，以及零泄露的密钥或邮箱。服务端脱敏规则请参阅[安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 并启动工作进程（`python3 worker.py`）后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 检查配置并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-worker --since 15m --json
+logbrew read logs --service billing-worker --search "rq.job.retrying" --since 15m --json
+logbrew read metrics --name rq.job.duration_ms --since 15m --json
+logbrew read issues --service billing-worker --since 15m --json
+```
+
+按照[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)将任意 AI 编程智能体接入托管 LogBrew MCP 服务（`https://logbrew.co/mcp`），即可将 `rq.job.queue_wait_ms` 尖峰、`rq.job.retrying` 告警与聚合 `rq.job` 问题反向关联到生产者 `traceId`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Fork 工作进程在任务完成后丢失 Span、日志或问题 | RQ `Worker` 为每个任务 fork work-horse 子进程，并在回调结束后立即退出。 | 按 `os.getpid()` 懒初始化 `LogBrewClient`，并在 `on_job_success`、`on_job_failure` 与 `logbrew_exception_handler` 末尾调用 `runtime.flush()`。 |
+| 工作进程日志泄露任务参数或异常机密 | 保持了 `log_job_description=True`，或将 `LogBrewLoggingHandler` 挂载到了根日志器或 `rq.worker`。 | 向 `Worker` 传入 `log_job_description=False`，并仅将 `LogBrewLoggingHandler` 挂在应用日志器上，设置 `propagate = False` 与 `include_exception_text=False`。 |
+| `%s` 格式化日志参数仍泄露邮箱或令牌 | 日志过滤器仅在 Python 插值 `record.args` 前清洗了 `record.msg`。 | 在 `TraceContextFilter.filter` 中清洗 `record.getMessage()` 并重置 `record.args = ()`。 |
+| 可重试失败在 `Retry` 完成前创建重复问题 | `on_failure` 与 `exception_handlers` 重复上报了失败，或未检查 `job.retries_left`。 | 按 `(job.id, job.retries_left)` 去重，并在 `job.retries_left > 0` 时仅输出 `0` 问题的 `warning` 日志。 |
+| 重试时工作进程 Span 丢失生产者 `traceId` | 首次执行时从 `job.meta` 移除了 `traceparent`，或使用了可变关键字参数。 | 通过 `enqueue_with_trace` 将 `traceparent` 存入 `job.meta` 且只读不删，确保每次重试继承同一 `traceId`。 |
+| 指标基数随每次任务执行暴涨 | 将 `job_id`、客户 ID 或序列化任务参数写入了指标元数据。 | 将 `rq.job.queue_wait_ms` 与 `rq.job.duration_ms` 的标签限制为 `queue_name`、`function` 与 `status`。 |
+
+相关指南：[Arq](/zh-Hans/guides/arq)、[Dramatiq](/zh-Hans/guides/dramatiq)、[Django](/zh-Hans/guides/django)、[Sanic](/zh-Hans/guides/sanic)、[Celery](/zh-Hans/guides/celery)、[FastAPI](/zh-Hans/guides/fastapi)、[Litestar](/zh-Hans/guides/litestar)、[Redis](/zh-Hans/guides/redis)、[Python 日志](/zh-Hans/guides/python-logging)、[Pytest](/zh-Hans/guides/pytest)、[安全采集](/zh-Hans/guides/safe-capture)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+</section>

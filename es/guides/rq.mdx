@@ -1,0 +1,532 @@
+---
+title: "Logging, trazas y errores en Python RQ"
+sidebarTitle: "RQ"
+description: "Observa workers Python RQ 3.1 Redis Queue con logbrew-sdk 0.1.38. Traza W3C en job.meta, callbacks, reintentos y cierre seguro."
+---
+
+<section>
+
+LogBrew es una plataforma de observabilidad para desarrolladores y agentes de programación, con un nivel gratuito generoso y sin tarjeta.
+
+Un worker Python [RQ (Redis Queue)](https://python-rq.org/) (`3.1.0`) ejecuta tareas síncronas en segundo plano sobre [Redis](/es/guides/redis) y bifurca por defecto un proceso work-horse efímero por cada tarea. Sin hooks explícitos, las tareas encoladas pierden el `traceparent` W3C del productor, los retrasos en cola pasan desapercibidos bajo picos de tráfico, los fallos reintentables abren incidencias duplicadas antes de agotar `Retry`, el logger `rq.worker` imprime `args`, `kwargs` y trazas de error con secretos, y los procesos hijos terminan antes de vaciar lotes HTTP. Combina propagación de trazas en `job.meta`, callbacks `on_success` y `on_failure`, `exception_handlers` del worker y `logbrew-sdk` (`0.1.38`) para enlazar trazas de productor y worker entre reintentos, emitir histogramas de baja cardinalidad `rq.job.queue_wait_ms` y `rq.job.duration_ms`, registrar reintentos como `warning` con `0` incidencias, abrir `1` incidencia `rq.job` redactada en fallos finales y vaciar lotes antes de salir cada subproceso.
+
+| Señal de RQ | Patrón recomendado | Destino | Qué detecta |
+| --- | --- | --- | --- |
+| Traza de encolado y worker | `enqueue_with_trace` guarda `traceparent` en `job.meta`; `@observe_job` vincula `use_logbrew_trace` con `get_current_job()` | Trazas, logs | `traceId` del productor enlazado entre reintentos, spans de tarea y logs de aplicación |
+| Espera en cola y duración | `on_job_success`, `on_job_failure` y `logbrew_exception_handler` registran `rq.job.queue_wait_ms` y `rq.job.duration_ms` | Métricas, trazas | Retrasos de cola Redis y latencia del worker sin explosión de cardinalidad por `job_id` |
+| Reintentos frente a fallos finales | Inspeccionar `job.retries_left` antes de `handle_job_failure`: `warning` si `retries_left > 0`, incidencia final si es `0` | Logs, incidencias | Log `warning` (`rq.job.retrying`) con `0` incidencias en reintento; log `error` y `1` incidencia `rq.job` agrupada al fallar definitivamente |
+| Redacción de PII y argumentos | `Worker(..., log_job_description=False)`, `LogBrewLoggingHandler` acotado (`propagate = False`) y `TraceContextFilter` llamando `sanitize_text(record.getMessage())` | Logs, incidencias | Evita fugas de argumentos de `rq.worker`, correos, `Authorization`, `Bearer`, contraseñas, tokens y URLs de Redis |
+| Seguridad tras fork y vaciado | `LogBrewClient` perezoso por PID, `runtime.flush()` en callbacks y `runtime.shutdown()` en `finally` | Logs, trazas, métricas, incidencias | Cliente HTTP nuevo por work-horse bifurcado y lotes finales vaciados antes de finalizar el hijo |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Antes de empezar</h2>
+
+Usa Python `3.10` o superior, `rq` (`3.1.0`) y `logbrew-sdk` (`0.1.38`). Crea un proyecto y una clave de ingesta `server` con la [CLI de LogBrew](/es/guides/cli). Consulta [Tipos de clave de proyecto](/es/guides/verify-setup#project-key-kinds) para los alcances. Guarda `LOGBREW_SERVER_API_KEY` y `RQ_REDIS_URL` en tu gestor de secretos o en un archivo `0600` solo para el propietario, fuera del control de versiones.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" \
+  --json
+python3 -m pip install "rq>=3.1.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_ENVIRONMENT="production"
+export RQ_REDIS_URL="redis://127.0.0.1:6379/0"
+```
+
+Al omitir `api_key` en `LogBrewClient.create(...)`, el SDK lee `LOGBREW_SERVER_API_KEY` del entorno automáticamente. Si solo necesitas envoltorios de spans para colas y workers sin clasificación personalizada de reintentos ni histogramas de latencia, `logbrew-sdk` (`0.1.38`) también exporta `instrument_rq_queue_with_logbrew_spans(queue, client=client)` e `instrument_rq_worker_processes_with_logbrew(worker, client_factory=...)`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Conecta callbacks de RQ, manejadores de excepciones y propagación de trazas</h2>
+
+Guarda `pyproject.toml`, `observability.py`, `jobs.py` y `worker.py`, luego inicia los workers con `python3 worker.py`.
+
+- **`traceparent` W3C en `job.meta`:** `enqueue_with_trace` lee `get_active_logbrew_trace()` desde tu controlador [Django](/es/guides/django), [FastAPI](/es/guides/fastapi) o [Sanic](/es/guides/sanic), emite `rq.enqueue <function>` y guarda `traceparent` en `job.meta` sin modificar los argumentos de la tarea. Como RQ conserva `job.meta` entre reintentos, `@observe_job` lee `get_current_job().meta["traceparent"]` en cada intento y entra en `use_logbrew_trace(trace)`.
+- **`on_success`, `on_failure` y `exception_handlers`:** RQ ejecuta `on_success` tras un retorno limpio, `on_failure` ante una excepción y luego recorre los `exception_handlers` del worker antes de llamar a `handle_job_failure`. Deduplicar por `(job.id, job.retries_left)` permite que `on_job_failure` atienda tareas trazadas mientras `logbrew_exception_handler` cubre tareas encoladas sin callbacks, emitiendo exactamente `1` span y `1` log o incidencia por intento fallido.
+- **Avisos de reintento frente a fallos finales:** Cuando corren `on_failure` y `exception_handlers`, `job.retries_left` aún conserva los reintentos restantes antes de que RQ lo decremente. Los fallos con `retries_left > 0` emiten un log `warning` (`rq.job.retrying`) con `0` incidencias y métrica `status="retry"`. Los fallos finales (`retries_left` es `0` o `None`) registran `rq.job.failed` en `error` y abren `1` incidencia agrupada `rq.job` con `message=sanitize_text(str(exc_value)) or "[redacted]"` para mantener cada entrada de `exceptionChain` en `messageState: "redacted"`.
+- **Cliente seguro tras fork y vaciado en work-horse:** El `Worker` de RQ bifurca un subproceso work-horse por tarea. `LogBrewRqRuntime.client` verifica `os.getpid()` antes de devolver el cliente, cada callback llama `runtime.flush()` antes de que termine el subproceso y `worker.py` ejecuta `runtime.shutdown()` en `finally`.
+- **Logging acotado y limpieza de PII:** Configura `log_job_description=False` en `Worker` y adjunta `LogBrewLoggingHandler` solo a tu logger de aplicación (`billing.jobs`) con `propagate = False` e `include_exception_text=False`. `TraceContextFilter` llama a `sanitize_text(record.getMessage())` y vacía `record.args` para redactar argumentos `%s` con correos o tokens antes de emitir.
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "billing-worker"
+version = "1.3.0"
+requires-python = ">=3.10"
+dependencies = [
+  "rq>=3.1.0",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python observability.py
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import re
+import time
+import uuid
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from rq import Callback, Queue, Retry, get_current_job
+from rq.job import Job
+
+RQ_VERSION = "3.1.0"
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|redis://\S+|postgres://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _job_function_name(job: Job) -> str:
+    try:
+        name = job.func_name
+        return name.rsplit(".", 1)[-1] if name else "unknown"
+    except Exception:
+        return "unknown"
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        record.msg = sanitize_text(record.getMessage())
+        record.args = ()
+        return True
+
+
+class LogBrewRqRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "billing-worker",
+        service_version: str = "1.3.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "billing.jobs",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+        self._active_attempts: dict[str, tuple[Any, float]] = {}
+        self._reported_failures: set[tuple[str, int | None]] = set()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "rq", "version": RQ_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "rq.log", "framework": "rq"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def flush(self) -> None:
+        if self._client is not None and self._pid == os.getpid():
+            self._client.flush()
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None and self._pid == os.getpid():
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+        self._active_attempts.clear()
+        self._reported_failures.clear()
+
+    def begin_attempt(self, job: Job) -> Any:
+        incoming = job.meta.get("traceparent") if isinstance(job.meta, dict) else None
+        try:
+            trace = create_logbrew_trace_context(incoming if isinstance(incoming, str) else None)
+        except Exception:
+            trace = create_logbrew_trace_context()
+        self._active_attempts[job.id] = (trace, time.perf_counter())
+        return trace
+
+    def _finish_attempt(self, job: Job, *, status: str) -> tuple[Any, float, float]:
+        entry = self._active_attempts.pop(job.id, None)
+        if entry is not None:
+            trace, started_perf = entry
+            duration_ms = round(max(0.0, (time.perf_counter() - started_perf) * 1000.0), 2)
+        else:
+            incoming = job.meta.get("traceparent") if isinstance(job.meta, dict) else None
+            try:
+                trace = create_logbrew_trace_context(incoming if isinstance(incoming, str) else None)
+            except Exception:
+                trace = create_logbrew_trace_context()
+            started = _as_utc(job.started_at)
+            ended = _as_utc(job.ended_at) or datetime.now(timezone.utc)
+            duration_ms = round(max(0.0, (ended - started).total_seconds() * 1000.0), 2) if started else 0.0
+
+        enqueued = _as_utc(job.enqueued_at)
+        started = _as_utc(job.started_at) or datetime.now(timezone.utc)
+        queue_wait_ms = round(max(0.0, (started - enqueued).total_seconds() * 1000.0), 2) if enqueued else 0.0
+
+        queue_name = job.origin or "default"
+        function_name = _job_function_name(job)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        span_meta = {
+            "source": "rq.worker",
+            "framework": "rq",
+            "queue_name": queue_name,
+            "function": function_name,
+            "job_id": job.id,
+            "retries_left": int(job.retries_left or 0),
+            "queue_wait_ms": queue_wait_ms,
+            "status": status,
+        }
+        self.client.span(
+            f"rq_span_{ev_id}",
+            now,
+            span_attributes_from_trace_context(
+                trace,
+                name=f"rq.process {function_name}",
+                status="error" if status in ("error", "retry") else "ok",
+                duration_ms=duration_ms,
+                metadata=span_meta,
+            ),
+        )
+        self.client.metric(
+            f"rq_wait_{ev_id}",
+            now,
+            {
+                "name": "rq.job.queue_wait_ms",
+                "description": "Time spent in the RQ Redis queue before worker execution.",
+                "kind": "histogram",
+                "value": queue_wait_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": queue_name, "function": function_name},
+            },
+        )
+        self.client.metric(
+            f"rq_dur_{ev_id}",
+            now,
+            {
+                "name": "rq.job.duration_ms",
+                "description": "RQ job execution duration.",
+                "kind": "histogram",
+                "value": duration_ms,
+                "unit": "ms",
+                "temporality": "delta",
+                "metadata": {"queue_name": queue_name, "function": function_name, "status": status},
+            },
+        )
+        return trace, queue_wait_ms, duration_ms
+
+    def record_success(self, job: Job) -> None:
+        self._finish_attempt(job, status="ok")
+        self.flush()
+
+    def record_failure(self, job: Job, exc_value: BaseException) -> None:
+        attempt_key = (job.id, job.retries_left)
+        if attempt_key in self._reported_failures:
+            return
+        self._reported_failures.add(attempt_key)
+
+        will_retry = bool(job.retries_left and job.retries_left > 0)
+        status = "retry" if will_retry else "error"
+        trace, _, _ = self._finish_attempt(job, status=status)
+        queue_name = job.origin or "default"
+        function_name = _job_function_name(job)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "rq.worker",
+            "framework": "rq",
+            "queue_name": queue_name,
+            "function": function_name,
+            "job_id": job.id,
+            "retries_left": int(job.retries_left or 0),
+            "errorType": type(exc_value).__name__,
+            "terminal": not will_retry,
+            "traceId": trace.trace_id,
+            "spanId": trace.span_id,
+        }
+        with use_logbrew_trace(trace):
+            if will_retry:
+                self.client.log(
+                    f"rq_retry_{ev_id}",
+                    now,
+                    {"message": "rq.job.retrying", "level": "warning", "logger": "rq.worker", "metadata": meta},
+                )
+            else:
+                self.client.log(
+                    f"rq_err_{ev_id}",
+                    now,
+                    {"message": "rq.job.failed", "level": "error", "logger": "rq.worker", "metadata": meta},
+                )
+                self.client.issue(
+                    f"rq_iss_{ev_id}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        exc_value,
+                        title=f"{type(exc_value).__name__}: {function_name}",
+                        message=sanitize_text(str(exc_value)) or "[redacted]",
+                        mechanism="rq.job",
+                        handled=False,
+                        metadata=meta,
+                    ),
+                )
+        self.flush()
+
+
+runtime = LogBrewRqRuntime(service_name="billing-worker", service_version="1.3.0")
+
+
+def on_job_success(job: Job, connection: Any, result: Any, *args: Any, **kwargs: Any) -> None:
+    runtime.record_success(job)
+
+
+def on_job_failure(job: Job, connection: Any, exc_type: Any, exc_value: BaseException, tb: Any) -> None:
+    runtime.record_failure(job, exc_value)
+
+
+def logbrew_exception_handler(job: Job, exc_type: Any, exc_value: BaseException, tb: Any) -> bool:
+    runtime.record_failure(job, exc_value)
+    return True
+
+
+def enqueue_with_trace(
+    queue: Queue,
+    func: Callable[..., Any] | str,
+    *args: Any,
+    retry: Retry | None = None,
+    meta: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> Job:
+    active = get_active_logbrew_trace()
+    trace = active if active is not None else create_logbrew_trace_context()
+    job_meta = dict(meta or {})
+    job_meta["traceparent"] = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+    function_name = func if isinstance(func, str) else func.__name__
+    job = queue.enqueue(
+        func,
+        *args,
+        retry=retry,
+        meta=job_meta,
+        on_success=Callback(on_job_success),
+        on_failure=Callback(on_job_failure),
+        **kwargs,
+    )
+    runtime.client.span(
+        f"rq_enq_{uuid.uuid4().hex}",
+        _utc_now(),
+        span_attributes_from_trace_context(
+            trace,
+            name=f"rq.enqueue {function_name}",
+            status="ok",
+            duration_ms=0.0,
+            metadata={
+                "source": "rq.producer",
+                "framework": "rq",
+                "queue_name": queue.name,
+                "function": function_name,
+                "job_id": job.id,
+            },
+        ),
+    )
+    return job
+
+
+def observe_job(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        job = get_current_job()
+        if job is None:
+            return fn(*args, **kwargs)
+        trace = runtime.begin_attempt(job)
+        with use_logbrew_trace(trace):
+            return fn(*args, **kwargs)
+
+    return wrapper
+```
+
+```python jobs.py
+from __future__ import annotations
+
+import logging
+
+from rq import get_current_job
+
+from observability import observe_job
+
+logger = logging.getLogger("billing.jobs")
+
+
+@observe_job
+def sync_invoice(invoice_id: str, customer_email: str) -> str:
+    logger.info("invoice.synced invoice_id=%s customer=%s", invoice_id, customer_email)
+    return "synced"
+
+
+@observe_job
+def flaky_webhook(webhook_id: str) -> str:
+    job = get_current_job()
+    if job is not None and (job.retries_left or 0) > 0:
+        raise TimeoutError(f"upstream timeout for {webhook_id}")
+    logger.info("webhook.delivered webhook_id=%s", webhook_id)
+    return "delivered"
+```
+
+```python worker.py
+from __future__ import annotations
+
+import os
+
+from redis import Redis
+from rq import Queue, Worker
+
+from observability import logbrew_exception_handler, runtime
+
+
+def main() -> None:
+    runtime.start()
+    conn = Redis.from_url(os.environ.get("RQ_REDIS_URL", "redis://127.0.0.1:6379/0"))
+    queue = Queue(os.environ.get("RQ_QUEUE_NAME", "billing"), connection=conn)
+    worker = Worker(
+        [queue],
+        connection=conn,
+        exception_handlers=[logbrew_exception_handler],
+        log_job_description=False,
+    )
+    try:
+        worker.work(with_scheduler=True)
+    finally:
+        runtime.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica entrega y redacción sin conexión y con CLI o MCP</h2>
+
+Prueba `LogBrewRqRuntime`, `enqueue_with_trace`, `@observe_job`, `on_job_success`, `on_job_failure` y `logbrew_exception_handler` sin conexión usando `pytest`, `fakeredis` (`FakeStrictRedis`), `rq.Queue` y `rq.SimpleWorker(..., exception_handlers=[logbrew_exception_handler], log_job_description=False)` en modo ráfaga (`worker.work(burst=True)`) frente a un `http.server.ThreadingHTTPServer` local en `127.0.0.1:0` para que no salga telemetría de tu equipo. Dentro de un bloque productor `use_logbrew_trace(origin)`, encola cuatro tareas trazadas: una tarea sana que registra un correo sintético, una tarea intermitente con `Retry(max=1, interval=0)` que falla una vez y acierta al reintentar, una tarea con `Retry(max=1, interval=0)` que falla en todos los intentos y una tarea que lanza una excepción encadenada con cadenas sintéticas de `Authorization: Bearer ...`, contraseña, correo y URL de Redis, más un `queue.enqueue(...)` directo sin callbacks. Llama a `runtime.shutdown()` tras `worker.work(burst=True)`. Comprueba que el receptor local recibe el mismo `traceId` del productor en spans de encolado, reintentos y logs de `billing.jobs`, histogramas de baja cardinalidad `rq.job.queue_wait_ms` y `rq.job.duration_ms`, logs `warning` (`rq.job.retrying`) con `0` incidencias en reintentos, `1` incidencia `rq.job` redactada con `message: "[redacted]"` y `messageState: "redacted"` en `exceptionChain.entries`, `1` incidencia final al agotar reintentos, `1` incidencia desde `logbrew_exception_handler` para el fallo sin decorador y cero secretos o correos filtrados. Consulta [Captura segura](/es/guides/safe-capture) para las reglas de redacción en servidor.
+
+Tras arrancar los workers (`python3 worker.py`) con `LOGBREW_SERVER_API_KEY` definido, confirma la configuración y consulta la telemetría con la [CLI de LogBrew](/es/guides/cli):
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-worker --since 15m --json
+logbrew read logs --service billing-worker --search "rq.job.retrying" --since 15m --json
+logbrew read metrics --name rq.job.duration_ms --since 15m --json
+logbrew read issues --service billing-worker --since 15m --json
+```
+
+Conecta cualquier agente de programación con IA al servidor MCP alojado de LogBrew en `https://logbrew.co/mcp` mediante [Conectar un agente de IA con MCP](/es/guides/mcp) para correlacionar picos de `rq.job.queue_wait_ms`, avisos `rq.job.retrying` e incidencias `rq.job` agrupadas con el `traceId` del productor.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Solución de problemas</h2>
+
+| Síntoma | Causa | Solución |
+| --- | --- | --- |
+| Los workers bifurcados pierden spans, logs o incidencias al terminar una tarea | `Worker` de RQ bifurca un proceso work-horse por tarea y sale justo después de los callbacks. | Inicializa `LogBrewClient` de forma perezosa por `os.getpid()` y llama a `runtime.flush()` al final de `on_job_success`, `on_job_failure` y `logbrew_exception_handler`. |
+| Los logs del worker filtran argumentos o secretos de excepciones | Quedó activo `log_job_description=True` o se conectó `LogBrewLoggingHandler` al logger raíz o a `rq.worker`. | Pasa `log_job_description=False` a `Worker` y adjunta `LogBrewLoggingHandler` solo a tu logger de aplicación con `propagate = False` e `include_exception_text=False`. |
+| Los argumentos `%s` formateados siguen filtrando correos o tokens | Un filtro de logging solo limpió `record.msg` antes de que Python interpolara `record.args`. | Limpia `record.getMessage()` dentro de `TraceContextFilter.filter` y reinicia `record.args = ()`. |
+| Los fallos reintentables abren incidencias duplicadas antes de completar `Retry` | Tanto `on_failure` como `exception_handlers` reportaron el error o no comprobaron `job.retries_left`. | Deduplica intentos por `(job.id, job.retries_left)` y emite un log `warning` con `0` incidencias mientras `job.retries_left > 0`. |
+| Los spans del worker pierden el `traceId` del productor al reintentar | Se eliminó `traceparent` de `job.meta` en el primer intento o se pasó como kwarg mutable. | Guarda `traceparent` en `job.meta` mediante `enqueue_with_trace` y léelo sin borrarlo para que cada reintento herede el mismo `traceId`. |
+| La cardinalidad de métricas se dispara en cada ejecución | Se añadieron `job_id`, IDs de cliente o argumentos serializados a los metadatos métricos. | Limita las etiquetas de `rq.job.queue_wait_ms` y `rq.job.duration_ms` a `queue_name`, `function` y `status`. |
+
+Guías relacionadas: [Arq](/es/guides/arq), [Dramatiq](/es/guides/dramatiq), [Django](/es/guides/django), [Sanic](/es/guides/sanic), [Celery](/es/guides/celery), [FastAPI](/es/guides/fastapi), [Litestar](/es/guides/litestar), [Redis](/es/guides/redis), [Logging en Python](/es/guides/python-logging), [Pytest](/es/guides/pytest), [Captura segura](/es/guides/safe-capture), [Verificar tu configuración](/es/guides/verify-setup), [Usar la CLI](/es/guides/cli) y [Conectar un agente de IA con MCP](/es/guides/mcp).
+
+</section>
