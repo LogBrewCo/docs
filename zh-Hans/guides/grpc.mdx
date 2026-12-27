@@ -1,0 +1,609 @@
+---
+title: "gRPC 链路追踪、错误日志与指标"
+sidebarTitle: "gRPC"
+description: "使用 logbrew 与 Go gRPC 拦截器追踪一元和流式 RPC，传播 W3C traceparent，按状态码分类并排除认证头与原始 PII，捕获 panic 返回通用 Internal 错误，再通过 CLI 与托管 MCP 验证送达。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程智能体的可观测性平台，提供丰厚的免费额度且无需绑定银行卡。
+
+Go 服务常与 [Go SDK](/zh-Hans/guides/go)、[GraphQL](/zh-Hans/guides/graphql)、[tRPC](/zh-Hans/guides/trpc) 及 [OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry) 一起使用 `google.golang.org/grpc`（`v1.86.0`）提供 RPC 接口。纯传输层日志无法看出具体是哪个 `service/method` 失败、错误属于客户端 `InvalidArgument` 还是服务端 `Unavailable` 故障，也看不出是哪条下游数据库调用拖慢了 RPC。如果直接记录原始 protobuf 请求或响应、入站元数据头（`authorization`、`x-api-key`、`cookie`）或 `status.Message()` 文本，就会泄露凭据与用户 PII。本指南通过 `grpc.ChainUnaryInterceptor` 将 `grpc.UnaryServerInterceptor`、`grpc.StreamServerInterceptor` 与 `grpc.UnaryClientInterceptor` 接入 `github.com/LogBrewCo/sdk/go/logbrew`（`v0.2.7`），让每次 gRPC span、延迟直方图、结构化状态日志和 panic 恢复问题都在不含原始 PII 的前提下送达 LogBrew。
+
+| gRPC 信号 | 推荐方案 | 目标信号 | 捕获内容 |
+| --- | --- | --- | --- |
+| 一元与流式 RPC span | 通过 `logbrew.SpanAttributesFromTraceContext()` 编写 `UnaryServerInterceptor`、`StreamServerInterceptor` 和 `UnaryClientInterceptor` | `traces`, `metrics` | 低基数 `rpc_service`、`rpc_method`、`rpc_type`、`grpc_code`、`grpc.server.duration` 直方图以及跨服务 W3C `traceparent` |
+| 客户端状态码 | 使用 `status.FromError(err)` 将 `InvalidArgument`、`Unauthenticated`、`PermissionDenied` 和 `NotFound` 路由到 `client.LogContext()` | `logs`, `metrics` | `warn` 级别的 `grpc.client.error` 日志与 `grpc.server.errors` 计数器，避免刷屏服务端聚合问题 |
+| 服务端故障与 panic | 用 `status.FromError(err)` 处理 `Internal`、`Unavailable`、`DeadlineExceeded`、`ResourceExhausted` 和 `DataLoss`，配合 `recover()` 返回 `codes.Internal` | `issues`, `logs` | 在 LogBrew 中记录服务端聚合问题与 panic 堆栈帧，同时只向调用方返回通用 `internal server error` 状态 |
+| CI 离线零 PII 验证 | 基于内存 `bufconn` 服务器结合 `logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 本地测试 | 验证合成的 `authorization`、`x-api-key`、`cookie`、protobuf 负载、`status.Message()` 文本与 panic 值均不会进入批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Go `1.26.0` 及以上版本（`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` 要求 `go.mod` 为 `go 1.26.0`）以及 `google.golang.org/grpc`（`v1.86.0`）。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 写入密钥（`lbw_ingest_...`）。`sdk` 密钥同样支持 SDK 写入，`read` 密钥仅用于查询遥测数据。请参阅 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 保存在仅当前用户可读的 `0600` 文件或密钥管理器中，切勿将写入密钥提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-grpc \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-grpc.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-grpc.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get google.golang.org/grpc@v1.86.0
+```
+
+当 `logbrew.Config.APIKey` 为空时，`NewClient`、`NewAutomaticClient` 和 `NewPersistentAutomaticClient` 会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Go gRPC 服务端与客户端拦截器</h2>
+
+在服务端通过 `grpc.ChainUnaryInterceptor` 和 `grpc.ChainStreamInterceptor` 挂载一个 `GRPCInterceptors` 实例，在出站 `grpc.NewClient` 连接上通过 `grpc.WithChainUnaryInterceptor` 挂载客户端拦截器。仅从 `metadata.FromIncomingContext(ctx)` 读取 `traceparent` 与受限的 `x-request-id`，确保子 span、`log/slog` 日志和数据库查询共享同一个 `traceId`。对于流式 RPC，封装 `grpc.ServerStream`，让 `ss.Context()` 把追踪上下文传递到流处理函数。
+
+切勿记录 `authorization`、`x-api-key`、`cookie`、原始 protobuf 请求或响应体，也不要记录来自 `status.FromError(err)` 的 `st.Message()`。状态错误消息中常混有用户邮箱、账号 ID 或 SQL 片段，只应记录 `rpc_service`、`rpc_method`、`rpc_type`、`grpc_code` 以及校验过的 `request_id`。
+
+<Steps>
+  <Step title="添加一元、流式与客户端拦截器">
+    将 `grpc_interceptors.go` 和 `main.go` 保存到 Go 服务中。`UnaryServerInterceptor` 与 `StreamServerInterceptor` 通过 `status.FromError(err)` 分类 `codes.Code`，在捕获 panic 后返回 `status.Error(codes.Internal, "internal server error")` 且不向调用方泄露堆栈，同时上报 span、延迟直方图、结构化日志与问题。
+
+    <CodeGroup>
+
+    ```go grpc_interceptors.go
+    package grpcobs
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"google.golang.org/grpc"
+    	"google.golang.org/grpc/codes"
+    	"google.golang.org/grpc/metadata"
+    	"google.golang.org/grpc/status"
+    )
+
+    type GRPCInterceptors struct {
+    	client *logbrew.Client
+    	seq    atomic.Uint64
+    }
+
+    func NewGRPCInterceptors(client *logbrew.Client) *GRPCInterceptors {
+    	return &GRPCInterceptors{client: client}
+    }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    		if !ok {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func parseFullMethod(fullMethod string) (string, string) {
+    	svc, meth, ok := strings.Cut(strings.TrimPrefix(fullMethod, "/"), "/")
+    	if !ok || !isSafeIdent(svc, 128) || !isSafeIdent(meth, 128) {
+    		return "unknown", "unknown"
+    	}
+    	return svc, meth
+    }
+
+    func incomingTraceContext(ctx context.Context) (context.Context, logbrew.TraceContext, string) {
+    	md, _ := metadata.FromIncomingContext(ctx)
+    	// Read only traceparent and bounded x-request-id; never read authorization, x-api-key, or cookie.
+    	var traceparent, requestID string
+    	if vals := md.Get("traceparent"); len(vals) > 0 {
+    		traceparent = vals[0]
+    	}
+    	if vals := md.Get("x-request-id"); len(vals) > 0 && isSafeIdent(strings.TrimSpace(vals[0]), 64) {
+    		requestID = strings.TrimSpace(vals[0])
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{Traceparent: traceparent})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(ctx, trace), trace, requestID
+    }
+
+    func classifyCode(err error) (codes.Code, bool) {
+    	if err == nil {
+    		return codes.OK, false
+    	}
+    	code := codes.Unknown
+    	if st, ok := status.FromError(err); ok {
+    		// Read only st.Code(); never log st.Message() because it can hold user PII.
+    		code = st.Code()
+    	} else if errors.Is(err, context.DeadlineExceeded) {
+    		code = codes.DeadlineExceeded
+    	} else if errors.Is(err, context.Canceled) {
+    		code = codes.Canceled
+    	}
+    	switch code {
+    	case codes.Canceled, codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
+    		codes.PermissionDenied, codes.FailedPrecondition, codes.OutOfRange, codes.Unauthenticated:
+    		return code, true
+    	default:
+    		return code, false
+    	}
+    }
+
+    func (g *GRPCInterceptors) recordRPC(
+    	ctx context.Context,
+    	trace logbrew.TraceContext,
+    	rpcType, fullMethod, requestID string,
+    	elapsed time.Duration,
+    	rpcErr error,
+    	recovered any,
+    	panicFrames []logbrew.IssueStackFrame,
+    ) {
+    	if g.client == nil {
+    		return
+    	}
+    	service, method := parseFullMethod(fullMethod)
+    	code, isClientErr := classifyCode(rpcErr)
+    	if recovered != nil {
+    		code, isClientErr = codes.Internal, false
+    	}
+
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	durMs := float64(elapsed.Microseconds()) / 1000.0
+    	spanStatus := "ok"
+    	if recovered != nil || (code != codes.OK && !isClientErr) {
+    		spanStatus = "error"
+    	}
+
+    	// Never log protobuf payloads, auth metadata, or status.Message() strings.
+    	meta := map[string]any{
+    		"rpc_system":  "grpc",
+    		"rpc_service": service,
+    		"rpc_method":  method,
+    		"rpc_type":    rpcType,
+    		"grpc_code":   code.String(),
+    	}
+    	if requestID != "" {
+    		meta["request_id"] = requestID
+    	}
+
+    	if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    		Trace:      trace,
+    		Name:       "grpc.server " + service + "/" + method,
+    		Status:     spanStatus,
+    		DurationMs: &durMs,
+    		Metadata:   meta,
+    	}); err == nil {
+    		_ = g.client.Span(fmt.Sprintf("grpc_span_%d", g.seq.Add(1)), now, spanAttrs)
+    	}
+    	_ = g.client.MetricContext(ctx, fmt.Sprintf("grpc_dur_%d", g.seq.Add(1)), now, logbrew.MetricAttributes{
+    		Name: "grpc.server.duration", Kind: "histogram", Value: durMs, Unit: "ms", Temporality: "delta", Metadata: meta,
+    	})
+    	if code == codes.OK {
+    		return
+    	}
+    	_ = g.client.MetricContext(ctx, fmt.Sprintf("grpc_err_%d", g.seq.Add(1)), now, logbrew.MetricAttributes{
+    		Name: "grpc.server.errors", Kind: "counter", Value: 1, Unit: "1", Temporality: "delta", Metadata: meta,
+    	})
+
+    	if recovered != nil {
+    		_ = g.client.LogContext(ctx, fmt.Sprintf("grpc_log_%d", g.seq.Add(1)), now, logbrew.LogAttributes{
+    			Message: "grpc.server.panic", Level: "error", Logger: "grpc", Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromPanic(
+    			recovered, "gRPC panic in "+service+"/"+method, "grpc.panic", false, panicFrames,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = g.client.IssueContext(ctx, fmt.Sprintf("grpc_iss_%d", g.seq.Add(1)), now, attrs)
+    		}
+    		return
+    	}
+    	if isClientErr {
+    		_ = g.client.LogContext(ctx, fmt.Sprintf("grpc_log_%d", g.seq.Add(1)), now, logbrew.LogAttributes{
+    			Message: "grpc.client.error", Level: "warn", Logger: "grpc", Metadata: meta,
+    		})
+    		return
+    	}
+    	_ = g.client.LogContext(ctx, fmt.Sprintf("grpc_log_%d", g.seq.Add(1)), now, logbrew.LogAttributes{
+    		Message: "grpc.server.failed", Level: "error", Logger: "grpc", Metadata: meta,
+    	})
+    	if attrs, err := logbrew.IssueAttributesFromError(
+    		rpcErr, "gRPC "+service+"/"+method+" failed ("+code.String()+")", "grpc.server", true,
+    	); err == nil {
+    		attrs.Metadata = meta
+    		_ = g.client.IssueContext(ctx, fmt.Sprintf("grpc_iss_%d", g.seq.Add(1)), now, attrs)
+    	}
+    }
+
+    func (g *GRPCInterceptors) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
+    	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+    		tracedCtx, trace, requestID := incomingTraceContext(ctx)
+    		started := time.Now()
+    		defer func() {
+    			if r := recover(); r != nil {
+    				frames := logbrew.CaptureIssueStackFrames()
+    				g.recordRPC(tracedCtx, trace, "unary", info.FullMethod, requestID, time.Since(started), nil, r, frames)
+    				err = status.Error(codes.Internal, "internal server error")
+    			}
+    		}()
+    		resp, err = handler(tracedCtx, req)
+    		g.recordRPC(tracedCtx, trace, "unary", info.FullMethod, requestID, time.Since(started), err, nil, nil)
+    		return resp, err
+    	}
+    }
+
+    type tracedServerStream struct {
+    	grpc.ServerStream
+    	ctx context.Context
+    }
+
+    func (s *tracedServerStream) Context() context.Context { return s.ctx }
+
+    func (g *GRPCInterceptors) StreamServerInterceptor() grpc.StreamServerInterceptor {
+    	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+    		tracedCtx, trace, requestID := incomingTraceContext(ss.Context())
+    		wrapped := &tracedServerStream{ServerStream: ss, ctx: tracedCtx}
+    		started := time.Now()
+    		defer func() {
+    			if r := recover(); r != nil {
+    				frames := logbrew.CaptureIssueStackFrames()
+    				g.recordRPC(tracedCtx, trace, "stream", info.FullMethod, requestID, time.Since(started), nil, r, frames)
+    				err = status.Error(codes.Internal, "internal server error")
+    			}
+    		}()
+    		err = handler(srv, wrapped)
+    		g.recordRPC(tracedCtx, trace, "stream", info.FullMethod, requestID, time.Since(started), err, nil, nil)
+    		return err
+    	}
+    }
+
+    func (g *GRPCInterceptors) UnaryClientInterceptor() grpc.UnaryClientInterceptor {
+    	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+    		started := time.Now()
+    		childTrace, _ := logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    		if parent, ok := logbrew.LogBrewTraceFromContext(ctx); ok {
+    			if spanID, err := logbrew.GenerateSpanID(); err == nil {
+    				childTrace = logbrew.TraceContext{
+    					TraceID: parent.TraceID, SpanID: spanID, ParentSpanID: parent.SpanID,
+    					TraceFlags: parent.TraceFlags, Sampled: parent.Sampled,
+    				}
+    			}
+    		}
+    		outCtx := ctx
+    		if tp, err := logbrew.CreateTraceparent(childTrace.TraceID, childTrace.SpanID, childTrace.TraceFlags); err == nil {
+    			outCtx = metadata.AppendToOutgoingContext(ctx, "traceparent", tp)
+    		}
+    		err := invoker(outCtx, method, req, reply, cc, opts...)
+    		if g.client != nil && childTrace.TraceID != "" {
+    			service, meth := parseFullMethod(method)
+    			code, _ := classifyCode(err)
+    			spanStatus := "ok"
+    			if err != nil {
+    				spanStatus = "error"
+    			}
+    			durMs := float64(time.Since(started).Microseconds()) / 1000.0
+    			now := time.Now().UTC().Format(time.RFC3339Nano)
+    			if attrs, spanErr := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    				Trace: childTrace, Name: "grpc.client " + service + "/" + meth, Status: spanStatus, DurationMs: &durMs,
+    				Metadata: map[string]any{"rpc_system": "grpc", "rpc_service": service, "rpc_method": meth, "rpc_type": "unary", "grpc_code": code.String()},
+    			}); spanErr == nil {
+    				_ = g.client.Span(fmt.Sprintf("grpc_cspan_%d", g.seq.Add(1)), now, attrs)
+    			}
+    		}
+    		return err
+    	}
+    }
+    ```
+
+    ```go main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"net"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/orders/grpcobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"google.golang.org/grpc"
+    	"google.golang.org/grpc/health"
+    	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-grpc", Version: "1.0.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-grpc@1.0.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := grpcobs.NewGRPCInterceptors(client)
+    	grpcServer := grpc.NewServer(
+    		grpc.ChainUnaryInterceptor(obs.UnaryServerInterceptor()),
+    		grpc.ChainStreamInterceptor(obs.StreamServerInterceptor()),
+    	)
+    	healthpb.RegisterHealthServer(grpcServer, health.NewServer())
+
+    	lis, err := net.Listen("tcp", ":50051")
+    	must(err)
+    	serveErr := make(chan error, 1)
+    	go func() { serveErr <- grpcServer.Serve(lis) }()
+
+    	select {
+    	case <-ctx.Done():
+    		stop()
+    		done := make(chan struct{})
+    		go func() {
+    			grpcServer.GracefulStop()
+    			close(done)
+    		}()
+    		select {
+    		case <-done:
+    		case <-time.After(10 * time.Second):
+    			grpcServer.Stop()
+    		}
+    		_, err = client.Shutdown(nil)
+    		must(err)
+    	case err := <-serveErr:
+    		_, shutdownErr := client.Shutdown(nil)
+    		must(errors.Join(err, shutdownErr))
+    	}
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    **检查点:** 向 `:50051` 分别发送一次成功 RPC、一次 `InvalidArgument` RPC、一次 `Unavailable` RPC 和一次触发 panic 的 RPC。每次调用都会生成 1 条 `grpc.server <service>/<method>` span 和 1 条 `grpc.server.duration` 直方图；客户端错误记录为 `warn` 级别的 `grpc.client.error`，服务端错误或 panic 会创建 1 条关联同一 `traceId` 的聚合问题。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>在 go test 中离线验证零 PII 采集</h2>
+
+在 CI 中结合 `bufconn.Listen()`、`logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` 运行离线测试，确认合成的 `authorization`、`x-api-key`、`cookie`、protobuf 负载、`status.Message()` 中的 PII 以及 panic 敏感值不会进入待发送批次，且 panic 只向调用方返回通用 `codes.Internal`。
+
+```go grpc_interceptors_test.go
+package grpcobs
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"strings"
+	"testing"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+type orderService interface {
+	CreateOrder(context.Context, *wrapperspb.StringValue) (*wrapperspb.StringValue, error)
+}
+
+type fakeOrderServer struct{}
+
+func (fakeOrderServer) CreateOrder(ctx context.Context, req *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	switch req.GetValue() {
+	case "invalid":
+		return nil, status.Error(codes.InvalidArgument, "bad email SYNTHETIC_STATUS_MSG_PII")
+	case "unavailable":
+		return nil, status.Error(codes.Unavailable, "timeout for SYNTHETIC_UPSTREAM_PII")
+	case "panic":
+		panic("SYNTHETIC_PANIC_SECRET")
+	default:
+		trace, _ := logbrew.LogBrewTraceFromContext(ctx)
+		return wrapperspb.String(trace.TraceID), nil
+	}
+}
+
+var fakeOrderServiceDesc = grpc.ServiceDesc{
+	ServiceName: "orders.v1.OrderService",
+	HandlerType: (*orderService)(nil),
+	Methods: []grpc.MethodDesc{{
+		MethodName: "CreateOrder",
+		Handler: func(srv any, ctx context.Context, dec func(any) error, ic grpc.UnaryServerInterceptor) (any, error) {
+			in := new(wrapperspb.StringValue)
+			if err := dec(in); err != nil {
+				return nil, err
+			}
+			info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/orders.v1.OrderService/CreateOrder"}
+			return ic(ctx, in, info, func(ctx context.Context, req any) (any, error) {
+				return srv.(orderService).CreateOrder(ctx, req.(*wrapperspb.StringValue))
+			})
+		},
+	}},
+}
+
+func TestGRPCInterceptorsTraceClassifyAndRedactPII(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	obs := NewGRPCInterceptors(client)
+
+	lis := bufconn.Listen(1024 * 1024)
+	srv := grpc.NewServer(grpc.ChainUnaryInterceptor(obs.UnaryServerInterceptor()))
+	srv.RegisterService(&fakeOrderServiceDesc, fakeOrderServer{})
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.GracefulStop()
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(obs.UnaryClientInterceptor()),
+	)
+	if err != nil {
+		t.Fatalf("new grpc client: %v", err)
+	}
+	defer conn.Close()
+
+	const wantTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	parent, _ := logbrew.NewTraceContext(logbrew.TraceContextInput{Traceparent: "00-" + wantTraceID + "-00f067aa0ba902b7-01"})
+	ctx := logbrew.ContextWithLogBrewTrace(context.Background(), parent)
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		"authorization", "Bearer SYNTHETIC_BEARER_TOKEN",
+		"x-api-key", "SYNTHETIC_API_KEY",
+		"cookie", "session=SYNTHETIC_COOKIE_VAL",
+		"x-request-id", "req_42",
+	))
+
+	out := new(wrapperspb.StringValue)
+	if err := conn.Invoke(ctx, "/orders.v1.OrderService/CreateOrder", wrapperspb.String("SYNTHETIC_PROTO_EMAIL@example.com"), out); err != nil || out.GetValue() != wantTraceID {
+		t.Fatalf("expected propagated traceId %q, got %q err=%v", wantTraceID, out.GetValue(), err)
+	}
+	_ = conn.Invoke(ctx, "/orders.v1.OrderService/CreateOrder", wrapperspb.String("invalid"), new(wrapperspb.StringValue))
+	_ = conn.Invoke(ctx, "/orders.v1.OrderService/CreateOrder", wrapperspb.String("unavailable"), new(wrapperspb.StringValue))
+	panicErr := conn.Invoke(ctx, "/orders.v1.OrderService/CreateOrder", wrapperspb.String("panic"), new(wrapperspb.StringValue))
+	if status.Code(panicErr) != codes.Internal || strings.Contains(panicErr.Error(), "SYNTHETIC_PANIC_SECRET") {
+		t.Fatalf("expected generic Internal status, got %v", panicErr)
+	}
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	for _, secret := range []string{
+		"SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_API_KEY", "SYNTHETIC_COOKIE_VAL",
+		"SYNTHETIC_PROTO_EMAIL@example.com", "SYNTHETIC_STATUS_MSG_PII",
+		"SYNTHETIC_UPSTREAM_PII", "SYNTHETIC_PANIC_SECRET",
+	} {
+		if strings.Contains(preview, secret) {
+			t.Fatalf("sensitive value %q leaked into telemetry batch", secret)
+		}
+	}
+
+	var batch struct{ Events []struct{ Type string } }
+	_ = json.Unmarshal([]byte(preview), &batch)
+	var issues int
+	for _, ev := range batch.Events {
+		if ev.Type == "issue" {
+			issues++
+		}
+	}
+	if issues != 2 {
+		t.Fatalf("expected 2 server issues (Unavailable + panic), got %d", issues)
+	}
+	if resp, err := client.Shutdown(logbrew.AlwaysAcceptTransport()); err != nil || resp.StatusCode != 202 {
+		t.Fatalf("expected 202 shutdown, got resp=%v err=%v", resp, err)
+	}
+}
+```
+
+| 控制项 | 配置或模式 | 作用说明 |
+| --- | --- | --- |
+| 元数据白名单 | 仅从 `metadata.FromIncomingContext(ctx)` 读取 `traceparent` 和受限的 `x-request-id` | 在不复制 `authorization`、`x-api-key` 或 `cookie` 请求头的前提下传播 W3C 追踪上下文。 |
+| 禁止记录 protobuf 与状态文本 | 只记录 `rpc_service`、`rpc_method`、`rpc_type` 和 `st.Code().String()` | 防止 protobuf 负载或 `st.Message()` 中的客户邮箱、令牌和内部细节进入日志。 |
+| 状态码分层 | 将 `InvalidArgument`、`Unauthenticated`、`PermissionDenied` 和 `NotFound` 记为 `warn` 日志 | 让聚合 `issues` 聚焦于 `Internal`、`Unavailable`、`DeadlineExceeded`、`ResourceExhausted` 和 `DataLoss`。 |
+| 安全 panic 恢复 | 在一元和流式拦截器内捕获 panic 并返回 `status.Error(codes.Internal, "internal server error")` | 在 LogBrew 中保存结构化堆栈帧，同时避免向 RPC 调用方暴露堆栈或 panic 值。 |
+| 离线 `bufconn` 测试 | 在 `go test` 中断言 `client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 上线前在 CI 阶段拦住误记请求头、负载或 `status.Message()` 的改动。 |
+
+LogBrew 服务端也会自动脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 和 `*token` 元数据键。请参阅 [安全采集](/zh-Hans/guides/safe-capture) 和 [结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、实时日志流与 MCP 验证送达</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、身份认证、项目权限以及写入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点:** `logbrew doctor` 显示 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="读取 gRPC 日志、指标、链路追踪与问题">
+    查询 `grpc.client.error` 与 `grpc.server.failed` 日志，查看 `grpc.server.duration` 直方图和关联链路，或使用 [实时日志流](/zh-Hans/guides/live-tail) 实时观察服务端错误：
+
+    ```bash
+    logbrew read logs --service orders-grpc --search "grpc." --since 15m --json
+    logbrew read metrics --name grpc.server.duration --since 15m --json
+    logbrew read traces --service orders-grpc --since 15m --json
+    logbrew read issues --service orders-grpc --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点:** `logbrew read logs` 返回带 `rpc_service`、`rpc_method`、`rpc_type` 和 `grpc_code` 标签的 `grpc.client.error` 与 `grpc.server.failed` 日志，`logbrew read metrics` 返回 `grpc.server.duration` 直方图，`logbrew read traces` 将同一 `trace_id` 下的 `grpc.client` 与 `grpc.server` span 关联展示。
+  </Step>
+
+  <Step title="通过托管 MCP 排查慢速或失败 RPC">
+    将任意 AI 编程智能体连接到位于 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性工具）。入口工具（`projects_list`、`issues_list` 和 `issues_investigate`）会立即加载，`logs_list`、`traces_list` 和 `metrics_list` 按需加载：
+
+    ```text
+    In my orders-grpc LogBrew project, group grpc.client.error, grpc.server.failed, and grpc.server.panic logs from the last 24 hours by rpc_service, rpc_method, and grpc_code, compare grpc.server.duration spikes against recent releases, and inspect linked traces for Unavailable and DeadlineExceeded issues. Do not change code yet.
+    ```
+
+    有关 OAuth 配置与只读 URL 作用域，请参阅 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 下游服务开启了新的链路追踪 | 出站 `grpc.NewClient` 未注册 `UnaryClientInterceptor`，或未传递入站 `ctx`。 | 注册 `grpc.WithChainUnaryInterceptor(obs.UnaryClientInterceptor())`，并在每次 RPC 调用中传入带追踪上下文的 `ctx`。 |
+| 日志中出现令牌、Cookie 或 PII | 拦截器记录了 `metadata.FromIncomingContext(ctx)`、protobuf 消息或 `st.Message()`。 | 仅读取 `traceparent` 与受限的 `x-request-id`，只记录 `st.Code().String()`，并用 `client.PreviewJSON()` 验证。 |
+| `InvalidArgument` 或 `NotFound` 刷屏问题列表 | 拦截器把所有非 `OK` 的 gRPC 错误都送进了 `client.IssueContext()`。 | 仅将 `InvalidArgument`、`Unauthenticated`、`PermissionDenied`、`NotFound` 和 `Canceled` 记录为 `warn` 日志。 |
+| 流式处理器中的 `slog` 或数据库调用缺少 `traceId` | `StreamServerInterceptor` 直接传入了原始 `grpc.ServerStream`，未覆盖 `Context()`。 | 使用 `tracedServerStream` 包装流对象，使 `ss.Context()` 返回携带追踪信息的上下文。 |
+| panic 导致 gRPC 服务崩溃或泄露堆栈 | 一元和流式拦截器中未执行 `recover()`。 | 在两个拦截器中捕获 panic，记录 `logbrew.IssueAttributesFromPanic()`，并返回 `status.Error(codes.Internal, "internal server error")`。 |
+| 部署重启时末尾 span 或问题丢失 | Go 在收到 `SIGTERM` 时不会执行 `defer`，而 `grpcServer.Stop()` 会直接中止进行中的 RPC。 | 用 `signal.NotifyContext` 捕获 `SIGTERM`，先在限时内执行 `grpcServer.GracefulStop()`，再调用 `client.Shutdown(nil)`。 |
+
+相关文档：[Go SDK](/zh-Hans/guides/go)、[GraphQL](/zh-Hans/guides/graphql)、[tRPC](/zh-Hans/guides/trpc)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[Go Gin](/zh-Hans/guides/gin)、[Go slog](/zh-Hans/guides/slog)、[Go sqlc](/zh-Hans/guides/sqlc)、[Go pgx](/zh-Hans/guides/pgx)、[Go GORM](/zh-Hans/guides/gorm)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 以及 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+logbrew.co 更多内容：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)、[LogBrew 日志管理](https://logbrew.co/en/logs) 和 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
