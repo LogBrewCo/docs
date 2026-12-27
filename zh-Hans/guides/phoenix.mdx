@@ -1,0 +1,500 @@
+---
+title: "Elixir Phoenix 请求日志、Plug 错误与追踪"
+sidebarTitle: "Elixir Phoenix"
+description: "通过 OTLP/HTTP 追踪 Elixir Phoenix 1.8 请求、LiveView 事件与 Plug 错误。采集 :telemetry 结构化日志，按路由模板记录指标并捕获 5xx 问题，在进程退出前安全刷出批次并支持 CLI 与 MCP 排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度，无需绑定银行卡。
+
+Elixir [Phoenix](https://www.phoenixframework.org/) (`1.8.19`) 应用在隔离的 BEAM 进程中通过 Bandit (`1.16.0`) 运行 HTTP 控制器与有状态的 LiveView (`1.2.18`) 连接，并依赖 `:telemetry` (`1.4.3`) 事件和 `Plug.ErrorHandler` (`1.21.0`)。直接记录 `conn.request_path` 或 `conn.params` 会因资源 ID 导致基数失控，并泄露查询令牌、会话 Cookie 或表单字段；启动后台任务时若未传递 OpenTelemetry 上下文，跨进程追踪关联会中断；而全量捕获的 `Plug.ErrorHandler` 会把 `4xx` 客户端拒绝混入 `5xx` 故障告警。将 `opentelemetry_bandit` (`0.3.0`)、`opentelemetry_phoenix` (`2.0.1`) 和 `opentelemetry_exporter` (`1.11.0`) 与基于 `Req` (`0.7.5`) 的有界 OTLP/HTTP 日志批处理模块组合使用，即可在不泄露请求头、Cookie、API 密钥或参数的前提下，导出匹配路由模板 (`/orders/:id`)、LiveView `mount` 与 `handle_event` span、关联追踪的 `:telemetry` 日志以及聚合后的 `5xx` 问题。完整端点与限制说明见 [OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)。
+
+| Phoenix 信号 | 推荐方式 | LogBrew 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| HTTP 与 LiveView span | `OpentelemetryBandit.setup()` + `OpentelemetryPhoenix.setup(adapter: :bandit, liveview: true)` | `traces` | 匹配路由模板 (`/orders/:id`)、W3C `traceparent` 及 LiveView `mount` 或 `handle_event` span |
+| 结构化请求日志 | 对 `[:phoenix, :router_dispatch, :stop]` 和 LiveView 结束事件调用 `:telemetry.attach_many` | `logs` | 关联 `traceId` 与 `spanId` 的有界路由、状态码、耗时与 LiveView 事件日志 |
+| 客户端 `4xx` 拒绝 | 在 `Plug.ErrorHandler` 与 `:exception` 处理函数中检查 `Plug.Exception.status(reason)` | `logs` | 带有限 `errorKind` 标签的 `WARN` 日志，避免 `4xx` 问题噪声 |
+| 服务端 `5xx` 故障 | 携带 `exception.type` 与脱敏 `exception.message` 的 OTLP `/v1/logs` 记录 | `logs`, `issues` | 带 `phoenix.plug_error` 机制与追踪关联的聚合 `5xx` 问题 |
+| 退出前安全刷出 | `Process.flag(:trap_exit, true)` + `GenServer.terminate/2` 刷出待发送 OTLP 批次 | `traces`, `logs`, `issues` | 在 `SIGTERM` 停止 BEAM 虚拟机前送达队列中最后一批事件 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请在 Erlang/OTP 27 上使用 Elixir 1.18 及以上版本，并准备 Phoenix `1.8.19`、Bandit `1.16.0`、`opentelemetry` `1.7.0`、`opentelemetry_exporter` `1.11.0`、`opentelemetry_bandit` `0.3.0`、`opentelemetry_phoenix` `2.0.1` 与 `req` `0.7.5`。使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建项目及 `server` 接入密钥。密钥作用域见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。请将 `LOGBREW_SERVER_API_KEY` 存入密钥管理系统或仅属主可读的 `0600` 文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-phoenix --kind server --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-phoenix.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-phoenix.server")"
+export LOGBREW_OTLP_ENDPOINT="https://api.logbrew.co"
+export LOGBREW_SERVICE_NAME="orders-phoenix"
+export LOGBREW_RELEASE="orders-phoenix@1.2.3"
+export LOGBREW_ENV="production"
+```
+
+LogBrew 通过 HTTPS 接收带 `x-logbrew-key` 或 `Authorization: Bearer` 的 OTLP (`http/protobuf` 或 `http/json`) 数据。请将 `LOGBREW_OTLP_ENDPOINT` 保持为基础源地址 `https://api.logbrew.co`，以便 `opentelemetry_exporter` 自动追加 `/v1/traces`，同时 `:telemetry` 批处理模块将 gzip 压缩的 OTLP JSON 批次发送到 `/v1/logs`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 OpenTelemetry 与 Plug 错误处理</h2>
+
+保存 `mix.exs`、`config/runtime.exs`、`lib/orders_web/logbrew_telemetry.ex` 与 `lib/orders/application.ex`。在 `mix.exs` 的 `releases/0` 中，将 `opentelemetry_exporter: :permanent` 置于 `opentelemetry: :temporary` 之前，确保 Mix 发布包先启动 HTTP 导出器再启动追踪器。在 `config/runtime.exs` 中配置 `otlp_protocol: :http_protobuf`、`otlp_compression: :gzip`、`otlp_endpoint` 和 `x-logbrew-key`，并将 `scheduled_delay_ms` 降至 `1_000`，让 span 约 2 秒内即可到达。
+
+`OrdersWeb.LogBrewTelemetry` 挂载在 `[:phoenix, :router_dispatch, :stop]`、`[:phoenix, :router_dispatch, :exception]`、`[:phoenix, :live_view, :mount, :stop]`、`[:phoenix, :live_view, :handle_event, :stop]` 和 `[:phoenix, :live_view, :handle_event, :exception]` 上。它仅读取匹配的 `metadata.route` 模板、HTTP 方法、响应状态、耗时以及 LiveView 模块或事件名，并跳过 `/healthz` 和 `/readyz`。它绝不读取 `conn.query_string`、`conn.params`、`conn.req_headers`、`Authorization`、`Cookie`、`x-api-key`、`socket.assigns` 或原始异常文本。当前追踪关联通过 `:otel_tracer.current_span_ctx/0` 读取 `:otel_span.hex_trace_id/1` 和 `:otel_span.hex_span_id/1`。在 `Plug.ErrorHandler` 中，`Plug.Exception.status(reason) < 500` 仅输出 `WARN` 日志，而 `5xx` 故障会输出带 `exception.type` 与脱敏 `exception.message` 的 `ERROR` 日志，让 LogBrew 按路由和异常模块自动归并为单个问题。
+
+<CodeGroup>
+
+```elixir mix.exs
+defmodule Orders.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :orders,
+      version: "1.2.3",
+      elixir: "~> 1.18",
+      deps: deps(),
+      releases: releases()
+    ]
+  end
+
+  def application do
+    [
+      mod: {Orders.Application, []},
+      extra_applications: [:logger, :runtime_tools]
+    ]
+  end
+
+  defp deps do
+    [
+      {:phoenix, "~> 1.8.19"},
+      {:phoenix_live_view, "~> 1.2.18"},
+      {:bandit, "~> 1.16.0"},
+      {:plug, "~> 1.21.0"},
+      {:telemetry, "~> 1.4.3"},
+      {:opentelemetry, "~> 1.7.0"},
+      {:opentelemetry_api, "~> 1.5.1"},
+      {:opentelemetry_exporter, "~> 1.11.0"},
+      {:opentelemetry_bandit, "~> 0.3.0"},
+      {:opentelemetry_phoenix, "~> 2.0.1"},
+      {:req, "~> 0.7.5"},
+      {:jason, "~> 1.4.5"}
+    ]
+  end
+
+  defp releases do
+    [
+      orders: [
+        applications: [
+          opentelemetry_exporter: :permanent,
+          opentelemetry: :temporary
+        ]
+      ]
+    ]
+  end
+end
+```
+
+```elixir config/runtime.exs
+import Config
+
+service_name = System.get_env("LOGBREW_SERVICE_NAME", "orders-phoenix")
+service_version = System.get_env("LOGBREW_RELEASE", "orders-phoenix@1.2.3")
+deploy_env = System.get_env("LOGBREW_ENV", "production")
+otlp_endpoint = System.get_env("LOGBREW_OTLP_ENDPOINT", "https://api.logbrew.co")
+ingest_key = System.get_env("LOGBREW_SERVER_API_KEY", "") |> String.trim()
+
+config :opentelemetry,
+  resource: [
+    "service.name": service_name,
+    "service.version": service_version,
+    "deployment.environment.name": deploy_env,
+    "telemetry.sdk.language": "elixir",
+    "framework.name": "phoenix",
+    "framework.version": "1.8.19"
+  ],
+  span_processor: :batch,
+  processors: [
+    otel_batch_processor: %{
+      scheduled_delay_ms: 1_000,
+      exporting_timeout_ms: 5_000,
+      max_queue_size: 2_048
+    }
+  ]
+
+if ingest_key != "" do
+  config :opentelemetry_exporter,
+    otlp_protocol: :http_protobuf,
+    otlp_compression: :gzip,
+    otlp_endpoint: otlp_endpoint,
+    otlp_headers: [{"x-logbrew-key", ingest_key}]
+end
+
+config :orders, OrdersWeb.LogBrewTelemetry,
+  endpoint: "#{String.trim_trailing(otlp_endpoint, "/")}/v1/logs",
+  api_key: ingest_key,
+  service_name: service_name,
+  service_version: service_version,
+  environment: deploy_env,
+  flush_interval_ms: 2_000,
+  max_batch_size: 50,
+  skip_paths: MapSet.new(["/healthz", "/readyz"])
+```
+
+```elixir lib/orders_web/logbrew_telemetry.ex
+defmodule OrdersWeb.LogBrewTelemetry do
+  @moduledoc false
+  use GenServer
+
+  @handler_id "orders-logbrew-phoenix-telemetry"
+  @events [
+    [:phoenix, :router_dispatch, :stop],
+    [:phoenix, :router_dispatch, :exception],
+    [:phoenix, :live_view, :mount, :stop],
+    [:phoenix, :live_view, :handle_event, :stop],
+    [:phoenix, :live_view, :handle_event, :exception]
+  ]
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  def flush(timeout \\ 5_000) do
+    GenServer.call(__MODULE__, :flush, timeout)
+  end
+
+  def report_plug_error(conn, kind, reason, route_template \\ "unmatched") do
+    status = Plug.Exception.status(reason)
+    error_kind = exception_module(kind, reason)
+    attrs = %{
+      "http.request.method" => conn.method,
+      "http.route" => route_template,
+      "http.response.status_code" => status,
+      "error.kind" => error_kind,
+      "phoenix.mechanism" => "phoenix.plug_error"
+    }
+
+    if status >= 500 do
+      enqueue(
+        build_record("ERROR", 17, "phoenix.plug.server_error", Map.merge(attrs, %{
+          "exception.type" => error_kind,
+          "exception.message" => "Phoenix #{status} on #{conn.method} #{route_template} (#{error_kind})"
+        }))
+      )
+    else
+      enqueue(build_record("WARN", 13, "phoenix.plug.client_error", attrs))
+    end
+  end
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    cfg = Keyword.merge(Application.get_env(:orders, __MODULE__, []), opts)
+
+    state = %{
+      endpoint: Keyword.fetch!(cfg, :endpoint),
+      api_key: Keyword.get(cfg, :api_key, ""),
+      service_name: Keyword.get(cfg, :service_name, "orders-phoenix"),
+      service_version: Keyword.get(cfg, :service_version, "orders-phoenix@1.2.3"),
+      environment: Keyword.get(cfg, :environment, "production"),
+      flush_interval_ms: Keyword.get(cfg, :flush_interval_ms, 2_000),
+      max_batch_size: Keyword.get(cfg, :max_batch_size, 50),
+      skip_paths: Keyword.get(cfg, :skip_paths, MapSet.new(["/healthz", "/readyz"])),
+      queue: []
+    }
+
+    :telemetry.detach(@handler_id)
+    :ok = :telemetry.attach_many(@handler_id, @events, &__MODULE__.handle_event/4, %{skip_paths: state.skip_paths})
+    schedule_flush(state.flush_interval_ms)
+    {:ok, state}
+  end
+
+  def handle_event([:phoenix, :router_dispatch, :stop], %{duration: duration}, %{conn: conn} = meta, %{skip_paths: skip}) do
+    if MapSet.member?(skip, conn.request_path) do
+      :ok
+    else
+      status = conn.status || 200
+      {sev_text, sev_num} = severity_for_status(status)
+      route = Map.get(meta, :route, "unmatched")
+      duration_ms = System.convert_time_unit(duration, :native, :microsecond) / 1_000
+
+      # Never read conn.query_string, conn.params, conn.req_headers, Cookie, or request bodies.
+      enqueue(
+        build_record(sev_text, sev_num, "phoenix.request.completed", %{
+          "http.request.method" => conn.method,
+          "http.route" => route,
+          "http.response.status_code" => status,
+          "http.server.duration_ms" => Float.round(duration_ms, 3)
+        })
+      )
+    end
+  end
+
+  def handle_event([:phoenix, :router_dispatch, :exception], _meas, %{conn: conn, kind: kind, reason: reason} = meta, %{skip_paths: skip}) do
+    if MapSet.member?(skip, conn.request_path) do
+      :ok
+    else
+      report_plug_error(conn, kind, reason, Map.get(meta, :route, "unmatched"))
+    end
+  end
+
+  def handle_event([:phoenix, :live_view, phase, :stop], %{duration: duration}, meta, _cfg)
+      when phase in [:mount, :handle_event] do
+    duration_ms = System.convert_time_unit(duration, :native, :microsecond) / 1_000
+    view = meta |> Map.get(:socket) |> live_view_name()
+
+    attrs = %{
+      "phoenix.liveview.view" => view,
+      "phoenix.liveview.phase" => Atom.to_string(phase),
+      "phoenix.liveview.duration_ms" => Float.round(duration_ms, 3)
+    }
+
+    attrs =
+      case Map.get(meta, :event) do
+        event when is_binary(event) -> Map.put(attrs, "phoenix.liveview.event", event)
+        _ -> attrs
+      end
+
+    enqueue(build_record("INFO", 9, "phoenix.liveview.#{phase}", attrs))
+  end
+
+  def handle_event([:phoenix, :live_view, :handle_event, :exception], _meas, %{kind: kind, reason: reason} = meta, _cfg) do
+    view = meta |> Map.get(:socket) |> live_view_name()
+    event_name = Map.get(meta, :event, "unknown")
+    error_kind = exception_module(kind, reason)
+
+    enqueue(
+      build_record("ERROR", 17, "phoenix.liveview.exception", %{
+        "phoenix.liveview.view" => view,
+        "phoenix.liveview.event" => event_name,
+        "error.kind" => error_kind,
+        "phoenix.mechanism" => "phoenix.liveview",
+        "exception.type" => error_kind,
+        "exception.message" => "LiveView #{view} failed handling #{event_name} (#{error_kind})"
+      })
+    )
+  end
+
+  defp enqueue(record) do
+    if Process.whereis(__MODULE__), do: GenServer.cast(__MODULE__, {:enqueue, record})
+  end
+
+  @impl true
+  def handle_cast({:enqueue, record}, state) do
+    queue = [record | state.queue]
+    if length(queue) >= state.max_batch_size do
+      {:noreply, do_flush(%{state | queue: queue})}
+    else
+      {:noreply, %{state | queue: queue}}
+    end
+  end
+
+  @impl true
+  def handle_call(:flush, _from, state) do
+    {:reply, :ok, do_flush(state)}
+  end
+
+  @impl true
+  def handle_info(:flush, state) do
+    schedule_flush(state.flush_interval_ms)
+    {:noreply, do_flush(state)}
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    :telemetry.detach(@handler_id)
+    do_flush(state)
+    :ok
+  end
+
+  defp schedule_flush(ms), do: Process.send_after(self(), :flush, ms)
+
+  defp do_flush(%{queue: []} = state), do: state
+  defp do_flush(%{api_key: ""} = state), do: %{state | queue: []}
+
+  defp do_flush(state) do
+    records = Enum.reverse(state.queue)
+    payload = build_otlp_payload(state, records)
+    gz_body = payload |> Jason.encode!() |> :zlib.gzip()
+
+    _ =
+      Req.post(state.endpoint,
+        body: gz_body,
+        headers: [
+          {"content-type", "application/json"},
+          {"content-encoding", "gzip"},
+          {"x-logbrew-key", state.api_key}
+        ],
+        receive_timeout: 5_000
+      )
+
+    %{state | queue: []}
+  end
+
+  defp build_record(sev_text, sev_num, body, attrs) do
+    {trace_id, span_id} = current_trace_ids()
+
+    base = %{
+      "timeUnixNano" => Integer.to_string(System.system_time(:nanosecond)),
+      "severityNumber" => sev_num,
+      "severityText" => sev_text,
+      "body" => %{"stringValue" => body},
+      "attributes" => encode_attrs(attrs)
+    }
+
+    base
+    |> maybe_put("traceId", trace_id)
+    |> maybe_put("spanId", span_id)
+  end
+
+  defp build_otlp_payload(state, records) do
+    %{
+      "resourceLogs" => [
+        %{
+          "resource" => %{
+            "attributes" => encode_attrs(%{
+              "service.name" => state.service_name,
+              "service.version" => state.service_version,
+              "deployment.environment.name" => state.environment,
+              "framework.name" => "phoenix",
+              "framework.version" => "1.8.19"
+            })
+          },
+          "scopeLogs" => [
+            %{
+              "scope" => %{"name" => "orders.phoenix.telemetry", "version" => "1.2.3"},
+              "logRecords" => records
+            }
+          ]
+        }
+      ]
+    }
+  end
+
+  defp current_trace_ids do
+    ctx = :otel_tracer.current_span_ctx()
+    if :otel_span.is_valid(ctx) do
+      {to_string(:otel_span.hex_trace_id(ctx)), to_string(:otel_span.hex_span_id(ctx))}
+    else
+      {nil, nil}
+    end
+  end
+
+  defp encode_attrs(map) do
+    Enum.map(map, fn
+      {k, v} when is_integer(v) -> %{"key" => k, "value" => %{"intValue" => Integer.to_string(v)}}
+      {k, v} when is_float(v) -> %{"key" => k, "value" => %{"doubleValue" => v}}
+      {k, v} -> %{"key" => k, "value" => %{"stringValue" => to_string(v)}}
+    end)
+  end
+
+  defp maybe_put(map, _k, nil), do: map
+  defp maybe_put(map, k, v), do: Map.put(map, k, v)
+
+  defp severity_for_status(s) when s >= 500, do: {"ERROR", 17}
+  defp severity_for_status(s) when s >= 400, do: {"WARN", 13}
+  defp severity_for_status(_), do: {"INFO", 9}
+
+  defp exception_module(:error, %{__struct__: mod}), do: inspect(mod)
+  defp exception_module(kind, _reason), do: Atom.to_string(kind)
+
+  defp live_view_name(%{view: mod}) when is_atom(mod), do: inspect(mod)
+  defp live_view_name(_), do: "unknown"
+end
+```
+
+```elixir lib/orders/application.ex
+defmodule Orders.Application do
+  @moduledoc false
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    OpentelemetryBandit.setup()
+    OpentelemetryPhoenix.setup(adapter: :bandit, liveview: true)
+
+    children = [
+      OrdersWeb.LogBrewTelemetry,
+      {Phoenix.PubSub, name: Orders.PubSub},
+      OrdersWeb.Endpoint
+    ]
+
+    Supervisor.start_link(children, strategy: :one_for_one, name: Orders.Supervisor)
+  end
+end
+
+defmodule OrdersWeb.Router do
+  use OrdersWeb, :router
+  use Plug.ErrorHandler
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  scope "/", OrdersWeb do
+    pipe_through :api
+    get "/healthz", HealthController, :index
+    get "/orders/:id", OrderController, :show
+    post "/orders", OrderController, :create
+  end
+
+  @impl Plug.ErrorHandler
+  def handle_errors(conn, %{kind: kind, reason: reason, stack: _stack}) do
+    route =
+      case Phoenix.Router.route_info(__MODULE__, conn.method, conn.request_path, conn.host) do
+        %{route: template} -> template
+        _ -> "unmatched"
+      end
+
+    OrdersWeb.LogBrewTelemetry.report_plug_error(conn, kind, reason, route)
+    send_resp(conn, conn.status, Jason.encode!(%{error: "request_failed"}))
+  end
+end
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线及通过 CLI 或 MCP 验证送达与脱敏</h2>
+
+将 `endpoint` 指向绑定在 `127.0.0.1` 的本地回环 HTTP 服务器 (`POST /v1/logs`) 以离线测试 `OrdersWeb.LogBrewTelemetry`。发送在查询参数 (`?token=tok_synth_secret`)、`Authorization`、`Cookie`、`x-api-key`、LiveView 事件参数 (`%{"password" => "pw_synth_secret"}`) 以及异常消息中带有合成密钥的测试请求，再调用 `OrdersWeb.LogBrewTelemetry.flush/0`。解压 gzip 请求体并断言 `POST /v1/logs` 收到包含 `http.route: "/orders/:id"`、`phoenix.liveview.event: "submit_order"`、关联的 32 位十六进制 `traceId` 与 16 位十六进制 `spanId`、不带 `exception.type` 的 `WARN` 级 `4xx` 响应、带 `exception.type` 的 `ERROR` 级 `5xx` 故障的有效 `resourceLogs`，且 `/healthz` 被跳过、序列化负载中零合成密钥泄露。服务端脱敏规则见 [安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 并启动 Phoenix 服务后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 确认配置并查询 Phoenix 遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-phoenix --since 15m --json
+logbrew read logs --service orders-phoenix --search "phoenix." --since 15m --json
+logbrew read issues --service orders-phoenix --since 15m --json
+```
+
+通过 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp) 将任意 AI 编程代理连接到托管的 LogBrew MCP 服务器 `https://logbrew.co/mcp`，即可按 `http.route` 或 `phoenix.liveview.view` 聚合 `phoenix.plug_error` 与 `phoenix.liveview` 的 5xx 问题，对比慢速 LiveView `handle_event` span 与控制器追踪，并核查 `4xx` 拒绝率。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Span 或日志显示 `/orders/ord_123` 而非 `/orders/:id` | 遥测记录了 `conn.request_path` 而非 Phoenix 路由模式。 | 从 `[:phoenix, :router_dispatch, :stop]` 读取 `meta.route`，并在 `handle_errors/2` 中调用 `Phoenix.Router.route_info/4`。 |
+| Mix 发布包丢弃追踪或启动崩溃 | 发布包启动顺序中 `opentelemetry` 先于 `opentelemetry_exporter` 启动。 | 在 `mix.exs` 的 `releases/0` 中设置 `applications: [opentelemetry_exporter: :permanent, opentelemetry: :temporary]`。 |
+| OTLP 导出返回 HTTP `401` 或 `415` | `opentelemetry_exporter` 默认使用了 `:grpc` 或漏传 `x-logbrew-key`。 | 设置 `otlp_protocol: :http_protobuf`、`otlp_endpoint: "https://api.logbrew.co"` 与 `otlp_headers: [{"x-logbrew-key", ingest_key}]`。 |
+| `400` 或 `404` 客户端响应生成了 LogBrew 问题 | 错误处理未检查状态码就为所有 Plug 异常附加了 `exception.type`。 | 添加 `exception.type` 和 `exception.message` 前检查 `Plug.Exception.status(reason) >= 500`，并将 `4xx` 记为 `WARN`。 |
+| 部署或收到 `SIGTERM` 时末尾日志或 `5xx` 问题丢失 | 定时刷出尚未清空 GenServer 队列，BEAM 虚拟机便已退出。 | 在 `init/1` 中启用 `Process.flag(:trap_exit, true)`，并在 `terminate/2` 中刷出剩余队列。 |
+
+相关指南：[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[RabbitMQ](/zh-Hans/guides/rabbitmq)、[Ruby on Rails](/zh-Hans/guides/rails)、[Socket.IO](/zh-Hans/guides/socketio)、[Fly.io](/zh-Hans/guides/fly-io)、[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、[安全采集](/zh-Hans/guides/safe-capture)、[直接原生信封](/zh-Hans/reference/native-envelope)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 以及 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+</section>
