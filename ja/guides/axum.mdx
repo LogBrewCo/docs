@@ -1,0 +1,430 @@
+---
+title: "Rust Axum のログ、トレース、エラー、ミドルウェア"
+sidebarTitle: "Rust Axum"
+description: "Rust Axum 0.8 に LogBrew を導入し、MatchedPath スパン、TowerRequestTelemetryLayer、CatchPanicLayer、4xx/5xx AppError 分類、秘匿、CLI と MCP による調査まで手順を解説します。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティ基盤であり、カード不要で余裕のある無料枠を備えています。
+
+Rust API サービスでは `axum`（`0.8.9`）、`tower-http`（`0.7.1`）、`tracing`（`0.1.45`）を用いて Tokio ワーカータスク上の非同期リクエストを処理します。生の `req.uri().path()` を記録するとユーザー ID や注文 ID でカーディナリティが急増し、`req.uri().query()`、`Authorization`、`Cookie`、`JsonRejection::body_text()`、生のリクエスト本文を記録すると認証情報や個人情報が漏えいします。また、ハンドラ内の panic は Issue を残さず接続を切断する恐れがあります。`axum` と `logbrew` クレート（`0.2.8`、`--features http,tracing,tower`）を組み合わせ、低カーディナリティの `MatchedPath` スパン、W3C `traceparent` 伝播、`CatchPanicLayer` による panic 記録、型付き `IntoResponse` エラー分類、安全なシャットダウン時のフラッシュを実装しましょう。
+
+| Axum シグナル | 推奨パターン | LogBrew 送信先 | 捕捉できる内容 |
+| --- | --- | --- | --- |
+| 一致ルートスパンとメトリクス | `MatchedPath` を読む `TowerRequestTelemetryLayer` を `Router::route_layer()` で接続 | `traces`、`metrics`、`issues` | 低カーディナリティのルートテンプレート（`/orders/{order_id}`）、W3C `traceparent`、応答時間、5xx の `tower.response` Issue |
+| 非同期ミドルウェアと tracing | `from_fn_with_state` で `with_telemetry_context_async` と `TraceLayer::new_for_http()` を使用 | `traces`、`logs` | `.await` を跨いで混線しない Tokio ポール単位のリクエストタグと `tracing` フィールド |
+| 型付き `AppError` と JSON 拒否 | `4xx` 警告と `5xx` Issue を分離する `IntoResponse` と `JsonRejection` 分類 | `logs`、`issues` | `body_text()` を含まない `JsonRejection` 種別名と、集約された `5xx` サーバー障害 |
+| ハンドラ panic 捕捉 | `CatchPanicLayer::custom` と `IssueEvent::from_panic_payload_with_mechanism` | `issues` | panic 本文を漏らさず `500` 応答と `tower.catch_panic` Issue として記録 |
+| オフライン検証 | `LogBrewClient::builder()`、`preview_json()`、`RecordingTransport::always_accept()` | ローカル `cargo test` | トークン、Cookie、クエリ文字列、生 JSON がバッチに含まれないことを証明 |
+
+- **`TowerRequestTelemetryLayer` は `Router::layer()` ではなく `Router::route_layer()` に接続してください。** Axum はルーティング時に `MatchedPath` を設定するため、`route_layer()` を使えば生の `/orders/ord_123` ではなく `/orders/{order_id}`（Axum 0.8 の波括弧構文）が記録されます。
+- **クエリ文字列、認証ヘッダー、生本文をテレメトリから除外してください。** `req.uri().query()`、`Authorization`、`Cookie`、`JsonRejection::body_text()`、生ペイロードは記録しないでください。`LogBrewTracingLayer` では `route_template`、`http_method`、`status_code`、`error_kind`、`rejection_kind` のみを許可リストに設定します。
+- **`4xx` 警告と `5xx` Issue を分離し、終了時にキューを排出してください。** `4xx` のクライアント拒否は `warn` に留め、`5xx` 障害と `CatchPanicLayer` の panic を Issue として記録し、`axum::serve(...).with_graceful_shutdown(...)` 終了後に `client.shutdown_owned()?` を呼び出します。
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+- `axum`（`0.8.9`）、`tower-http`（`0.7.1`）、`tracing`（`0.1.45`）、Tokio に加え、Rust `1.88` 以降（`logbrew` `0.2.8` が要求する edition `2024`）を用意します。
+- [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）でプロジェクトと `server` 取り込みキー（`lbw_ingest_...`）を作成します。`sdk` キーも SDK 送信に利用できますが、`read` キーは読み取り専用です。[プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds)を参照してください。
+- `LOGBREW_SERVER_API_KEY` はシークレットマネージャーまたは権限 `0600` のファイルに保管し、ソース管理へコミットしないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime rust --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+```
+
+`logbrew`（`--features http,tracing,tower`）、`axum`、`tower-http`、Tokio、`tracing` を追加します。
+
+```bash
+cargo add logbrew --features http,tracing,tower
+cargo add axum serde_json tracing tracing-subscriber
+cargo add serde --features derive
+cargo add tower-http --features trace,catch-panic
+cargo add tokio --features macros,rt-multi-thread,signal
+```
+
+`LogBrewClient::builder(...)` で `.api_key(...)` を省略すると、`build()` と `build_with_owned_transport(...)` のどちらも自動的に `LOGBREW_SERVER_API_KEY` を読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Axum ミドルウェア、型付きエラー、panic 捕捉を接続する</h2>
+
+`TowerRequestTelemetryLayer`、`CatchPanicLayer`、`TraceLayer`、非同期 `from_fn_with_state` ミドルウェアを `Router::route_layer()` 経由で接続し、すべてのスパン・ログ・メトリクス・Issue が一致ルートテンプレートと W3C `traceparent` コンテキストを共有するように構成します。
+
+<Steps>
+  <Step title="型付き AppError、安全なミドルウェア、Router を実装する">
+    `src/error.rs`、`src/middleware.rs`、`src/main.rs` を保存します。`AppError` は `4xx` のクライアント拒否を `warn` で記録し（`JsonRejection` をバリアントで分類し `.body_text()` は呼ばない）、`5xx` のサーバー障害のみ `tracing::error!` に昇格させて `LogBrewTracingLayer::with_error_issues()` で型付き Issue を生成します。`request_context_middleware` は `.await` を跨ぐ同期ガードを避け、`with_telemetry_context_async` で `next.run(req)` をラップします。`build_catch_panic_layer` は panic 本文を整形せず `IssueEvent::from_panic_payload_with_mechanism` で記録します。Axum ハンドラ配下の SQL クエリ計測や接続プールメトリクスについては、[Rust SQLx](/ja/guides/sqlx)、[Rust SeaORM](/ja/guides/sea-orm)、[Rust Diesel](/ja/guides/diesel) を参照してください。
+
+    <CodeGroup>
+    ```rust src/error.rs
+    use axum::{Json, extract::rejection::JsonRejection, http::StatusCode, response::{IntoResponse, Response}};
+    use serde_json::json;
+
+    #[derive(Debug)]
+    pub enum AppError {
+        InvalidJson(&'static str),
+        NotFound,
+        UpstreamFailed(&'static str),
+    }
+
+    pub fn classify_json_rejection(rejection: &JsonRejection) -> &'static str {
+        // Never log rejection.body_text() or Display output: both can echo raw request JSON.
+        match rejection {
+            JsonRejection::JsonDataError(_) => "json_data_error",
+            JsonRejection::JsonSyntaxError(_) => "json_syntax_error",
+            JsonRejection::MissingJsonContentType(_) => "missing_json_content_type",
+            JsonRejection::BytesRejection(_) => "bytes_rejection",
+            _ => "json_rejection",
+        }
+    }
+
+    impl From<JsonRejection> for AppError {
+        fn from(rejection: JsonRejection) -> Self {
+            Self::InvalidJson(classify_json_rejection(&rejection))
+        }
+    }
+
+    impl IntoResponse for AppError {
+        fn into_response(self) -> Response {
+            match self {
+                Self::InvalidJson(kind) => {
+                    tracing::warn!(error_kind = "invalid_json", rejection_kind = kind, status_code = 400_u16, "axum.request.rejected");
+                    (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_json", "kind": kind }))).into_response()
+                }
+                Self::NotFound => {
+                    tracing::warn!(error_kind = "not_found", status_code = 404_u16, "axum.request.not_found");
+                    (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
+                }
+                Self::UpstreamFailed(code) => {
+                    tracing::error!(error_kind = code, status_code = 502_u16, "axum.upstream.failed");
+                    (StatusCode::BAD_GATEWAY, Json(json!({ "error": "upstream_unavailable" }))).into_response()
+                }
+            }
+        }
+    }
+    ```
+
+    ```rust src/middleware.rs
+    use axum::body::Body;
+    use axum::extract::{MatchedPath, State};
+    use axum::http::{Request, StatusCode};
+    use axum::middleware::Next;
+    use axum::response::{IntoResponse, Response};
+    use logbrew::{IssueEvent, LogBrewClient, TelemetryContext, with_telemetry_context_async};
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+    use tower_http::catch_panic::CatchPanicLayer;
+    use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
+    use tower_http::trace::TraceLayer;
+
+    #[derive(Clone)]
+    pub struct AppState {
+        pub client: Arc<Mutex<LogBrewClient>>,
+    }
+
+    pub fn matched_route(req: &Request<Body>) -> String {
+        req.extensions()
+            .get::<MatchedPath>()
+            .map_or_else(|| "unmatched".to_owned(), |path| path.as_str().to_owned())
+    }
+
+    pub async fn request_context_middleware(
+        State(_state): State<AppState>,
+        req: Request<Body>,
+        next: Next,
+    ) -> Response {
+        // Read only matched route templates and method. Never read query strings,
+        // Authorization, Cookie headers, or request bodies into telemetry tags.
+        let ctx = TelemetryContext::new()
+            .with_tag("route_template", matched_route(&req))
+            .with_tag("http_method", req.method().as_str().to_owned());
+
+        match with_telemetry_context_async(ctx, next.run(req)) {
+            Ok(scoped) => scoped.await,
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "telemetry context error").into_response(),
+        }
+    }
+
+    pub fn build_trace_layer() -> TraceLayer<
+        SharedClassifier<ServerErrorsAsFailures>,
+        impl Fn(&Request<Body>) -> tracing::Span + Clone,
+    > {
+        TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+            let route = matched_route(req);
+            tracing::info_span!(
+                "http.request",
+                http_method = %req.method(),
+                route_template = %route,
+            )
+        })
+    }
+
+    pub fn build_catch_panic_layer(
+        client: Arc<Mutex<LogBrewClient>>,
+    ) -> CatchPanicLayer<impl FnMut(Box<dyn Any + Send + 'static>) -> Response + Clone> {
+        CatchPanicLayer::custom(move |payload: Box<dyn Any + Send + 'static>| {
+            let issue = IssueEvent::from_panic_payload_with_mechanism(
+                &*payload,
+                "tower.catch_panic",
+                false,
+            );
+            if let Ok(mut guard) = client.lock() {
+                let _ = guard.issue("evt_axum_panic", "2026-06-02T10:00:00Z", issue);
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        })
+    }
+    ```
+
+    ```rust src/main.rs
+    mod error;
+    mod middleware;
+
+    use axum::body::Body;
+    use axum::extract::rejection::JsonRejection;
+    use axum::extract::{Path, State};
+    use axum::http::{Request, StatusCode};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use error::AppError;
+    use logbrew::{
+        AutomaticDeliveryConfig, HttpTransport, HttpTransportConfig, LogBrewClient,
+        LogBrewTracingLayer, TelemetryContext, TelemetryDeployment, TelemetryNamedVersion,
+        TelemetryResource, TowerRequestIds, TowerRequestTelemetryLayer,
+    };
+    use middleware::{AppState, build_catch_panic_layer, build_trace_layer, matched_route};
+    use serde::{Deserialize, Serialize};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tracing_subscriber::prelude::*;
+
+    #[derive(Deserialize)]
+    struct CreateOrderInput {
+        sku: String,
+        qty: u32,
+    }
+
+    #[derive(Serialize)]
+    struct OrderResponse {
+        status: &'static str,
+        sku: String,
+        qty: u32,
+    }
+
+    async fn get_order(
+        State(_state): State<AppState>,
+        Path(order_id): Path<String>,
+    ) -> Result<Json<OrderResponse>, AppError> {
+        if order_id == "missing" {
+            return Err(AppError::NotFound);
+        }
+        Ok(Json(OrderResponse { status: "ok", sku: "sku_sample".to_owned(), qty: 1 }))
+    }
+
+    async fn create_order(
+        State(_state): State<AppState>,
+        Path(_order_id): Path<String>,
+        payload: Result<Json<CreateOrderInput>, JsonRejection>,
+    ) -> Result<(StatusCode, Json<OrderResponse>), AppError> {
+        let Json(input) = payload?;
+        if input.qty == 0 {
+            return Err(AppError::UpstreamFailed("inventory_check_failed"));
+        }
+        tracing::info!(status_code = 201_u16, "axum.order.created");
+        Ok((StatusCode::CREATED, Json(OrderResponse { status: "created", sku: input.sku, qty: input.qty })))
+    }
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let transport = HttpTransport::new(HttpTransportConfig::default())?;
+        let resource_context = TelemetryContext::new().with_resource(
+            TelemetryResource::new()
+                .with_service(TelemetryNamedVersion::new("orders-api").with_version("1.2.3"))
+                .with_framework(TelemetryNamedVersion::new("axum").with_version("0.8.9"))
+                .with_deployment(
+                    TelemetryDeployment::new()
+                        .with_environment("production")
+                        .with_release("orders-api@1.2.3"),
+                ),
+        );
+
+        let client = Arc::new(Mutex::new(
+            LogBrewClient::builder("orders-api", "1.2.3")
+                .context(resource_context.clone())
+                .build_with_owned_transport(transport, AutomaticDeliveryConfig::default())?,
+        ));
+
+        let tracing_layer = LogBrewTracingLayer::new(Arc::clone(&client), || "2026-06-02T10:00:00Z".to_owned())
+            .with_span_events()
+            .with_error_issues()
+            .with_allowed_fields(["route_template", "http_method", "status_code", "error_kind", "rejection_kind"])
+            .with_logger("orders-api");
+        tracing_subscriber::registry().with(tracing_layer).init();
+
+        let logbrew_layer = TowerRequestTelemetryLayer::new(
+            Arc::clone(&client),
+            |req: &Request<Body>| matched_route(req),
+            // Replace with random 32-hex trace_id and 16-hex span_id generators in production.
+            || TowerRequestIds::new("11111111111111111111111111111111", "b7ad6b7169203331"),
+            // Replace with an RFC 3339 UTC clock in production.
+            || "2026-06-02T10:00:00Z".to_owned(),
+        )
+        .with_context(resource_context)
+        .with_error_issues();
+
+        let state = AppState { client: Arc::clone(&client) };
+        let app = Router::new()
+            .route("/orders/{order_id}", get(get_order).post(create_order))
+            .with_state(state.clone())
+            .route_layer(from_fn_with_state(state, middleware::request_context_middleware))
+            .route_layer(build_trace_layer())
+            .route_layer(build_catch_panic_layer(Arc::clone(&client)))
+            .route_layer(logbrew_layer);
+
+        let listener = TcpListener::bind("127.0.0.1:8080").await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+            .await?;
+
+        client.lock().expect("logbrew client lock").shutdown_owned()?;
+        Ok(())
+    }
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="W3C traceparent を伝播し終了時に安全にフラッシュする">
+    本番環境では固定のタイムスタンプと ID クロージャを、RFC 3339 UTC 時刻とランダムな 32 桁・16 桁の 16 進 W3C ID 生成に置き換えてください。受信した `traceparent` ヘッダーはスパンとレスポンスヘッダーへ自動伝播され、`axum::serve(...).with_graceful_shutdown(...)` の後に `client.shutdown_owned()?` を呼ぶことで処理中リクエストと残存バッチを確実に排出できます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>PII を漏らさないことをオフラインで検証する</h2>
+
+本番トラフィックを流す前に、`cargo test` で `tower::ServiceExt::oneshot`、`preview_json()`、`RecordingTransport::always_accept()` を使って Axum ルーターを検証します。これにより、パス ID、クエリ内の秘密情報、`Authorization`、`Cookie` ヘッダーが LogBrew バッチに含まれないことを証明できます。
+
+<CodeGroup>
+```rust tests/axum_telemetry.rs
+use axum::{Router, body::Body, extract::MatchedPath, http::{Request, StatusCode}, routing::post};
+use logbrew::{LogBrewClient, RecordingTransport, TelemetryContext, TelemetryNamedVersion, TelemetryResource, TowerRequestIds, TowerRequestTelemetryLayer};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt as _;
+
+#[tokio::test]
+async fn axum_layer_keeps_matched_path_and_drops_secrets() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Arc::new(Mutex::new(
+        LogBrewClient::builder("orders-api", "1.2.3").api_key("lbw_ingest_test_key").build()?,
+    ));
+    let layer = TowerRequestTelemetryLayer::new(
+        Arc::clone(&client),
+        |req: &Request<Body>| req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned()),
+        || TowerRequestIds::new("11111111111111111111111111111111", "b7ad6b7169203331"),
+        || "2026-06-02T10:00:00Z".to_owned(),
+    )
+    .with_context(TelemetryContext::new().with_resource(
+        TelemetryResource::new()
+            .with_service(TelemetryNamedVersion::new("orders-api").with_version("1.2.3"))
+            .with_framework(TelemetryNamedVersion::new("axum").with_version("0.8.9")),
+    ))
+    .with_error_issues();
+
+    let app = Router::new().route("/orders/{order_id}", post(|| async { StatusCode::CREATED })).route_layer(layer);
+    let response = app.oneshot(
+        Request::builder().method("POST").uri("/orders/ord_123?token=secret_tok")
+            .header("authorization", "Bearer secret_bearer")
+            .header("cookie", "session=secret_cookie")
+            .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .body(Body::empty())?,
+    ).await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let mut guard = client.lock().expect("logbrew client lock");
+    let preview = guard.preview_json()?;
+    assert!(preview.contains("/orders/{order_id}") && preview.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+    assert!(!preview.contains("ord_123") && !preview.contains("secret_tok"));
+    assert!(!preview.contains("secret_bearer") && !preview.contains("secret_cookie"));
+
+    let mut transport = RecordingTransport::always_accept();
+    assert_eq!(guard.shutdown(&mut transport)?.accepted_events, 2);
+    Ok(())
+}
+```
+</CodeGroup>
+
+LogBrew は一般的なシークレットキーや Bearer トークンをサーバー側でも自動で秘匿します。[安全な収集](/ja/guides/safe-capture) と [構造化ログ](/ja/concepts/structured-logging) を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI、ライブテール、MCP で配信を確認する</h2>
+
+<Steps>
+  <Step title="logbrew doctor を実行する">
+    [LogBrew CLI](/ja/guides/cli)（`v0.1.102`）で API 接続、認証、プロジェクトアクセス、取り込み準備を確認します。
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **チェックポイント:** `logbrew doctor` で `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry`、`logs` がすべて成功になります。
+  </Step>
+
+  <Step title="Axum のトレース、ログ、メトリクス、Issue を読む">
+    ルート一致スパンの照会、`axum.` ログの取得、リクエスト応答時間メトリクスの確認、または [ライブテール](/ja/guides/live-tail) でのエラー監視を実行します。
+
+    ```bash
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read logs --service orders-api --search "axum." --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **チェックポイント:** `logbrew read traces` に生注文 ID なしの `POST /orders/{order_id}` スパンが表示され、`logbrew read logs` に `warn` の `axum.request.rejected` と `error` の `axum.upstream.failed` が返り、クエリ文字列・認証ヘッダー・生 JSON 本文は含まれません。
+  </Step>
+
+  <Step title="ホスト型 MCP で遅延、拒否、panic を調査する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` に接続すると、全 40 種の MCP ツール（読み取り 28、書き込み 9、破壊的操作 3）を利用できます。初期ツール（`projects_list`、`issues_list`、`issues_investigate`）は即時ロードされ、`logs_list`、`traces_list`、`metrics_list` は必要に応じて読み込まれます。
+
+    ```text
+    In my orders-api LogBrew project, group 5xx issues and tower.catch_panic incidents from the last 24 hours by route_template, compare p95 http.server.duration spikes against linked traces, and list the top axum.request.rejected rejection_kind counts. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープについては [MCP で AI エージェントを接続](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| スパンが `/orders/{order_id}` ではなく `/orders/ord_123` になる | `MatchedPath` が設定される前の `Router::layer()` に `TowerRequestTelemetryLayer` または `TraceLayer` を接続している。 | 両レイヤーを `Router::route_layer()` で接続し、Axum 0.8 の `{param}` 構文を使います。 |
+| クエリ文字列、`Authorization`、`Cookie`、生 JSON がログに出る | ミドルウェアが `req.uri().query()`、リクエストヘッダー、または `JsonRejection::body_text()` を記録している。 | `MatchedPath`、`req.method()`、ステータスコード、`JsonRejection` のバリアント名のみ記録し、`preview_json()` で検証します。 |
+| `400` や `404` 応答で LogBrew の Issue が大量発生する | `with_error_issues()` 有効時に `AppError::into_response` が `4xx` を `tracing::error!` で出力している。 | `4xx` のクライアント拒否には `tracing::warn!` を使い、`tracing::error!` は `5xx` サーバー障害のみに限定します。 |
+| 並行する Tokio リクエスト間でトレースやタグが混ざる | 同期的な `activate_telemetry_context` ガードを `.await` を跨いで保持している。 | `from_fn_with_state` 内で `next.run(req)` を `with_telemetry_context_async` でラップします。 |
+| ハンドラ panic で接続が切れ Issue が残らない | `CatchPanicLayer` が未設定か、`IssueEvent` を使わず panic 文字列を直接出力している。 | `Router::route_layer()` に `IssueEvent::from_panic_payload_with_mechanism` を使う `CatchPanicLayer::custom` を追加します。 |
+| デプロイや `SIGTERM` で末尾のスパン・ログ・Issue が欠落する | `LogBrewClient` のドロップだけではキュー排出前にワーカーが停止する。 | `axum::serve(...).with_graceful_shutdown(...)` に終了シグナルを渡し、`main()` 終了前に `client.shutdown_owned()?` を呼びます。 |
+
+関連ドキュメント: [Rust](/ja/guides/rust)、[Rust SQLx](/ja/guides/sqlx)、[Rust SeaORM](/ja/guides/sea-orm)、[Rust Diesel](/ja/guides/diesel)、[Go Gin](/ja/guides/gin)、[FastAPI](/ja/guides/fastapi)、[Hono](/ja/guides/hono)、[安全な収集](/ja/guides/safe-capture)、[構造化ログ](/ja/concepts/structured-logging)、[アラート](/ja/guides/alerting)、[ライブテール](/ja/guides/live-tail)、[OpenTelemetry (OTLP)](/ja/guides/opentelemetry)、[セットアップの検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+logbrew.co の関連ページ: [構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、[トレース ID 伝播ガイド](https://logbrew.co/en/guides/trace-id)、[LogBrew の料金](https://logbrew.co/en/pricing)。
+
+</section>
