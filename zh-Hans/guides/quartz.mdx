@@ -1,0 +1,471 @@
+---
+title: "Java Quartz 任务日志、错失触发与链路追踪"
+sidebarTitle: "Quartz"
+description: "使用 logbrew-sdk 0.1.19 观测 Java Quartz Scheduler 2.5 定时任务。配置 JobListener、TriggerListener 与 SchedulerListener，实现 W3C traceparent 传播、Logback MDC、错失触发与重试告警及安全关闭。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供无需绑卡的慷慨免费额度。
+
+Java [Quartz Scheduler](https://www.quartz-scheduler.org/) (`2.5.2`) 工作进程在独立的 `SimpleThreadPool` 中运行定时任务，脱离了当初调度任务的请求或服务。缺少监听器埋点时，工作日志会丢失原始 W3C `traceparent`，触发器错失（misfire）直到下游截止时间违约才会被察觉，立即重触发（`JobExecutionException#refireImmediately()`）会用瞬态重试淹没问题列表，而直接记录原始 `JobDataMap` 或 `org.quartz.core.JobRunShell` 异常会泄露凭据和客户 PII。将 Quartz 的 `JobListener`、`TriggerListener`、`SchedulerListener` 与 `co.logbrew:logbrew-sdk` (`0.1.19`) 及 `LogBrewLogbackAppender` 结合，可通过 `JobDataMap` 透传 W3C `traceparent`、填充 SLF4J `MDC`、上报 `quartz.job.duration_ms` 和 `quartz.trigger.lag_ms` 直方图、将错失触发和重试记为 `warning`、仅在最终失败时创建 1 条 `quartz.job` 问题，并在 `scheduler.shutdown(true)` 后平滑排空待发送批次。
+
+| Quartz 信号 | 推荐模式 | 上报目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 关联上下文传播 | `injectTrace(JobDataMap)` 仅写入 `logbrew.traceparent`，在 `jobToBeExecuted` 中读取 | 链路追踪、日志 | 将原始 W3C `traceId` 关联到工作线程 Span 和 SLF4J `MDC`，不复制任何密钥 |
+| 任务 Span 与直方图 | `TriggerListener.triggerFired` + `JobListener.jobWasExecuted` | 链路追踪、指标、日志 | 任务 Span、`quartz.job.duration_ms` (`jobRunTime`) 与 `quartz.trigger.lag_ms` (`fireTime - scheduledFireTime`) |
+| 错失触发与否决 | `TriggerListener.triggerMisfired`、`triggerComplete` 与 `JobListener.jobExecutionVetoed` | 日志、指标 | 针对错过触发、触发器错误状态与被否决执行的 `warning` 日志和 `quartz.trigger.misfires` 计数器 |
+| 重试与最终问题分离 | 在 `jobWasExecuted` 中判断 `jobException.refireImmediately()` | 日志、问题 | 立即重试仅记 `warning` 且 0 问题；最终失败记 `error` 并生成 1 条聚合 `quartz.job` 问题 |
+| 调度器故障 | 搭配 `sanitizeText(...)` 的 `SchedulerListener.schedulerError` | 日志、问题 | 针对 `JobStore` 或集群故障的脱敏 `quartz.scheduler.error` 日志与聚合 `quartz.scheduler` 问题 |
+| Logback JSON 与关闭 | 仅绑定应用包的 `LogBrewLogbackAppender` + 先 `scheduler.shutdown(true)` 再 `client.shutdown()` | 日志、链路追踪、指标、问题 | 无 `JobRunShell` 异常泄露的结构化 `mdc.quartzJob` 日志，退出前排空队列 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+准备 Java 17 及以上、Maven 3.9+、`org.quartz-scheduler:quartz` (`2.5.2`)、`ch.qos.logback:logback-classic` (`1.5.18`) 和 `co.logbrew:logbrew-sdk` (`0.1.19`)。使用 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目和 `server` 接入密钥。密钥权限范围请参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。将 `LOGBREW_SERVER_API_KEY` 存入密钥管理器或仅限属主读取的 `0600` 文件，切勿提交到代码库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-scheduler \
+  --kind server \
+  --runtime java \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-scheduler.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-scheduler.server")"
+export LOGBREW_ENV="production"
+```
+
+向 `LogBrewClient.createAutomatic(...)` 传入 `null` 或空字符串作为密钥时，客户端会自动读取环境变量 `LOGBREW_SERVER_API_KEY` 并去除首尾空白和换行符。
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 Quartz 监听器、Logback MDC 与优雅关闭</h2>
+
+保存 `pom.xml`、`src/main/resources/logback.xml`、`src/main/java/com/example/scheduler/LogBrewQuartzRuntime.java`、`src/main/java/com/example/scheduler/LogBrewQuartzListeners.java` 和 `src/main/java/com/example/scheduler/InvoiceSyncJob.java`。
+
+- **限定包范围的 Logback 追加器：** `logback.xml` 为标准输出启用 Logback 内置 `JsonEncoder`，而 `LogBrewQuartzRuntime` 仅将 `LogBrewLogbackAppender` 附加到你的应用包日志记录器（`com.example.scheduler`），而非 `ROOT`。这样 `Job.execute(...)` 中的业务日志会自动携带 `mdc.traceId`、`mdc.spanId`、`mdc.quartzJob`、`mdc.quartzTrigger` 和 `mdc.refireCount`，同时 Quartz 内部的 `org.quartz.core.JobRunShell` 不会把原始异常消息泄露到 LogBrew。
+- **触发延迟、错失触发与完成状态：** `triggerFired` 计算调度延迟（`fireTime - scheduledFireTime`）并存入 `JobExecutionContext`。`triggerMisfired` 在不读取 `JobDataMap` 的情况下以 `warning` 级别记录 `quartz.trigger.misfired` 并递增 `quartz.trigger.misfires`。当 Quartz 将触发器置为 `SET_TRIGGER_ERROR` 或 `SET_ALL_JOB_TRIGGERS_ERROR` 时，`triggerComplete` 会输出 `warning` 日志。
+- **任务生命周期与低基数指标：** `jobToBeExecuted` 仅从 `getMergedJobDataMap()` 读取 `logbrew.traceparent`，激活 `LogBrewTrace` 并设置 SLF4J `MDC`。`jobExecutionVetoed` 以 `warning` 级别记录 `quartz.job.vetoed` 并清理线程状态。`jobWasExecuted` 始终在 `finally` 中关闭 `LogBrewTrace.Scope` 并移除 Quartz `MDC` 键，防止工作线程将上下文串流到后续任务，随后上报一条 Span 以及带 `jobGroup`、`jobName`、`status`、`retryBucket` 标签的 `quartz.job.duration_ms` 和 `quartz.trigger.lag_ms` 直方图（绝不包含 `fireInstanceId`）。
+- **重试告警与单一最终问题：** 当任务瞬态失败并将 `refireImmediately()` 设为 `true` 时，`jobWasExecuted` 仅输出 `warning` 日志 `quartz.job.refire_scheduled` 且不创建问题。重试耗尽后（`refireImmediately()` 为 `false`），记录 `error` 日志 `quartz.job.failed` 并通过 `IssueAttributes.fromThrowable(root, "quartz.job", false)` 入队 1 条聚合问题。`IssueAttributes.fromThrowable(...)` 默认省略原始异常消息和堆栈文本，防止敏感信息离开 JVM。
+- **调度器错误与优雅排空：** `schedulerError` 先用 `sanitizeText(...)` 清洗 `msg`（剥离 `Authorization`、`Bearer`、`api_key`、`password`、JDBC 密码和邮箱），再记录 `quartz.scheduler.error` 与 1 条 `quartz.scheduler` 问题。关闭时，`LogBrewQuartzRuntime.close()` 先执行 `scheduler.shutdown(true)` 等待运行中的任务完成 `jobWasExecuted`，再分离 `LogBrewLogbackAppender` 并调用 `client.shutdown()`，在进程退出前发完最后一个 HTTP 批次。
+
+<CodeGroup>
+
+```xml pom.xml
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>billing-scheduler</artifactId>
+  <version>1.4.0</version>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency><groupId>org.quartz-scheduler</groupId><artifactId>quartz</artifactId><version>2.5.2</version></dependency>
+    <dependency><groupId>co.logbrew</groupId><artifactId>logbrew-sdk</artifactId><version>0.1.19</version></dependency>
+    <dependency><groupId>ch.qos.logback</groupId><artifactId>logback-classic</artifactId><version>1.5.18</version></dependency>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.12.2</version><scope>test</scope></dependency>
+  </dependencies>
+</project>
+```
+
+```xml src/main/resources/logback.xml
+<configuration>
+  <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder class="ch.qos.logback.classic.encoder.JsonEncoder">
+      <withFormattedMessage>true</withFormattedMessage>
+      <withMDC>true</withMDC>
+      <withArguments>false</withArguments>
+    </encoder>
+  </appender>
+  <root level="INFO"><appender-ref ref="STDOUT" /></root>
+</configuration>
+```
+
+```java src/main/java/com/example/scheduler/LogBrewQuartzRuntime.java
+package com.example.scheduler;
+
+import ch.qos.logback.classic.LoggerContext;
+import co.logbrew.sdk.*;
+import java.net.URI;
+import java.util.Map;
+import org.quartz.*;
+import org.quartz.impl.StdSchedulerFactory;
+import org.slf4j.LoggerFactory;
+
+public final class LogBrewQuartzRuntime implements AutoCloseable {
+    private final LogBrewClient client;
+    private final LogBrewLogbackAppender appender;
+    private final Scheduler scheduler;
+    private final String loggerPrefix;
+
+    public LogBrewQuartzRuntime(
+        String serviceName, String serviceVersion, String environment,
+        String eventsEndpoint, String loggerPrefix, Scheduler scheduler
+    ) throws SchedulerException {
+        this.loggerPrefix = loggerPrefix;
+        TelemetryContext ctx = TelemetryContext.builder()
+            .resource(TelemetryResource.builder()
+                .service(serviceName, serviceVersion)
+                .framework("quartz", "2.5.2")
+                .deployment(environment, serviceName + "@" + serviceVersion)
+                .build())
+            .build();
+        this.client = LogBrewClient.createAutomatic(
+            null, serviceName, serviceVersion,
+            HttpTransport.builder().endpoint(URI.create(eventsEndpoint)).build(),
+            LogBrewClientOptions.builder().context(ctx).build()
+        );
+        LoggerContext lc = (LoggerContext) LoggerFactory.getILoggerFactory();
+        this.appender = new LogBrewLogbackAppender(this.client);
+        this.appender.setContext(lc);
+        this.appender.setName("LOGBREW_QUARTZ");
+        this.appender.setEventIdPrefix("quartz_logback");
+        this.appender.setMetadata(Map.of("source", "quartz-logback"));
+        this.appender.start();
+        lc.getLogger(loggerPrefix).addAppender(this.appender);
+
+        this.scheduler = scheduler != null ? scheduler : StdSchedulerFactory.getDefaultScheduler();
+        LogBrewQuartzListeners listeners = new LogBrewQuartzListeners(this.client);
+        this.scheduler.getListenerManager().addJobListener(listeners);
+        this.scheduler.getListenerManager().addTriggerListener(listeners);
+        this.scheduler.getListenerManager().addSchedulerListener(listeners);
+    }
+
+    public LogBrewClient client() { return this.client; }
+    public Scheduler scheduler() { return this.scheduler; }
+
+    @Override
+    public void close() throws SchedulerException {
+        try {
+            if (!this.scheduler.isShutdown()) {
+                // Wait for executing jobs to finish so jobWasExecuted flushes telemetry.
+                this.scheduler.shutdown(true);
+            }
+        } finally {
+            LoggerContext lc = (LoggerContext) LoggerFactory.getILoggerFactory();
+            lc.getLogger(this.loggerPrefix).detachAppender(this.appender);
+            this.appender.stop();
+            this.client.shutdown();
+        }
+    }
+}
+```
+
+```java src/main/java/com/example/scheduler/LogBrewQuartzListeners.java
+package com.example.scheduler;
+
+import co.logbrew.sdk.*;
+import java.time.Instant;
+import java.util.*;
+import java.util.regex.Pattern;
+import org.quartz.*;
+import org.quartz.listeners.SchedulerListenerSupport;
+import org.slf4j.MDC;
+
+public final class LogBrewQuartzListeners extends SchedulerListenerSupport
+    implements JobListener, TriggerListener {
+
+    public static final String TRACEPARENT_KEY = "logbrew.traceparent";
+    private static final String STATE_KEY = "logbrew.quartz.state", LAG_KEY = "logbrew.quartz.lag_ms";
+    private static final String SOURCE = "quartz.job";
+    private static final Pattern SECRET_PATTERN = Pattern.compile(
+        "(authorization|api[_-]?key|bearer|cookie|password|secret|session|token|jdbc:[^\\s]+password)\\s*[:=\\s].*",
+        Pattern.CASE_INSENSITIVE);
+    private static final Pattern EMAIL_PATTERN = Pattern.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
+
+    private final LogBrewClient client;
+
+    public LogBrewQuartzListeners(LogBrewClient client) {
+        this.client = Objects.requireNonNull(client, "client");
+    }
+
+    public static void injectTrace(JobDataMap dataMap) {
+        if (dataMap == null) { return; }
+        LogBrewTraceContext trace = LogBrewTrace.current()
+            .map(parent -> LogBrewTraceContext.fromTraceparent(parent.traceparent()))
+            .orElseGet(LogBrewTraceContext::generate);
+        // Store only W3C traceparent; never copy headers, cookies, or secrets into JobDataMap.
+        dataMap.put(TRACEPARENT_KEY, trace.traceparent());
+    }
+
+    @Override
+    public String getName() { return "logbrew-quartz-listener"; }
+
+    @Override
+    public void triggerFired(Trigger trigger, JobExecutionContext context) {
+        Date scheduled = context.getScheduledFireTime(), actual = context.getFireTime();
+        double lagMs = (scheduled != null && actual != null)
+            ? Math.max(0.0, (double) (actual.getTime() - scheduled.getTime())) : 0.0;
+        context.put(LAG_KEY, lagMs);
+    }
+
+    @Override
+    public boolean vetoJobExecution(Trigger trigger, JobExecutionContext context) { return false; }
+
+    @Override
+    public void triggerMisfired(Trigger trigger) {
+        TriggerKey tk = trigger.getKey();
+        JobKey jk = trigger.getJobKey();
+        String now = Instant.now().toString(), id = uid();
+        Map<String, Object> meta = new LinkedHashMap<>(Map.of(
+            "source", "quartz.trigger", "triggerGroup", tk.getGroup(), "triggerName", tk.getName(),
+            "jobGroup", jk.getGroup(), "jobName", jk.getName(), "misfireInstruction", trigger.getMisfireInstruction()));
+        if (trigger.getNextFireTime() != null) {
+            meta.put("scheduledFireTime", trigger.getNextFireTime().toInstant().toString());
+        }
+        client.log("qz_misfire_log_" + id, now, LogAttributes
+            .create("quartz.trigger.misfired", "warning").logger("quartz.trigger").metadata(meta));
+        client.metric("qz_misfire_cnt_" + id, now, MetricAttributes
+            .create("quartz.trigger.misfires", "counter", 1.0, "count", "delta")
+            .description("Count of misfired Quartz triggers.")
+            .metadata(Map.of("source", "quartz.trigger", "triggerGroup", tk.getGroup(),
+                "jobGroup", jk.getGroup(), "jobName", jk.getName())));
+    }
+
+    @Override
+    public void triggerComplete(
+        Trigger trigger, JobExecutionContext context, Trigger.CompletedExecutionInstruction instruction
+    ) {
+        if (instruction == Trigger.CompletedExecutionInstruction.SET_TRIGGER_ERROR
+            || instruction == Trigger.CompletedExecutionInstruction.SET_ALL_JOB_TRIGGERS_ERROR) {
+            TriggerKey tk = trigger.getKey();
+            JobKey jk = context.getJobDetail().getKey();
+            LogBrewTraceContext trace = resolveTrace(context.getMergedJobDataMap());
+            client.log("qz_trig_err_" + uid(), Instant.now().toString(), LogAttributes
+                .create("quartz.trigger.error_state", "warning").logger("quartz.trigger")
+                .metadata(LogBrewTrace.metadataWithTrace(trace, Map.of(
+                    "source", "quartz.trigger", "triggerGroup", tk.getGroup(), "triggerName", tk.getName(),
+                    "jobGroup", jk.getGroup(), "jobName", jk.getName(), "instruction", instruction.name())))
+                .context(trace.telemetryContext()));
+        }
+    }
+
+    @Override
+    public void jobToBeExecuted(JobExecutionContext context) {
+        // Read only logbrew.traceparent; never dump or serialize raw JobDataMap entries.
+        LogBrewTraceContext trace = resolveTrace(context.getMergedJobDataMap());
+        JobKey jk = context.getJobDetail().getKey();
+        TriggerKey tk = context.getTrigger().getKey();
+        LogBrewTrace.Scope scope = LogBrewTrace.activate(trace);
+        MDC.put("traceId", trace.traceId());
+        MDC.put("spanId", trace.spanId());
+        MDC.put("quartzJob", jk.getGroup() + "." + jk.getName());
+        MDC.put("quartzTrigger", tk.getGroup() + "." + tk.getName());
+        MDC.put("refireCount", Integer.toString(context.getRefireCount()));
+        context.put(STATE_KEY, new JobState(trace, scope, System.nanoTime()));
+    }
+
+    @Override
+    public void jobExecutionVetoed(JobExecutionContext context) {
+        JobKey jk = context.getJobDetail().getKey();
+        TriggerKey tk = context.getTrigger().getKey();
+        LogBrewTraceContext trace = resolveTrace(context.getMergedJobDataMap());
+        client.log("qz_veto_" + uid(), Instant.now().toString(), LogAttributes
+            .create("quartz.job.vetoed", "warning").logger("quartz.job")
+            .metadata(LogBrewTrace.metadataWithTrace(trace, Map.of(
+                "source", SOURCE, "jobGroup", jk.getGroup(), "jobName", jk.getName(),
+                "triggerGroup", tk.getGroup(), "triggerName", tk.getName())))
+            .context(trace.telemetryContext()));
+        clearState(context);
+    }
+
+    @Override
+    public void jobWasExecuted(JobExecutionContext context, JobExecutionException jobException) {
+        JobState state = context.get(STATE_KEY) instanceof JobState s ? s : null;
+        LogBrewTraceContext trace = state != null ? state.trace() : resolveTrace(context.getMergedJobDataMap());
+        try {
+            long runTimeMs = context.getJobRunTime();
+            double durationMs = runTimeMs >= 0 ? (double) runTimeMs
+                : (state != null ? Math.max(0.0, (System.nanoTime() - state.startNanos()) / 1_000_000.0) : 0.0);
+            double lagMs = context.get(LAG_KEY) instanceof Double d ? d : 0.0;
+            JobKey jk = context.getJobDetail().getKey();
+            TriggerKey tk = context.getTrigger().getKey();
+            int refireCount = context.getRefireCount();
+            boolean failed = jobException != null, willRefire = failed && jobException.refireImmediately();
+            String status = failed ? "error" : "ok", now = Instant.now().toString(), id = uid();
+            TelemetryContext telemetryCtx = trace.telemetryContext();
+
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("source", SOURCE);
+            meta.put("framework", "quartz");
+            meta.put("jobGroup", jk.getGroup());
+            meta.put("jobName", jk.getName());
+            meta.put("triggerGroup", tk.getGroup());
+            meta.put("triggerName", tk.getName());
+            meta.put("refireCount", refireCount);
+            meta.put("status", status);
+            meta.put("durationMs", Math.round(durationMs * 100.0) / 100.0);
+            meta.put("scheduleLagMs", Math.round(lagMs * 100.0) / 100.0);
+            Map<String, Object> traceMeta = LogBrewTrace.metadataWithTrace(trace, meta);
+
+            SpanAttributes span = SpanAttributes
+                .create(jk.getGroup() + "." + jk.getName(), trace.traceId(), trace.spanId(), status)
+                .durationMs(durationMs).metadata(traceMeta).context(telemetryCtx);
+            if (trace.parentSpanId() != null) { span.parentSpanId(trace.parentSpanId()); }
+            client.span("qz_span_" + id, now, span);
+
+            Map<String, Object> labels = Map.of("source", SOURCE, "jobGroup", jk.getGroup(),
+                "jobName", jk.getName(), "status", status, "retryBucket", retryBucket(refireCount));
+            client.metric("qz_dur_" + id, now, MetricAttributes
+                .create("quartz.job.duration_ms", "histogram", durationMs, "ms", "delta")
+                .description("Execution duration of one Quartz job attempt.")
+                .metadata(labels).context(telemetryCtx));
+            client.metric("qz_lag_" + id, now, MetricAttributes
+                .create("quartz.trigger.lag_ms", "histogram", lagMs, "ms", "delta")
+                .description("Delay between scheduledFireTime and actual fireTime.")
+                .metadata(labels).context(telemetryCtx));
+
+            if (!failed) {
+                client.log("qz_ok_" + id, now, LogAttributes.create("quartz.job.completed", "info")
+                    .logger("quartz.job").metadata(traceMeta).context(telemetryCtx));
+                return;
+            }
+            Throwable root = jobException.getCause() != null ? jobException.getCause() : jobException;
+            Map<String, Object> errMeta = new LinkedHashMap<>(traceMeta);
+            errMeta.put("errorType", root.getClass().getName());
+            errMeta.put("refireImmediately", willRefire);
+
+            if (willRefire) {
+                // Transient refire: log warning only and open 0 issues.
+                client.log("qz_refire_" + id, now, LogAttributes.create("quartz.job.refire_scheduled", "warning")
+                    .logger("quartz.job").metadata(errMeta).context(telemetryCtx));
+            } else {
+                // Terminal failure: log error and record 1 grouped quartz.job issue.
+                client.log("qz_fail_log_" + id, now, LogAttributes.create("quartz.job.failed", "error")
+                    .logger("quartz.job").metadata(errMeta).context(telemetryCtx));
+                // IssueAttributes.fromThrowable omits raw exception messages and stack text by default.
+                client.issue("qz_fail_iss_" + id, now, IssueAttributes.fromThrowable(root, SOURCE, false)
+                    .metadata(errMeta).context(telemetryCtx));
+            }
+        } finally {
+            clearState(context);
+        }
+    }
+
+    @Override
+    public void schedulerError(String msg, SchedulerException cause) {
+        String now = Instant.now().toString(), id = uid();
+        Throwable err = cause != null ? cause : new SchedulerException("quartz scheduler error");
+        Map<String, Object> meta = Map.of("source", "quartz.scheduler", "framework", "quartz",
+            "errorType", err.getClass().getName(), "reason", sanitizeText(msg));
+        client.log("qz_sched_log_" + id, now, LogAttributes.create("quartz.scheduler.error", "error")
+            .logger("quartz.scheduler").metadata(meta));
+        client.issue("qz_sched_iss_" + id, now, IssueAttributes.fromThrowable(err, "quartz.scheduler", false)
+            .metadata(meta));
+    }
+
+    public static String sanitizeText(String raw) {
+        if (raw == null || raw.isBlank()) { return ""; }
+        String line = raw.split("\\R", 2)[0].trim();
+        if (SECRET_PATTERN.matcher(line).find()) { return "[redacted]"; }
+        String scrubbed = EMAIL_PATTERN.matcher(line).replaceAll("[redacted-email]");
+        return scrubbed.length() > 200 ? scrubbed.substring(0, 200) : scrubbed;
+    }
+
+    private static LogBrewTraceContext resolveTrace(JobDataMap dataMap) {
+        if (dataMap != null && dataMap.get(TRACEPARENT_KEY) instanceof String tp && !tp.isBlank()) {
+            try { return LogBrewTraceContext.fromTraceparent(tp); } catch (RuntimeException ignored) {}
+        }
+        return LogBrewTraceContext.generate();
+    }
+
+    private static void clearState(JobExecutionContext context) {
+        if (context.get(STATE_KEY) instanceof JobState state && state.scope() != null) { state.scope().close(); }
+        MDC.remove("traceId");
+        MDC.remove("spanId");
+        MDC.remove("quartzJob");
+        MDC.remove("quartzTrigger");
+        MDC.remove("refireCount");
+    }
+
+    private static String retryBucket(int refireCount) {
+        return refireCount <= 0 ? "0" : (refireCount <= 2 ? "1-2" : "3+");
+    }
+
+    private static String uid() { return UUID.randomUUID().toString().replace("-", ""); }
+
+    private record JobState(LogBrewTraceContext trace, LogBrewTrace.Scope scope, long startNanos) {}
+}
+```
+
+```java src/main/java/com/example/scheduler/InvoiceSyncJob.java
+package com.example.scheduler;
+
+import co.logbrew.sdk.LogBrewTrace;
+import org.quartz.*;
+import org.slf4j.*;
+
+public final class InvoiceSyncJob implements Job {
+    private static final Logger log = LoggerFactory.getLogger(InvoiceSyncJob.class);
+    private static final int MAX_REFIRES = 1;
+
+    @Override
+    public void execute(JobExecutionContext context) throws JobExecutionException {
+        JobDataMap data = context.getMergedJobDataMap();
+        String mode = data.getString("mode"), invoiceRef = data.getString("invoiceRef");
+        // Bind only an opaque user or tenant ID; never log secrets from JobDataMap.
+        LogBrewTrace.setUser("tenant_opaque_42");
+        log.atInfo().addKeyValue("invoiceRef", invoiceRef).log("invoice.sync.started");
+
+        if ("flaky".equals(mode) && context.getRefireCount() < MAX_REFIRES) {
+            throw new JobExecutionException(new IllegalStateException("upstream 503"), true);
+        }
+        if ("terminal".equals(mode)) {
+            boolean shouldRefire = context.getRefireCount() < MAX_REFIRES;
+            throw new JobExecutionException(new IllegalStateException("payment gateway timeout"), shouldRefire);
+        }
+        log.atInfo().addKeyValue("invoiceRef", invoiceRef).log("invoice.sync.completed");
+    }
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>通过离线测试、CLI 或 MCP 验证上报与脱敏</h2>
+
+在 JUnit 5 中将本地 `com.sun.net.httpserver.HttpServer` 绑定到 `127.0.0.1:0`，并把 `http://127.0.0.1:<port>/v1/events` 传给 `eventsEndpoint`，即可在零外发遥测的前提下离线测试 `LogBrewQuartzRuntime` 与 `LogBrewQuartzListeners`。在活跃的 `LogBrewTrace` 作用域内调度 4 个任务，并在 `JobDataMap` 与异常消息中注入合成密钥：1 个带过去 `startAt` 延迟的成功任务、1 个首次设置 `refireImmediately()` 并在第 2 次成功的抖动任务、1 个耗尽重试的最终失败任务，以及 1 个被否决任务；再使用合成 JDBC 密码调用 `triggerMisfired` 与 `schedulerError`。关闭 `LogBrewQuartzRuntime` 会依次执行 `scheduler.shutdown(true)` 和 `client.shutdown()`。断言本地回环接收端收到原始 `traceId`、`mdc.quartzJob`、`quartz.job.duration_ms`、`quartz.trigger.lag_ms`、`quartz.trigger.misfired`、`quartz.trigger.misfires`、`quartz.job.vetoed`、`quartz.job.refire_scheduled`、`quartz.job.failed`、`quartz.scheduler.error`、恰好 1 条 `quartz.job` 问题，且 0 条合成密钥或邮箱泄露。服务端脱敏规则见 [安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 启动 Quartz 工作进程后，用 [LogBrew CLI](/zh-Hans/guides/cli) 检查配置并查询 Quartz 遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-scheduler --since 15m --json
+logbrew read logs --service billing-scheduler --search "quartz." --since 15m --json
+logbrew read metrics --name quartz.job.duration_ms --since 15m --json
+logbrew read metrics --name quartz.trigger.lag_ms --since 15m --json
+logbrew read issues --service billing-scheduler --since 15m --json
+```
+
+按 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp) 将任意编程智能体连接到托管在 `https://logbrew.co/mcp` 的 LogBrew MCP 服务器，即可将 `quartz.trigger.misfired` 激增、`quartz.trigger.lag_ms` 尖峰与最终 `quartz.job` 问题关联回原始调度链路。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 每次立即重试都会创建一条新的 LogBrew 问题 | `jobWasExecuted` 在 `jobException != null` 时无条件调用 `client.issue(...)`，忽略了 `refireImmediately()`。 | 按 `jobException.refireImmediately()` 分支处理：重试阶段只发 `warning` 级别 `quartz.job.refire_scheduled`，仅在 `refireImmediately()` 为 `false` 时打开 1 条 `quartz.job` 问题。 |
+| 已使用 `IssueAttributes.fromThrowable`，但异常密钥仍出现在 LogBrew 日志中 | `LogBrewLogbackAppender` 被绑定到了 `ROOT`，转发了 `org.quartz.core.JobRunShell` 的异常日志。 | 仅将 `LogBrewLogbackAppender` 附加到应用包日志记录器（`com.example.scheduler`），并保持 `setIncludeThrowableStackTrace(false)`。 |
+| 工作线程日志或 Span 显示上一个任务的 `traceId` 或 `quartzJob` | Quartz 会复用 `SimpleThreadPool` 线程，在被否决或抛异常后未清理 `MDC` 或 `LogBrewTrace.Scope`。 | 在 `jobWasExecuted` 的 `finally` 块和 `jobExecutionVetoed` 中关闭 `LogBrewTrace.Scope` 并移除所有 Quartz `MDC` 键。 |
+| `quartz.trigger.lag_ms` 持续攀升且 `quartz.trigger.misfires` 反复触发 | 线程池耗尽或耗时任务超过 `org.quartz.jobStore.misfireThreshold`（默认 60 秒）。 | 调高 `org.quartz.threadPool.threadCount`，将慢任务拆分到独立调度器实例，并为每个触发器设置明确的错失触发策略。 |
+| 遥测中出现原始 `JobDataMap` 令牌或 JDBC 密码 | 代码把 `getMergedJobDataMap()` 序列化进日志元数据，或直接记录原始 `schedulerError` 消息。 | 仅从 `JobDataMap` 读取 `logbrew.traceparent`，并用 `sanitizeText(...)` 清洗 `schedulerError` 文本。 |
+| 发布或收到 SIGTERM 时丢失最后一批任务 Span 或失败问题 | JVM 调用了 `scheduler.shutdown(false)`，或在 `LogBrewClient` 排空自动队列前退出。 | 先调用 `scheduler.shutdown(true)` 让运行中任务完成 `jobWasExecuted`，再分离 `LogBrewLogbackAppender` 并调用 `client.shutdown()`。 |
+
+相关指南：[Java](/zh-Hans/guides/java)、[Spring Boot](/zh-Hans/guides/spring-boot)、[Quarkus](/zh-Hans/guides/quarkus)、[Micronaut](/zh-Hans/guides/micronaut)、[Logback](/zh-Hans/guides/logback)、[Hangfire](/zh-Hans/guides/hangfire)、[Kotlin](/zh-Hans/guides/kotlin)、[Kotlin Ktor](/zh-Hans/guides/ktor)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[安全采集](/zh-Hans/guides/safe-capture)、[实时日志流](/zh-Hans/guides/live-tail)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 以及 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+</section>
