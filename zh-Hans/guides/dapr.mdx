@@ -1,0 +1,753 @@
+---
+title: "Dapr 日志、链路追踪、指标与错误监控"
+sidebarTitle: "Dapr"
+description: "使用 logbrew-sdk 和 OTLP/HTTP 观测 Dapr 1.19 服务调用、Pub/Sub CloudEvents、WorkflowRuntime 和 Actor，支持 W3C traceparent 传递、低基数指标与脱敏问题捕获。"
+---
+
+<section>
+
+LogBrew 是面向开发者与编程代理的可观测性平台，提供慷慨的免费额度，无需信用卡。
+
+[Dapr](https://docs.dapr.io/) 应用在 [Kubernetes](/zh-Hans/guides/kubernetes) 和 [Azure Container Apps](/zh-Hans/guides/azure-container-apps) 上将服务与 Dapr 边车（`daprd`）配对，用于服务调用、发布订阅消息、持久化工作流和虚拟 Actor。若未显式接入观测，Dapr 边车 Span 会与 Python 应用日志脱节，`DaprClient.invoke_method()` 调用会丢失入站 W3C `traceparent` 请求头，发布订阅 CloudEvents 处理器会对格式错误的负载无限重试或因临时 `RETRY` 响应产生大量告警问题，工作流和 Actor 标识符会导致指标基数暴涨，且 `dapr-api-token` 请求头、`Bearer` 凭据或消息代理 URL 等机密信息会泄漏到异常消息中。将 Dapr `Configuration` 的 OTLP/HTTP 链路导出与设置 `breadcrumbs=False` 的 `DaprObservability`、`observe_invoke`、`observe_pubsub`、`observe_activity`、`observe_actor_method` 及 `logbrew-sdk`（`0.1.38`）结合使用，可在同一 `traceId` 下关联边车与 Python Span，输出低基数的 `dapr.invoke.duration_ms`、`dapr.pubsub.duration_ms`、`dapr.pubsub.outcomes`、`dapr.activity.duration_ms` 和 `dapr.actor.duration_ms` 直方图，以 `0` 个问题记录预期的 `DROP` 和 `RETRY` 警告，并将未处理的致命崩溃捕获为 `1` 条脱敏问题。
+
+| Dapr 信号 | 推荐模式 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 边车与服务调用链路 | 通过 `spec.tracing.otel`（`protocol: "http"`）导出 `daprd` 链路，并在 `DaprClient.invoke_method()` 中传递 `obs.outgoing_metadata()` | 链路追踪、日志 | 跨边车节点与下游 `app_id` 调用的端到端 W3C `traceparent` 关联 |
+| 发布订阅 CloudEvents 与投递结果 | 在 `observe_pubsub` 中从 CloudEvents 或 HTTP 请求头提取 `traceparent`；遇到预期错误返回 `DROP` 或 `RETRY` | 日志、链路追踪、指标 | 将格式错误的 `DROP` 和临时 `RETRY` 警告（`0` 个问题）与消费者致命崩溃（`1` 条脱敏问题）区分开 |
+| 工作流活动与 Actor 遥测 | 用 `observe_activity` 包装 `WorkflowRuntime` 活动，用 `observe_actor_method` 包装 `Actor` 方法 | 链路追踪、指标、问题 | 发现缓慢的工作流步骤与 Actor 方法，同时避免 `workflow_id`、`order_id` 或 `actor_id` 造成基数激增 |
+| 机密与 PII 脱敏 | 在 `sanitize_metadata` 中剔除敏感键，在 `sanitize_text` 中清理 `dapr-api-token`、`Bearer`、代理 URL 和邮箱，设置 `messageState: "redacted"` 并保持 `breadcrumbs=False` | 日志、问题 | 拦截 `dapr-api-token`、`Authorization`、`Bearer`、`lbw_ingest_`、代理凭据、原始负载和邮箱 |
+| 干净的批量刷新 | 在短任务后调用 `obs.flush()`，在 FastAPI lifespan 或 `SIGTERM` 钩子中调用 `obs.shutdown()` | 日志、链路追踪、指标、问题 | 在容器缩容至零或退出前排空缓冲批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+使用 Python `3.10` 或更高版本，以及在核心 `dapr` 包中内置 `dapr.ext.fastapi` 和 `dapr.ext.workflow` 扩展的 `dapr[fastapi,workflow]`（`1.19.1`）与 `logbrew-sdk`（`0.1.38`）。通过 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目和 `server` 接入密钥。密钥权限范围请参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。请将 `LOGBREW_SERVER_API_KEY` 存储在密钥管理器、Kubernetes Secret 或仅所有者可读的 `0600` 文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create order-service \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/order-service.server" \
+  --json
+python3 -m pip install "dapr[fastapi,workflow]>=1.19.1" "fastapi>=0.115.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/order-service.server")"
+export LOGBREW_SERVICE_NAME="order-service"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="order-service@1.0.0"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，`logbrew-sdk` 会自动从环境变量读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>配置 Dapr OTLP/HTTP 导出并接入 Python 处理器</h2>
+
+在服务仓库中保存 `requirements.txt`、`dapr-tracing-config.yaml`、`dapr_observability.py` 和 `order_service.py`。
+
+- **Dapr 边车 OTLP/HTTP 链路追踪：** 将 `spec.tracing.otel.protocol` 设为 `"http"`、`isSecure` 设为 `true`、`endpointAddress` 设为 `"api.logbrew.co:443"`，并通过 `secretKeyRef` 提供 `x-logbrew-key` 请求头。LogBrew 仅通过 HTTPS 接收 OTLP，不直接接收 OTLP/gRPC。如果还需要抓取 `9090` 端口上的 Dapr 边车 Prometheus 指标，或使用的 Dapr 运行时不支持 `spec.tracing.otel.headers`，请将 `daprd` 指向通过 `otlp_http/logbrew` 转发的 [OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)（参见 [OpenTelemetry](/zh-Hans/guides/opentelemetry)）。
+- **跨服务调用与发布订阅的 W3C `traceparent`：** `extract_traceparent` 优先从 CloudEvents 1.0 JSON 信封中读取 `traceparent`，否则回退到入站 HTTP `traceparent` 请求头。在 `observe_invoke` 内，`obs.outgoing_metadata()` 将当前活跃的 `("traceparent", ...)` 元组注入 `DaprClient.invoke_method(...)`，让下游服务继承完全一致的 `traceId`。
+- **预期的 `DROP` 和 `RETRY` 警告与致命崩溃分离：** `observe_pubsub` 捕获 `InvalidCloudEventError` 并返回 `{"status": "DROP"}`（配置后将坏消息路由至 `dead_letter_topic`），捕获 `TransientRetryError` 并返回 `{"status": "RETRY"}`。两者均以 `warning` 级别记录且产生 `0` 个问题。服务调用、发布订阅、工作流活动或 Actor 方法中的未处理异常会调用 `record_redacted_issue`，按异常链与活跃 `traceId` 去重，在清理后的 `exceptionChain.entries` 中写入 `messageState: "redacted"` 并创建 `1` 条脱敏问题。
+- **有界基数与脱敏：** `observe_activity` 仅在 Span 与问题上保留 `workflow_id` 和 `task_id`，对 `dapr.activity.duration_ms` 仅打 `activity_name` 和 `status` 标签。`observe_actor_method` 仅对 `dapr.actor.duration_ms` 打 `actor_type`、`method_name` 和 `status` 标签。`sanitize_metadata` 会剔除敏感键（`authorization`、`bearer`、`dapr_api_token`、`api_key`、`password`、`secret`、`cookie`、`email`、`payload`、`body`、`raw`、`card`、`ssn` 及精确令牌键），`sanitize_text` 会清理凭据、代理 URL（`postgres://`、`redis://`、`amqp://`）与邮箱，且 `breadcrumbs=False` 可防止原始框架日志进入捕获的问题。
+
+<CodeGroup>
+
+```text requirements.txt
+dapr[fastapi,workflow]>=1.19.1
+fastapi>=0.115.0
+logbrew-sdk>=0.1.38
+```
+
+```yaml dapr-tracing-config.yaml
+apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: logbrew-tracing
+  namespace: default
+spec:
+  tracing:
+    samplingRate: "1"
+    otel:
+      endpointAddress: "api.logbrew.co:443"
+      isSecure: true
+      protocol: "http"
+      headers:
+        - name: "x-logbrew-key"
+          secretKeyRef:
+            name: "logbrew-ingest"
+            key: "server-key"
+```
+
+```python dapr_observability.py
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime, timezone
+import re
+import time
+from typing import Any, TypeVar
+from uuid import uuid4
+
+from dapr.ext.workflow import WorkflowActivityContext
+from logbrew_sdk import (
+    HttpTransport,
+    IssueAttributes,
+    LogBrewClient,
+    LogBrewTraceContext,
+    Metadata,
+    TelemetryContext,
+    Transport,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+T = TypeVar("T")
+
+SECRET_PATTERN = re.compile(
+    r"(authorization|bearer\s+\S+|dapr-api-token|api[_-]?key|password|passwd|secret|"
+    r"(?:access|auth|refresh|session)[_-]?token|"
+    r"lbw_ingest_\S+|sk_live_\S+|postgres(?:ql)?://\S+|redis://\S+|amqp://\S+)",
+    re.IGNORECASE,
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"(authorization|bearer|dapr[_-]?api[_-]?token|api[_-]?key|password|passwd|secret|"
+    r"cookie|email|payload|body|raw|card|ssn|"
+    r"^(?:token|access_token|auth_token|refresh_token|id_token)$)",
+    re.IGNORECASE,
+)
+
+
+class InvalidCloudEventError(ValueError):
+    """Malformed pub/sub payload that should DROP without opening an issue."""
+
+
+class TransientRetryError(RuntimeError):
+    """Temporary downstream outage that should RETRY without opening an issue."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    if SECRET_PATTERN.search(raw):
+        return "[redacted]"
+    first_line = raw.splitlines()[0].strip() if raw.splitlines() else ""
+    return EMAIL_PATTERN.sub("[redacted-email]", first_line)[:200]
+
+
+def sanitize_metadata(raw: Mapping[str, Any] | None) -> Metadata:
+    out: Metadata = {}
+    if not raw:
+        return out
+    for key, value in raw.items():
+        if SENSITIVE_KEY_PATTERN.search(str(key)):
+            continue
+        if isinstance(value, str):
+            out[str(key)] = sanitize_text(value)
+        elif isinstance(value, (bool, int, float)) or value is None:
+            out[str(key)] = value
+    return out
+
+
+def extract_traceparent(
+    headers: Mapping[str, str] | None = None,
+    cloud_event: Mapping[str, Any] | None = None,
+) -> str | None:
+    if cloud_event:
+        tp = cloud_event.get("traceparent")
+        if isinstance(tp, str) and tp.strip():
+            return tp.strip()
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "traceparent" and v.strip():
+                return v.strip()
+    return None
+
+
+def child_trace_context(
+    traceparent: str | None = None,
+    fallback_parent: LogBrewTraceContext | None = None,
+) -> LogBrewTraceContext:
+    if traceparent:
+        return create_logbrew_trace_context(traceparent)
+    parent = get_active_logbrew_trace() or fallback_parent
+    if parent is None:
+        return create_logbrew_trace_context()
+    return create_logbrew_trace_context(
+        create_traceparent(
+            trace_id=parent.trace_id,
+            span_id=parent.span_id,
+            trace_flags="01" if parent.sampled else "00",
+        )
+    )
+
+
+def build_trace_context(trace: LogBrewTraceContext | None) -> TelemetryContext | None:
+    if trace is None:
+        return None
+    trace_payload: dict[str, Any] = {
+        "traceId": trace.trace_id,
+        "spanId": trace.span_id,
+        "sampled": trace.sampled,
+    }
+    if trace.parent_span_id:
+        trace_payload["parentSpanId"] = trace.parent_span_id
+    return {"schemaVersion": 1, "trace": trace_payload}  # type: ignore[typeddict-item]
+
+
+def redact_issue(issue: IssueAttributes) -> IssueAttributes:
+    redacted: dict[str, Any] = dict(issue)
+    redacted["title"] = sanitize_text(issue.get("title")) or "Dapr error"
+    redacted["message"] = sanitize_text(issue.get("message")) or "[redacted]"
+    chain = issue.get("exceptionChain")
+    if chain is not None:
+        entries = []
+        for entry in chain["entries"]:
+            item = dict(entry)
+            raw_msg = item.get("message")
+            clean_msg = sanitize_text(raw_msg) if isinstance(raw_msg, str) else None
+            if clean_msg == "[redacted]":
+                item.pop("message", None)
+                item["messageState"] = "redacted"
+            elif clean_msg is not None:
+                item["message"] = clean_msg
+            entries.append(item)
+        redacted["exceptionChain"] = {**chain, "entries": entries}
+    return redacted  # type: ignore[return-value]
+
+
+def _already_reported(error: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        if getattr(cur, "_logbrew_reported", False):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+class DaprObservability:
+    def __init__(
+        self,
+        *,
+        app_id: str = "order-service",
+        environment: str = "production",
+        release: str = "order-service@1.0.0",
+        api_key: str | None = None,
+        transport: Transport | None = None,
+        automatic_delivery: bool = True,
+    ) -> None:
+        self.app_id = app_id
+        self.client = LogBrewClient.create(
+            api_key=api_key,
+            transport=transport or HttpTransport(),
+            automatic_delivery=automatic_delivery,
+            breadcrumbs=False,
+            context={
+                "schemaVersion": 1,
+                "resource": {
+                    "application": {"name": app_id},
+                    "deployment": {"environment": environment, "release": release},
+                },
+            },
+        )
+        self._reported_traces: set[str] = set()
+
+    def outgoing_metadata(
+        self,
+        extra: tuple[tuple[str, str], ...] = (),
+    ) -> tuple[tuple[str, str], ...]:
+        trace = get_active_logbrew_trace()
+        if trace is None:
+            return extra
+        tp = create_traceparent(
+            trace_id=trace.trace_id,
+            span_id=trace.span_id,
+            trace_flags="01" if trace.sampled else "00",
+        )
+        return (("traceparent", tp), *extra)
+
+    def log(
+        self,
+        level: str,
+        message: str,
+        *,
+        logger: str = "dapr.app",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        trace = get_active_logbrew_trace()
+        attrs: dict[str, Any] = {
+            "level": level,
+            "logger": logger,
+            "message": sanitize_text(message),
+            "metadata": sanitize_metadata(metadata),
+        }
+        ctx = build_trace_context(trace)
+        if ctx is not None:
+            attrs["context"] = ctx
+        self.client.log(f"evt_log_{uuid4().hex}", utc_now(), attrs)  # type: ignore[arg-type]
+
+    def record_redacted_issue(
+        self,
+        error: BaseException,
+        *,
+        mechanism: str,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        trace = get_active_logbrew_trace()
+        if _already_reported(error):
+            return
+        if trace is not None and trace.trace_id in self._reported_traces:
+            return
+        setattr(error, "_logbrew_reported", True)
+        if trace is not None:
+            self._reported_traces.add(trace.trace_id)
+        safe_msg = sanitize_text(str(error)) or "[redacted]"
+        raw_issue = create_issue_attributes_from_exception(
+            error,
+            title=f"{type(error).__name__}: {safe_msg}",
+            message=safe_msg,
+            mechanism=mechanism,
+            handled=False,
+            metadata=sanitize_metadata(metadata),
+            context=build_trace_context(trace),
+        )
+        self.client.issue(f"evt_issue_{uuid4().hex}", utc_now(), redact_issue(raw_issue))
+
+    def _emit_histogram(
+        self,
+        name: str,
+        value: float,
+        unit: str,
+        metadata: Mapping[str, Any],
+        trace: LogBrewTraceContext,
+    ) -> None:
+        attrs: dict[str, Any] = {
+            "name": name,
+            "kind": "histogram",
+            "value": float(value),
+            "unit": unit,
+            "temporality": "delta",
+            "metadata": sanitize_metadata(metadata),
+        }
+        ctx = build_trace_context(trace)
+        if ctx is not None:
+            attrs["context"] = ctx
+        self.client.metric(f"evt_metric_{uuid4().hex}", utc_now(), attrs)  # type: ignore[arg-type]
+
+    async def observe_invoke(
+        self,
+        target_app: str,
+        method_name: str,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        traceparent: str | None = None,
+    ) -> T:
+        span_trace = child_trace_context(traceparent)
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            with use_logbrew_trace(span_trace):
+                return await operation()
+        except Exception as exc:
+            status = "error"
+            with use_logbrew_trace(span_trace):
+                self.record_redacted_issue(
+                    exc,
+                    mechanism="dapr.invoke",
+                    metadata={"target_app": target_app, "method_name": method_name},
+                )
+            raise
+        finally:
+            self._reported_traces.discard(span_trace.trace_id)
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            span_attrs = span_attributes_from_trace_context(
+                span_trace,
+                name=f"dapr.invoke {target_app}/{method_name}",
+                status="error" if status == "error" else "ok",
+                duration_ms=duration_ms,
+                metadata={
+                    "dapr.app_id": self.app_id,
+                    "dapr.target_app": target_app,
+                    "dapr.method": method_name,
+                    "dapr.outcome": status,
+                },
+            )
+            self.client.span(f"evt_span_{uuid4().hex}", utc_now(), span_attrs)
+            self._emit_histogram(
+                "dapr.invoke.duration_ms",
+                duration_ms,
+                "ms",
+                {"target_app": target_app, "method_name": method_name, "status": status},
+                span_trace,
+            )
+
+    async def observe_pubsub(
+        self,
+        pubsub_name: str,
+        topic: str,
+        handler: Callable[[], Awaitable[None]],
+        *,
+        headers: Mapping[str, str] | None = None,
+        cloud_event: Mapping[str, Any] | None = None,
+    ) -> dict[str, str]:
+        span_trace = child_trace_context(extract_traceparent(headers, cloud_event))
+        started = time.perf_counter()
+        status = "SUCCESS"
+        try:
+            with use_logbrew_trace(span_trace):
+                await handler()
+                return {"status": "SUCCESS"}
+        except InvalidCloudEventError as exc:
+            status = "DROP"
+            with use_logbrew_trace(span_trace):
+                self.log(
+                    "warning",
+                    f"dapr.pubsub.dropped topic={topic} detail={sanitize_text(str(exc))}",
+                    logger="dapr.pubsub",
+                    metadata={"pubsub_name": pubsub_name, "topic": topic, "outcome": "DROP"},
+                )
+            return {"status": "DROP"}
+        except TransientRetryError as exc:
+            status = "RETRY"
+            with use_logbrew_trace(span_trace):
+                self.log(
+                    "warning",
+                    f"dapr.pubsub.retry topic={topic} detail={sanitize_text(str(exc))}",
+                    logger="dapr.pubsub",
+                    metadata={"pubsub_name": pubsub_name, "topic": topic, "outcome": "RETRY"},
+                )
+            return {"status": "RETRY"}
+        except Exception as exc:
+            status = "error"
+            with use_logbrew_trace(span_trace):
+                self.record_redacted_issue(
+                    exc,
+                    mechanism="dapr.pubsub",
+                    metadata={"pubsub_name": pubsub_name, "topic": topic},
+                )
+            raise
+        finally:
+            self._reported_traces.discard(span_trace.trace_id)
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            span_attrs = span_attributes_from_trace_context(
+                span_trace,
+                name=f"dapr.pubsub {topic}",
+                status="error" if status == "error" else "ok",
+                duration_ms=duration_ms,
+                metadata={
+                    "dapr.pubsub.name": pubsub_name,
+                    "dapr.pubsub.topic": topic,
+                    "dapr.pubsub.status": status,
+                },
+            )
+            self.client.span(f"evt_span_{uuid4().hex}", utc_now(), span_attrs)
+            self._emit_histogram(
+                "dapr.pubsub.duration_ms",
+                duration_ms,
+                "ms",
+                {"pubsub_name": pubsub_name, "topic": topic, "status": status},
+                span_trace,
+            )
+            self._emit_histogram(
+                "dapr.pubsub.outcomes",
+                1.0,
+                "{message}",
+                {"pubsub_name": pubsub_name, "topic": topic, "status": status},
+                span_trace,
+            )
+
+    def observe_activity(
+        self,
+        ctx: WorkflowActivityContext,
+        activity_name: str,
+        operation: Callable[[], T],
+        *,
+        traceparent: str | None = None,
+    ) -> T:
+        span_trace = child_trace_context(traceparent)
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            with use_logbrew_trace(span_trace):
+                return operation()
+        except Exception as exc:
+            status = "error"
+            with use_logbrew_trace(span_trace):
+                self.record_redacted_issue(
+                    exc,
+                    mechanism="dapr.workflow.activity",
+                    metadata={
+                        "activity_name": activity_name,
+                        "workflow_id": ctx.workflow_id,
+                        "task_id": ctx.task_id,
+                    },
+                )
+            raise
+        finally:
+            self._reported_traces.discard(span_trace.trace_id)
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            span_attrs = span_attributes_from_trace_context(
+                span_trace,
+                name=f"dapr.activity {activity_name}",
+                status="error" if status == "error" else "ok",
+                duration_ms=duration_ms,
+                metadata={
+                    "dapr.workflow.activity": activity_name,
+                    "dapr.workflow.id": ctx.workflow_id,
+                    "dapr.workflow.task_id": ctx.task_id,
+                    "dapr.outcome": status,
+                },
+            )
+            self.client.span(f"evt_span_{uuid4().hex}", utc_now(), span_attrs)
+            self._emit_histogram(
+                "dapr.activity.duration_ms",
+                duration_ms,
+                "ms",
+                {"activity_name": activity_name, "status": status},
+                span_trace,
+            )
+
+    async def observe_actor_method(
+        self,
+        actor_type: str,
+        method_name: str,
+        operation: Callable[[], Awaitable[T]],
+        *,
+        traceparent: str | None = None,
+    ) -> T:
+        span_trace = child_trace_context(traceparent)
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            with use_logbrew_trace(span_trace):
+                return await operation()
+        except Exception as exc:
+            status = "error"
+            with use_logbrew_trace(span_trace):
+                self.record_redacted_issue(
+                    exc,
+                    mechanism="dapr.actor",
+                    metadata={"actor_type": actor_type, "method_name": method_name},
+                )
+            raise
+        finally:
+            self._reported_traces.discard(span_trace.trace_id)
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            span_attrs = span_attributes_from_trace_context(
+                span_trace,
+                name=f"dapr.actor {actor_type}.{method_name}",
+                status="error" if status == "error" else "ok",
+                duration_ms=duration_ms,
+                metadata={
+                    "dapr.actor.type": actor_type,
+                    "dapr.actor.method": method_name,
+                    "dapr.outcome": status,
+                },
+            )
+            self.client.span(f"evt_span_{uuid4().hex}", utc_now(), span_attrs)
+            self._emit_histogram(
+                "dapr.actor.duration_ms",
+                duration_ms,
+                "ms",
+                {"actor_type": actor_type, "method_name": method_name, "status": status},
+                span_trace,
+            )
+
+    def flush(self) -> None:
+        self.client.flush()
+
+    def shutdown(self) -> None:
+        self.client.shutdown()
+```
+
+```python order_service.py
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from dapr.actor import Actor, ActorInterface, actormethod
+from dapr.clients import DaprClient
+from dapr.ext.fastapi import DaprApp
+from dapr.ext.workflow import WorkflowActivityContext, WorkflowRuntime
+from fastapi import FastAPI, Request
+
+from dapr_observability import (
+    DaprObservability,
+    InvalidCloudEventError,
+    TransientRetryError,
+)
+
+
+class OrderActorInterface(ActorInterface):
+    @actormethod(name="ReserveStock")
+    async def reserve_stock(self, item_sku: str) -> dict[str, Any]: ...
+
+
+class OrderActor(Actor, OrderActorInterface):
+    def __init__(self, ctx, actor_id, obs: DaprObservability) -> None:
+        super().__init__(ctx, actor_id)
+        self._obs = obs
+
+    async def reserve_stock(self, item_sku: str) -> dict[str, Any]:
+        async def _run() -> dict[str, Any]:
+            self._obs.log(
+                "info",
+                f"actor.reserve_stock sku={item_sku}",
+                logger="dapr.actor",
+                metadata={"actor_type": "OrderActor", "item_sku": item_sku},
+            )
+            return {"sku": item_sku, "reserved": True}
+
+        return await self._obs.observe_actor_method("OrderActor", "ReserveStock", _run)
+
+
+def build_app(obs: DaprObservability) -> tuple[FastAPI, WorkflowRuntime]:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            obs.shutdown()
+
+    app = FastAPI(lifespan=lifespan)
+    dapr_app = DaprApp(app)
+    wfr = WorkflowRuntime()
+
+    @wfr.activity
+    def reserve_inventory(ctx: WorkflowActivityContext, payload: dict[str, Any]) -> dict[str, Any]:
+        def _run() -> dict[str, Any]:
+            obs.log(
+                "info",
+                f"workflow.activity.started order_id={payload['order_id']}",
+                logger="dapr.workflow",
+                metadata={"activity_name": "reserve_inventory", "warehouse": payload.get("warehouse", "eu-west")},
+            )
+            return {"order_id": payload["order_id"], "reserved": True}
+
+        return obs.observe_activity(
+            ctx,
+            "reserve_inventory",
+            _run,
+            traceparent=payload.get("traceparent"),
+        )
+
+    @app.post("/checkout")
+    async def checkout(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        traceparent = request.headers.get("traceparent")
+
+        async def _call_inventory() -> dict[str, Any]:
+            obs.log(
+                "info",
+                f"checkout.invoking_inventory order_id={body['order_id']}",
+                logger="dapr.invoke",
+                metadata={"target_app": "inventory-service", "method_name": "reserve"},
+            )
+            with DaprClient() as client:
+                client.invoke_method(
+                    app_id="inventory-service",
+                    method_name="reserve",
+                    data=f'{{"order_id":"{body["order_id"]}"}}',
+                    content_type="application/json",
+                    metadata=obs.outgoing_metadata(),
+                )
+            return {"status": "reserved", "order_id": body["order_id"]}
+
+        return await obs.observe_invoke(
+            "inventory-service",
+            "reserve",
+            _call_inventory,
+            traceparent=traceparent,
+        )
+
+    @dapr_app.subscribe(
+        pubsub="orderpubsub",
+        topic="orders",
+        route="/events/orders",
+        dead_letter_topic="orders-dead-letter",
+    )
+    async def handle_order_event(request: Request) -> dict[str, str]:
+        cloud_event = await request.json()
+
+        async def _process() -> None:
+            data = cloud_event.get("data") or {}
+            if not isinstance(data, dict) or not str(data.get("order_id", "")).startswith("ord_"):
+                raise InvalidCloudEventError("order_id must start with ord_")
+            if data.get("simulate_transient"):
+                raise TransientRetryError("inventory lock timed out")
+            obs.log(
+                "info",
+                f"pubsub.order_processed order_id={data['order_id']}",
+                logger="dapr.pubsub",
+                metadata={"pubsub_name": "orderpubsub", "topic": "orders"},
+            )
+
+        return await obs.observe_pubsub(
+            "orderpubsub",
+            "orders",
+            _process,
+            headers=request.headers,
+            cloud_event=cloud_event,
+        )
+
+    return app, wfr
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线及通过 CLI 或 MCP 验证上报与脱敏</h2>
+
+将 `HttpTransport(endpoint=...)` 指向本地回环 `ThreadingHTTPServer` 接收端（`127.0.0.1:0`），并使用 `httpx.ASGITransport` 驱动 FastAPI 应用，即可离线验证 `observe_invoke`、`observe_pubsub`、`observe_activity`、`observe_actor_method` 与 `record_redacted_issue`，不会向外部发出任何请求。发送合成的 W3C `traceparent` 请求头与 CloudEvents 信封，断言 `DaprClient.invoke_method()` 收到传递后的 `traceparent`，触发 `InvalidCloudEventError`（`DROP`）、`TransientRetryError`（`RETRY`）以及携带合成 `dapr-api-token`、`Bearer sk_live_` 与邮箱值的致命崩溃，并运行 `WorkflowActivityContext` 活动和 `OrderActor` 方法。调用 `obs.shutdown()` 并确认所有 Span 共享上游 `traceId` 和 `parentSpanId`，全部五个直方图均不含 `workflow_id`、`order_id` 和 `actor_id` 标签，`DROP` 与 `RETRY` 记录 `warning` 日志且产生 `0` 个问题，致命崩溃开启 `1` 条带 `messageState: "redacted"` 的脱敏问题，且无任何机密或邮箱泄漏。服务端脱敏规则请参阅 [安全采集](/zh-Hans/guides/safe-capture)。
+
+在设置 `LOGBREW_SERVER_API_KEY` 后运行 Dapr 服务，然后通过 [LogBrew CLI](/zh-Hans/guides/cli) 确认配置并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service order-service --since 15m --json
+logbrew read logs --service order-service --search "dapr.pubsub.dropped" --since 15m --json
+logbrew read metrics --name dapr.invoke.duration_ms --since 15m --json
+logbrew read issues --service order-service --since 15m --json
+```
+
+通过 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp) 将任意编程代理连接到托管的 LogBrew MCP 服务器 `https://logbrew.co/mcp`，即可将 `dapr.invoke.duration_ms`、`dapr.pubsub.duration_ms`、`dapr.activity.duration_ms` 与 `dapr.actor.duration_ms` 的毛刺、`DROP` 或 `RETRY` 警告，以及聚合后的服务或 Actor 崩溃关联回调用方 `traceId`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 修复方法 |
+| --- | --- | --- |
+| Dapr 边车 Span 从未出现在 LogBrew 中 | `spec.tracing.otel.protocol` 仍为 `"grpc"`、`isSecure` 为 `false`，或缺少 `x-logbrew-key`。 | 设置 `protocol: "http"`、`isSecure: true`、`endpointAddress: "api.logbrew.co:443"`，并通过 `secretKeyRef` 传递 `x-logbrew-key`（或经由配置了 `otlp_http/logbrew` 的 OpenTelemetry Collector 转发）。 |
+| 下游服务调用 Span 与调用方链路断开 | `DaprClient.invoke_method()` 未携带活跃的 `traceparent` 元数据元组。 | 在 `observe_invoke` 内传入 `metadata=obs.outgoing_metadata()`，并在被调服务解析入站 `request.headers.get("traceparent")`。 |
+| 发布订阅消费者无限重试异常 CloudEvents 或刷爆问题列表 | 校验错误和临时代理故障抛出了未处理异常，而不是返回 Dapr 状态对象。 | 在 `observe_pubsub` 内抛出 `InvalidCloudEventError`（`DROP` 至 `dead_letter_topic`）或 `TransientRetryError`（`RETRY`），使两者以 `0` 个问题记录 `warning` 事件。 |
+| 工作流或 Actor 指标引发基数飙升 | 将无界字符串 `workflow_id`、`order_id` 或 `actor_id` 作为直方图标签附加。 | 仅在 Span 与问题中保留 `workflow_id` 和 `task_id`，直方图严格仅按 `activity_name`、`actor_type`、`method_name` 和 `status` 打标。 |
+| `dapr-api-token`、`Bearer` 令牌或代理 URL 泄漏到问题中 | 原始异常消息或请求负载直接传入 `client.log()` 或 `client.issue()`。 | 在 `sanitize_metadata` 中移除敏感键，在 `sanitize_text` 中清理凭据与邮箱，在清理后的异常链条目上保留 `messageState: "redacted"` 并保持 `breadcrumbs=False`。 |
+| 容器缩容至零时末尾 Span 丢失 | Python 进程在收到 `SIGTERM` 时退出，`logbrew-sdk` 尚未排空缓冲批次。 | 在 FastAPI lifespan 的 `finally` 块或 `SIGTERM` 处理器中调用 `obs.shutdown()`，并在短任务后调用 `obs.flush()`。 |
+
+相关指南：[Temporal](/zh-Hans/guides/temporal)、[Azure Container Apps](/zh-Hans/guides/azure-container-apps)、[RabbitMQ](/zh-Hans/guides/rabbitmq)、[FastAPI](/zh-Hans/guides/fastapi)、[OpenTelemetry](/zh-Hans/guides/opentelemetry)、[OpenTelemetry Collector](/zh-Hans/guides/opentelemetry-collector)、[Kubernetes](/zh-Hans/guides/kubernetes)、[gRPC](/zh-Hans/guides/grpc)、[Kafka](/zh-Hans/guides/kafka)、[NATS](/zh-Hans/guides/nats)、[安全采集](/zh-Hans/guides/safe-capture)、[验证你的配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 和 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+</section>
