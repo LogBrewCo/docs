@@ -1,0 +1,528 @@
+---
+title: "Logi SQL, hooki i błędy w Go Ent"
+sidebarTitle: "Go Ent"
+description: "Rejestruj zapytania SQL, hooki mutacji, wolne ślady i błędy sterownika Go Ent w github.com/LogBrewCo/sdk/go/logbrew v0.2.7 z maskowaniem parametrów."
+---
+
+<section>
+
+API w Go korzystające z Ent zwalnia pod obciążeniem, zapisy w transakcjach wycofują się przez naruszenia kluczy unikalnych, a `dialect.Debug()` wypisuje surowe argumenty SQL z adresami e-mail i tokenami klientów bez powiązania ze spanem HTTP. Programiści i agenci AI mogą śledzić zapytania SQL [Ent](https://entgo.io/), hooki mutacji, alerty wolnych zapytań i sklasyfikowane błędy sterownika w LogBrew w hojnym darmowym planie, bez karty płatniczej.
+
+<h2 noAnchor>Zainstaluj Go SDK i skonfiguruj telemetrię Ent</h2>
+
+Zainstaluj `entgo.io/ent` `v0.14.6` oraz `github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` w Go `1.26.0` lub nowszym. Wyeksportuj `LOGBREW_SERVER_API_KEY` jako [klucz serwerowy](/pl/guides/verify-setup#project-key-kinds) oraz `DATABASE_URL` z menedżera sekretów. Nie przechowuj danych dostępowych do bazy ani kluczy wysyłania w repozytorium.
+
+Wbudowana funkcja `dialect.Debug()` w Ent formatuje każdy powiązany argument wprost do tekstu logu. Zastąp ją przez `LogBrewDriver`, nakładkę na `dialect.Driver`, która pomija wartości parametrów, usuwa literały tekstowe SQL, poświadczenia DSN, pary sekretów i adresy e-mail, zapisuje histogramy `ent.query.duration_ms`, tworzy podrzędne spany bazodanowe oraz wysyła logi `ent.query.slow`, `ent.query.failed` i `ent.tx.rollback` powiązane z aktywnym śladem. Zarejestruj `LogBrewMutationHook` na kliencie Ent, aby śledzić mutacje `OpCreate`, `OpUpdate` i `OpDelete` bez odczytywania wartości pól przez `m.Field()`.
+
+```bash
+go get entgo.io/ent@v0.14.6 github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+```
+
+<CodeGroup>
+
+```go db.go
+package entobs
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/LogBrewCo/sdk/go/logbrew"
+)
+
+func OpenEntDriver(sqlDB *sql.DB, client *logbrew.Client, dbName string) *LogBrewDriver {
+	sqlDB.SetMaxOpenConns(25)
+	sqlDB.SetMaxIdleConns(5)
+	sqlDB.SetConnMaxLifetime(time.Hour)
+	sqlDB.SetConnMaxIdleTime(30 * time.Minute)
+	base := entsql.OpenDB(dialect.Postgres, sqlDB)
+	return NewLogBrewDriver(base, client, dbName, 200*time.Millisecond)
+}
+
+func DrainOnShutdown(ctx context.Context, closeEnt func() error, client *logbrew.Client) error {
+	signals, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-signals.Done()
+	entErr := closeEnt()
+	_, lbErr := client.Shutdown(nil)
+	return errors.Join(entErr, lbErr)
+}
+```
+
+```go ent_driver.go
+package entobs
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"entgo.io/ent/dialect"
+	"entgo.io/ent/dialect/sql/sqlgraph"
+	"github.com/LogBrewCo/sdk/go/logbrew"
+)
+
+var (
+	sqlLiteralRe = regexp.MustCompile(`'(?:''|[^'])*'`)
+	dsnCredsRe   = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+@)`)
+	secretPairRe = regexp.MustCompile(`(?i)(authorization|api[_-]?key|bearer|cookie|password|secret|session|token)\s*[:=\s][^\s;,)]+`)
+	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+	knownSQLOps  = map[string]struct{}{
+		"SELECT": {}, "INSERT": {}, "UPDATE": {}, "DELETE": {},
+		"BEGIN": {}, "COMMIT": {}, "ROLLBACK": {},
+	}
+)
+
+func sanitizeSQL(raw string) string {
+	s := sqlLiteralRe.ReplaceAllString(raw, "'?'")
+	s = dsnCredsRe.ReplaceAllString(s, "${1}[redacted]@")
+	s = secretPairRe.ReplaceAllString(s, "[redacted]")
+	s = emailRe.ReplaceAllString(s, "[redacted-email]")
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 300 {
+		return s[:300]
+	}
+	return s
+}
+
+func sqlOperation(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return "OTHER"
+	}
+	op := strings.ToUpper(fields[0])
+	if _, ok := knownSQLOps[op]; ok {
+		return op
+	}
+	return "OTHER"
+}
+
+func isNotFound(err error) bool {
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	var nf *sqlgraph.NotFoundError
+	return errors.As(err, &nf)
+}
+
+func classifyEntError(err error) string {
+	switch {
+	case sqlgraph.IsUniqueConstraintError(err):
+		return "unique_constraint"
+	case sqlgraph.IsForeignKeyConstraintError(err):
+		return "foreign_key_constraint"
+	case sqlgraph.IsCheckConstraintError(err):
+		return "check_constraint"
+	case sqlgraph.IsConstraintError(err):
+		return "constraint_error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "client_timeout"
+	case errors.Is(err, context.Canceled):
+		return "client_canceled"
+	default:
+		return "ent_error"
+	}
+}
+
+func argCount(args any) int {
+	if slice, ok := args.([]any); ok {
+		return len(slice)
+	}
+	return 0
+}
+
+type txBeginner interface {
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (dialect.Tx, error)
+}
+
+type LogBrewDriver struct {
+	dialect.Driver
+	client        *logbrew.Client
+	dbSystem      string
+	dbName        string
+	slowThreshold time.Duration
+	seq           atomic.Uint64
+}
+
+func NewLogBrewDriver(drv dialect.Driver, client *logbrew.Client, dbName string, slowThreshold time.Duration) *LogBrewDriver {
+	if slowThreshold <= 0 {
+		slowThreshold = 200 * time.Millisecond
+	}
+	system := drv.Dialect()
+	if system == dialect.Postgres {
+		system = "postgresql"
+	}
+	return &LogBrewDriver{
+		Driver:        drv,
+		client:        client,
+		dbSystem:      system,
+		dbName:        dbName,
+		slowThreshold: slowThreshold,
+	}
+}
+
+func (d *LogBrewDriver) nextID(prefix string) string {
+	return fmt.Sprintf("%s_%d", prefix, d.seq.Add(1))
+}
+
+func (d *LogBrewDriver) observe(ctx context.Context, query string, args any, run func(context.Context) error) error {
+	op := sqlOperation(query)
+	sanitized := sanitizeSQL(query)
+	started := time.Now()
+
+	var err error
+	_, _ = logbrew.DatabaseOperationWithLogBrewSpan(
+		ctx,
+		d.client,
+		"ent."+strings.ToLower(op),
+		func(spanCtx context.Context) (struct{}, error) {
+			err = run(spanCtx)
+			if isNotFound(err) {
+				return struct{}{}, nil
+			}
+			return struct{}{}, err
+		},
+		logbrew.DatabaseOperationConfig{
+			System:            d.dbSystem,
+			OperationKind:     strings.ToLower(op),
+			DatabaseName:      d.dbName,
+			StatementTemplate: sanitized,
+		},
+	)
+	if d.client == nil {
+		return err
+	}
+
+	elapsed := time.Since(started)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	status := "ok"
+	if err != nil && !isNotFound(err) {
+		status = "error"
+	}
+	_ = d.client.MetricContext(ctx, d.nextID("ent_qdur"), now, logbrew.MetricAttributes{
+		Name:        "ent.query.duration_ms",
+		Kind:        "histogram",
+		Value:       float64(elapsed.Microseconds()) / 1000.0,
+		Unit:        "ms",
+		Temporality: "delta",
+		Metadata: map[string]any{
+			"db_system":    d.dbSystem,
+			"db_name":      d.dbName,
+			"db_operation": op,
+			"status":       status,
+		},
+	})
+
+	if err != nil {
+		if isNotFound(err) {
+			return err
+		}
+		errClass := classifyEntError(err)
+		meta := map[string]any{
+			"db_system":    d.dbSystem,
+			"db_name":      d.dbName,
+			"db_operation": op,
+			"sql":          sanitized,
+			"param_count":  argCount(args),
+			"duration_ms":  elapsed.Milliseconds(),
+			"error_class":  errClass,
+		}
+		_ = d.client.LogContext(ctx, d.nextID("ent_qerr"), now, logbrew.LogAttributes{
+			Message:  "ent.query.failed",
+			Level:    "error",
+			Logger:   "ent",
+			Metadata: meta,
+		})
+		if attrs, issueErr := logbrew.IssueAttributesFromError(
+			err,
+			"ent query failed: "+errClass,
+			"ent.query",
+			true,
+		); issueErr == nil {
+			attrs.Metadata = meta
+			_ = d.client.IssueContext(ctx, d.nextID("ent_qiss"), now, attrs)
+		}
+		return err
+	}
+
+	if elapsed >= d.slowThreshold {
+		_ = d.client.LogContext(ctx, d.nextID("ent_qslow"), now, logbrew.LogAttributes{
+			Message: "ent.query.slow",
+			Level:   "warning",
+			Logger:  "ent",
+			Metadata: map[string]any{
+				"db_system":    d.dbSystem,
+				"db_name":      d.dbName,
+				"db_operation": op,
+				"sql":          sanitized,
+				"param_count":  argCount(args),
+				"duration_ms":  elapsed.Milliseconds(),
+			},
+		})
+	}
+	return nil
+}
+
+func (d *LogBrewDriver) Exec(ctx context.Context, query string, args, v any) error {
+	return d.observe(ctx, query, args, func(spanCtx context.Context) error {
+		return d.Driver.Exec(spanCtx, query, args, v)
+	})
+}
+
+func (d *LogBrewDriver) Query(ctx context.Context, query string, args, v any) error {
+	return d.observe(ctx, query, args, func(spanCtx context.Context) error {
+		return d.Driver.Query(spanCtx, query, args, v)
+	})
+}
+
+func (d *LogBrewDriver) Tx(ctx context.Context) (dialect.Tx, error) {
+	tx, err := d.Driver.Tx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &logBrewTx{Tx: tx, drv: d, ctx: ctx}, nil
+}
+
+func (d *LogBrewDriver) BeginTx(ctx context.Context, opts *sql.TxOptions) (dialect.Tx, error) {
+	if b, ok := d.Driver.(txBeginner); ok {
+		tx, err := b.BeginTx(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &logBrewTx{Tx: tx, drv: d, ctx: ctx}, nil
+	}
+	return d.Tx(ctx)
+}
+
+type logBrewTx struct {
+	dialect.Tx
+	drv *LogBrewDriver
+	ctx context.Context
+}
+
+func (t *logBrewTx) Exec(ctx context.Context, query string, args, v any) error {
+	return t.drv.observe(ctx, query, args, func(spanCtx context.Context) error {
+		return t.Tx.Exec(spanCtx, query, args, v)
+	})
+}
+
+func (t *logBrewTx) Query(ctx context.Context, query string, args, v any) error {
+	return t.drv.observe(ctx, query, args, func(spanCtx context.Context) error {
+		return t.Tx.Query(spanCtx, query, args, v)
+	})
+}
+
+func (t *logBrewTx) Commit() error {
+	err := t.Tx.Commit()
+	if err != nil && t.drv.client != nil {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = t.drv.client.LogContext(t.ctx, t.drv.nextID("ent_txerr"), now, logbrew.LogAttributes{
+			Message: "ent.tx.commit_failed",
+			Level:   "error",
+			Logger:  "ent",
+			Metadata: map[string]any{
+				"db_system":   t.drv.dbSystem,
+				"db_name":     t.drv.dbName,
+				"error_class": classifyEntError(err),
+			},
+		})
+	}
+	return err
+}
+
+func (t *logBrewTx) Rollback() error {
+	err := t.Tx.Rollback()
+	if t.drv.client != nil {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		_ = t.drv.client.LogContext(t.ctx, t.drv.nextID("ent_txrb"), now, logbrew.LogAttributes{
+			Message: "ent.tx.rollback",
+			Level:   "warning",
+			Logger:  "ent",
+			Metadata: map[string]any{
+				"db_system": t.drv.dbSystem,
+				"db_name":   t.drv.dbName,
+			},
+		})
+	}
+	return err
+}
+```
+
+```go ent_hook.go
+package entobs
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"entgo.io/ent"
+	"github.com/LogBrewCo/sdk/go/logbrew"
+)
+
+func LogBrewMutationHook(
+	client *logbrew.Client,
+	dbSystem string,
+	dbName string,
+	slowThreshold time.Duration,
+) ent.Hook {
+	if slowThreshold <= 0 {
+		slowThreshold = 200 * time.Millisecond
+	}
+	var seq atomic.Uint64
+	nextID := func(prefix string) string {
+		return fmt.Sprintf("%s_%d", prefix, seq.Add(1))
+	}
+
+	return func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+			if client == nil {
+				return next.Mutate(ctx, m)
+			}
+			entity := m.Type()
+			op := m.Op().String()
+			fieldCount := len(m.Fields())
+			started := time.Now()
+
+			var err error
+			val, _ := logbrew.DatabaseOperationWithLogBrewSpan(
+				ctx,
+				client,
+				"ent.mutation "+entity+"."+op,
+				func(spanCtx context.Context) (ent.Value, error) {
+					var v ent.Value
+					v, err = next.Mutate(spanCtx, m)
+					if isNotFound(err) {
+						return v, nil
+					}
+					return v, err
+				},
+				logbrew.DatabaseOperationConfig{
+					System:        dbSystem,
+					OperationKind: strings.ToLower(op),
+					DatabaseName:  dbName,
+					Metadata: map[string]any{
+						"ent_entity":  entity,
+						"ent_op":      op,
+						"field_count": fieldCount,
+					},
+				},
+			)
+
+			elapsed := time.Since(started)
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			status := "ok"
+			if err != nil && !isNotFound(err) {
+				status = "error"
+			}
+			_ = client.MetricContext(ctx, nextID("ent_mdur"), now, logbrew.MetricAttributes{
+				Name:        "ent.mutation.duration_ms",
+				Kind:        "histogram",
+				Value:       float64(elapsed.Microseconds()) / 1000.0,
+				Unit:        "ms",
+				Temporality: "delta",
+				Metadata: map[string]any{
+					"db_system":  dbSystem,
+					"db_name":    dbName,
+					"ent_entity": entity,
+					"ent_op":     op,
+					"status":     status,
+				},
+			})
+
+			if err != nil {
+				if isNotFound(err) {
+					return val, err
+				}
+				errClass := classifyEntError(err)
+				meta := map[string]any{
+					"db_system":   dbSystem,
+					"db_name":     dbName,
+					"ent_entity":  entity,
+					"ent_op":      op,
+					"field_count": fieldCount,
+					"duration_ms": elapsed.Milliseconds(),
+					"error_class": errClass,
+				}
+				_ = client.LogContext(ctx, nextID("ent_merr"), now, logbrew.LogAttributes{
+					Message:  "ent.mutation.failed",
+					Level:    "error",
+					Logger:   "ent",
+					Metadata: meta,
+				})
+				if attrs, issueErr := logbrew.IssueAttributesFromError(
+					err,
+					"ent mutation failed: "+entity+"."+op+" ("+errClass+")",
+					"ent.mutation",
+					true,
+				); issueErr == nil {
+					attrs.Metadata = meta
+					_ = client.IssueContext(ctx, nextID("ent_miss"), now, attrs)
+				}
+				return val, err
+			}
+
+			if elapsed >= slowThreshold {
+				_ = client.LogContext(ctx, nextID("ent_mslow"), now, logbrew.LogAttributes{
+					Message: "ent.mutation.slow",
+					Level:   "warning",
+					Logger:  "ent",
+					Metadata: map[string]any{
+						"db_system":   dbSystem,
+						"db_name":     dbName,
+						"ent_entity":  entity,
+						"ent_op":      op,
+						"field_count": fieldCount,
+						"duration_ms": elapsed.Milliseconds(),
+					},
+				})
+			}
+			return val, nil
+		})
+	}
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Śledź zapytania Ent, hooki mutacji i zamykanie</h2>
+
+Utwórz wygenerowanego klienta Ent przez `ent.NewClient(ent.Driver(drv))`, gdzie `drv` zwraca `OpenEntDriver(sqlDB, client, "orders")`, i dodaj globalny hook za pomocą `entClient.Use(LogBrewMutationHook(client, "postgresql", "orders", 200*time.Millisecond))`. Przekazuj kontekst żądania z `net/http`, [Go Gin](/pl/guides/gin), [Go Echo](/pl/guides/echo), [Go Fiber](/pl/guides/fiber) lub [Go Chi](/pl/guides/chi) do każdego zapytania i mutacji Ent, aby `DatabaseOperationWithLogBrewSpan()` oraz `client.LogContext()` automatycznie dziedziczyły aktywne W3C `traceId` i `spanId`.
+
+`LogBrewDriver` obejmuje bezpośrednie wywołania `Exec` i `Query` oraz transakcje otwierane przez `Tx()` lub `BeginTx()`. `classifyEntError()` mapuje `sqlgraph.IsUniqueConstraintError()`, `sqlgraph.IsForeignKeyConstraintError()`, `sqlgraph.IsCheckConstraintError()`, `sqlgraph.IsConstraintError()` oraz anulowania kontekstu na ograniczone etykiety `error_class` bez kopiowania konfliktujących wartości kolumn ani ciągów połączeń. Typowe wyszukiwania bez wyniku (`sql.ErrNoRows` oraz `*sqlgraph.NotFoundError`) kończą się wcześniej bez tworzenia spanów błędów, logów błędów ani zgłoszeń, dzięki czemu odpowiedzi HTTP `404` nie zaśmiecają zgrupowanych problemów.
+
+Go pomija wywołania `defer` po otrzymaniu `SIGTERM`. Podłącz `DrainOnShutdown()` w `main.go`, aby najpierw zatrzymać serwer HTTP, zamknąć połączenia przez `entClient.Close()`, a następnie opróżnić buforowane spany, histogramy i błędy za pomocą `client.Shutdown(nil)` przed wyjściem procesu.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Zweryfikuj wolne zapytania, błędy hooków i maskowanie</h2>
+
+Otwórz ślad żądania w LogBrew i sprawdź, czy spany `ent.select`, `ent.insert` oraz `ent.mutation` pojawiają się pod spanem HTTP wraz ze skorelowanymi logami `ent.query.slow`, `ent.query.failed` i `ent.tx.rollback`. Analizuj `ent.query.duration_ms` według `db_system`, `db_operation` i `status` oraz `ent.mutation.duration_ms` według `ent_entity`, `ent_op` i `status`. Nie umieszczaj treści SQL, identyfikatorów encji ani danych klientów w etykietach metryk, aby utrzymać niską kardynalność.
+
+Aby w CI potwierdzić brak wycieku danych wrażliwych, uruchom `go test -race` przeciwko lokalnemu odbiornikowi `httptest.NewServer` skonfigurowanemu przez `logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{Endpoint: srv.URL})` i `logbrew.NewAutomaticClient()`. Wyślij wolne zapytanie zawierające syntetyczne literały tekstowe, poświadczenia DSN, hasła i argumenty bind, odczyt `sql.ErrNoRows`, błąd ograniczenia unikalności zakończony `Tx.Rollback()` oraz uruchomienia `LogBrewMutationHook` z makietą `ent.Mutation`, która przerywa test przy każdym wywołaniu `m.Field()`. Opróżnij kolejkę przez `client.Shutdown(nil)` i sprawdź, czy odebrane paczki HTTP JSON zawierają `ent.query.slow`, `ent.query.failed`, `ent.tx.rollback`, `ent.mutation.slow`, `ent.mutation.failed`, `unique_constraint` oraz aktywne `traceId`, przy zerowej liczbie syntetycznych adresów e-mail, haseł, tokenów, poświadczeń DSN i wartości pól. Zobacz [Bezpieczne przechwytywanie](/pl/guides/safe-capture) po reguły maskowania po stronie serwera.
+
+Przeszukuj wolne szablony SQL, błędy mutacji i naruszenia ograniczeń w [LogBrew CLI](/pl/guides/cli) (`logbrew read logs --search "ent.query.slow"`, `logbrew read metrics --name ent.query.duration_ms --since 1h --json` lub `logbrew read issues --service orders-api --since 1h --json`), albo połącz dowolnego agenta AI z `https://logbrew.co/mcp` przez [Połącz agenta AI przez MCP](/pl/guides/mcp), aby powiązać wolne zapytania, wycofania transakcji i błędy mutacji.
+
+Powiązane poradniki: [Go SDK](/pl/guides/go), [Go GORM](/pl/guides/gorm), [Go Gin](/pl/guides/gin), [Go Echo](/pl/guides/echo), [Go Fiber](/pl/guides/fiber), [Go Chi](/pl/guides/chi), [PostgreSQL](/pl/guides/postgresql).
+
+</section>
