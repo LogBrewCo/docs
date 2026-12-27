@@ -1,0 +1,516 @@
+---
+title: "Python Sanic 日志、链路追踪与错误监控"
+sidebarTitle: "Sanic"
+description: "使用 logbrew-sdk 0.1.38 监控 Python Sanic 25.12 异步应用，覆盖 on_request 与 on_response 中间件、W3C traceparent 关联、request.uri_template 路由模板、ErrorHandler 5xx 问题与安全关闭。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供慷慨的免费套餐，无需绑定银行卡。
+
+Python [Sanic](https://sanic.dev/)（`25.12.1`）异步服务器通过自有路由树、`@app.on_request` 与 `@app.on_response` 中间件、`ErrorHandler` 和多工作进程管理器处理并发 HTTP 流量。缺少专门埋点时，Span 会记录 `/api/v1/orders/ord_42` 这类高基数原始路径，应用日志会丢失入站 W3C `traceparent`，预期的 `400` 或 `404` `SanicException` 响应会触发噪告警，未捕获的 `500` 异常会从异常链泄露凭据，工作进程重载会在退出前丢弃缓冲批次。将 `@app.on_request`、`@app.on_response`、自定义 `ErrorHandler` 以及 `@app.before_server_start` / `@app.after_server_stop` 监听器与 `logbrew-sdk`（`0.1.38`）结合，即可从 `request.uri_template` 规范化低基数路由模板，通过 `use_logbrew_trace` 绑定 W3C `trace_id` 和 `span_id`，将 `4xx` 响应以 `warning` 级别记录且生成 `0` 个问题，在 `5xx` 故障时仅创建 `1` 个脱敏聚合问题，排除 `/healthz`，并在关闭时刷出排队遥测。
+
+| Sanic 信号 | 推荐模式 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 路由模板与 Span | `@app.on_request` 和 `@app.on_response` 读取 `request.uri_template`（回退 `request.route.path`，再回退 `"/unmatched"`） | 链路追踪、指标 | 无原始 ID 基数膨胀的请求 Span 与 `http.server.duration` 直方图 |
+| W3C `traceparent` 与日志 | `create_logbrew_trace_context`、`use_logbrew_trace`、`TraceContextFilter` 与作用域限定 `LogBrewLoggingHandler` | 链路追踪、日志 | 将入站 `traceId` 贯穿响应头、错误处理器与应用日志 |
+| `4xx` 警告与 `5xx` 问题 | 自定义 `ErrorHandler.default` 检查 `SanicException` 状态及 `request.ctx.logbrew_issue_recorded` | 日志、问题 | `4xx` 输出 `warning` 日志且 `0` 问题；`5xx` 输出 `error` 日志并聚合 `1` 个问题 |
+| PII 与敏感信息脱敏 | `sanitize_text(...)`、`include_exception_text=False`、`message="[redacted]"` 以及未匹配 `404` 的 `"Route not found"` | 日志、问题 | 清除 `Authorization`、`Bearer`、`api_key`、`password`、邮箱、未匹配原始路径及链式凭据 |
+| 健康检查排除 | `EXCLUDED_PATHS = frozenset({"/healthz"})` 与 `request.route.ctx.skip_logbrew` | 链路追踪、指标、日志 | 跳过 Kubernetes 和负载均衡器探活请求，无需逐路由编写样板代码 |
+| 多工作进程与安全关闭 | 应用工厂（`sanic app:create_app --factory --workers=4`）加 `@app.before_server_start` 和 `@app.after_server_stop` | 日志、链路追踪、指标、问题 | 每个工作进程拥有 PID 级 `LogBrewClient`，进程停止时刷完最后一批 HTTP 请求 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请使用 Python `3.10` 或更高版本、`sanic`（`25.12.1`）与 `logbrew-sdk`（`0.1.38`）。通过 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目与 `server` 接入密钥。密钥权限范围请参见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。请将 `LOGBREW_SERVER_API_KEY` 存入密钥管理器或仅限所有者读取的 `0600` 文件，切勿提交到版本控制。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "sanic>=25.12.1" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，SDK 会自动从环境变量读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Sanic 中间件、ErrorHandler 与生命周期监听器</h2>
+
+保存 `pyproject.toml`、`app.py` 和 `observability.py`。多进程部署请使用应用工厂（`sanic app:create_app --factory --workers=4`），确保每个工作进程在 fork 之后独立初始化自己的 `LogBrewClient` 与发送线程。
+
+- **请求与响应中间件（`priority=100`）：** `@app.on_request(priority=100)` 先于内部中间件和路由处理器执行，解析入站 W3C `traceparent`，进入 `use_logbrew_trace(trace)`，并将上下文管理器与匹配到的 `request.uri_template`（如 `/api/v1/orders/<order_id:str>`）存入 `request.ctx`。`@app.on_response(priority=100)` 写入响应头 `traceparent`，上报请求 Span 和 `http.server.duration` 直方图，并在 `finally` 中退出 `use_logbrew_trace`。未匹配的 `404` 路径统一规范化为 `"/unmatched"`。
+- **区分 `4xx` 警告与 `5xx` 问题的自定义 `ErrorHandler`：** `LogBrewErrorHandler` 覆写 `ErrorHandler.default`。预期内的 `4xx` `SanicException` 会设置 `request.ctx.logbrew_warn_logged = True`，以 `warning`（`sanic.http_exception`）记录且产生 `0` 个问题，并将未匹配 `404` 的原始 URL 替换为 `"Route not found"`。未捕获异常与 `5xx` `SanicException` 会设置 `request.ctx.logbrew_issue_recorded = True`，记录 `error`（`sanic.server_exception`），并通过 `create_issue_attributes_from_exception(..., message=sanitize_text(str(exception)) or "[redacted]")` 创建 `1` 个聚合问题。传入脱敏后的 `message` 会将 `exceptionChain` 中的每一项标记为 `messageState: "redacted"`，同时保留清理后的堆栈帧。
+- **作用域限定日志与 PII 脱敏：** 仅将 `LogBrewLoggingHandler` 挂载到应用日志器（`orders.api`），设置 `propagate = False` 和 `include_exception_text=False`，切勿挂载到根日志器或 `sanic.error` / `sanic.access`。`TraceContextFilter` 会注入 `traceId` 与 `spanId`，并清洗日志消息中的敏感子串。
+- **健康检查排除与进程关闭：** `EXCLUDED_PATHS` 直接跳过 `/healthz`（以及任何设置 `route.ctx.skip_logbrew = True` 的路由），零遥测开销。`@app.before_server_start` 为每个工作进程按 PID 创建独立 `LogBrewClient`，`@app.after_server_stop` 卸载处理器并调用 `client.shutdown()`，在退出前刷空待发送批次。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "sanic>=25.12.1",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import logging
+import uuid
+
+from logbrew_sdk import set_logbrew_user
+from sanic import Blueprint, Request, Sanic
+from sanic.exceptions import BadRequest, NotFound
+from sanic.response import HTTPResponse, json as json_response
+
+from observability import LogBrewSanicRuntime, install_logbrew
+
+logger = logging.getLogger("orders.api")
+
+
+def create_app(
+    *,
+    name: str | None = None,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> Sanic:
+    app = Sanic(name or f"orders_api_{uuid.uuid4().hex[:8]}")
+    runtime = LogBrewSanicRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    install_logbrew(app, runtime)
+
+    @app.get("/healthz")
+    async def healthz(_request: Request) -> HTTPResponse:
+        return json_response({"status": "ok"})
+
+    api = Blueprint("orders_v1", url_prefix="/api/v1")
+
+    @api.get("/orders/<order_id:str>")
+    async def get_order(_request: Request, order_id: str) -> HTTPResponse:
+        # Bind only an opaque app-owned user ID; never pass an email address or name.
+        set_logbrew_user("acct_opaque_42")
+        if order_id == "bad":
+            raise BadRequest("Invalid order format")
+        if order_id == "missing":
+            raise NotFound("Order not found")
+        if order_id == "boom":
+            raise RuntimeError("Upstream payment gateway timeout")
+        logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+        return json_response({"ok": True, "order_id": order_id})
+
+    app.blueprint(api)
+    return app
+```
+
+```python observability.py
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from sanic import Request, Sanic
+from sanic.exceptions import SanicException
+from sanic.handlers import ErrorHandler
+from sanic.response import HTTPResponse, json as json_response
+
+SANIC_VERSION = "25.12.1"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_route_template(request: Request) -> str:
+    template = getattr(request, "uri_template", None)
+    if isinstance(template, str) and template:
+        return template if template.startswith("/") else f"/{template}"
+    route = getattr(request, "route", None)
+    path = getattr(route, "path", None)
+    if isinstance(path, str) and path:
+        return path if path.startswith("/") else f"/{path}"
+    return "/unmatched"
+
+
+def _is_excluded(request: Request) -> bool:
+    if request.path in EXCLUDED_PATHS:
+        return True
+    route = getattr(request, "route", None)
+    route_ctx = getattr(route, "ctx", None)
+    return bool(getattr(route_ctx, "skip_logbrew", False))
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewSanicRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "sanic", "version": SANIC_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "sanic.log", "framework": "sanic"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+class LogBrewErrorHandler(ErrorHandler):
+    def __init__(self, runtime: LogBrewSanicRuntime) -> None:
+        super().__init__()
+        self.runtime = runtime
+
+    def default(self, request: Request, exception: Exception) -> HTTPResponse:
+        status = int(getattr(exception, "status_code", 500))
+        route = getattr(request.ctx, "logbrew_route", None) or _resolve_route_template(request)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "sanic.error_handler",
+            "framework": "sanic",
+            "httpMethod": request.method.upper(),
+            "routeTemplate": route,
+            "statusCode": status,
+            "errorType": type(exception).__name__,
+        }
+
+        if isinstance(exception, SanicException) and 400 <= status < 500:
+            request.ctx.logbrew_warn_logged = True
+            safe_reason = (
+                "Route not found"
+                if route == "/unmatched"
+                else (sanitize_text(str(exception)) or "Client error")
+            )
+            self.runtime.client.log(
+                f"sn_http_warn_{ev_id}",
+                now,
+                {
+                    "message": "sanic.http_exception",
+                    "level": "warning",
+                    "logger": "sanic.error_handler",
+                    "metadata": {**meta, "reason": safe_reason},
+                },
+            )
+            return json_response({"detail": safe_reason}, status=status)
+
+        request.ctx.logbrew_issue_recorded = True
+        self.runtime.client.log(
+            f"sn_exc_log_{ev_id}",
+            now,
+            {
+                "message": "sanic.server_exception",
+                "level": "error",
+                "logger": "sanic.error_handler",
+                "metadata": meta,
+            },
+        )
+        self.runtime.client.issue(
+            f"sn_exc_iss_{ev_id}",
+            now,
+            create_issue_attributes_from_exception(
+                exception,
+                title=f"{type(exception).__name__}: {request.method.upper()} {route}",
+                message=sanitize_text(str(exception)) or "[redacted]",
+                mechanism="sanic.error_handler",
+                handled=isinstance(exception, SanicException),
+                metadata=meta,
+            ),
+        )
+        return json_response({"detail": "Internal Server Error"}, status=status)
+
+
+def install_logbrew(app: Sanic, runtime: LogBrewSanicRuntime) -> None:
+    app.ctx.logbrew = runtime
+    app.error_handler = LogBrewErrorHandler(runtime)
+
+    @app.before_server_start
+    async def _logbrew_start(_app: Sanic) -> None:
+        runtime.start()
+
+    @app.after_server_stop
+    async def _logbrew_stop(_app: Sanic) -> None:
+        runtime.shutdown()
+
+    @app.on_request(priority=100)
+    async def _logbrew_request(request: Request) -> None:
+        if _is_excluded(request):
+            request.ctx.logbrew_skip = True
+            return
+        incoming = request.headers.get("traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+        cm = use_logbrew_trace(trace)
+        cm.__enter__()
+        request.ctx.logbrew_skip = False
+        request.ctx.logbrew_trace = trace
+        request.ctx.logbrew_trace_cm = cm
+        request.ctx.logbrew_start = time.perf_counter()
+        request.ctx.logbrew_route = _resolve_route_template(request)
+        request.ctx.logbrew_warn_logged = False
+        request.ctx.logbrew_issue_recorded = False
+
+    @app.on_response(priority=100)
+    async def _logbrew_response(request: Request, response: HTTPResponse) -> None:
+        if getattr(request.ctx, "logbrew_skip", False) or _is_excluded(request):
+            return
+        trace = getattr(request.ctx, "logbrew_trace", None)
+        cm = getattr(request.ctx, "logbrew_trace_cm", None)
+        if trace is None:
+            incoming = request.headers.get("traceparent")
+            try:
+                trace = create_logbrew_trace_context(incoming)
+            except Exception:
+                trace = create_logbrew_trace_context()
+        start = getattr(request.ctx, "logbrew_start", time.perf_counter())
+        route = getattr(request.ctx, "logbrew_route", None) or _resolve_route_template(request)
+        method = request.method.upper()
+        status_code = int(response.status)
+        status_class = f"{status_code // 100}xx"
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+
+        response.headers["traceparent"] = create_traceparent(
+            trace_id=trace.trace_id,
+            span_id=trace.span_id,
+        )
+        meta: dict[str, Any] = {
+            "source": "sanic.middleware",
+            "framework": "sanic",
+            "httpMethod": method,
+            "routeTemplate": route,
+            "statusCode": status_code,
+            "statusClass": status_class,
+        }
+        try:
+            runtime.client.span(
+                f"sn_span_{ev_id}",
+                now,
+                span_attributes_from_trace_context(
+                    trace,
+                    name=f"{method} {route}",
+                    status="error" if status_code >= 500 else "ok",
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                ),
+            )
+            runtime.client.metric(
+                f"sn_dur_{ev_id}",
+                now,
+                {
+                    "name": "http.server.duration",
+                    "description": "HTTP server request duration for Sanic routes.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusClass": status_class,
+                    },
+                },
+            )
+            if 400 <= status_code < 500 and not getattr(request.ctx, "logbrew_warn_logged", False):
+                runtime.client.log(
+                    f"sn_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "sanic.request.client_error",
+                        "level": "warning",
+                        "logger": "sanic.middleware",
+                        "metadata": meta,
+                    },
+                )
+            elif status_code >= 500 and not getattr(request.ctx, "logbrew_issue_recorded", False):
+                err = RuntimeError(f"HTTP {status_code} on {route}")
+                runtime.client.log(
+                    f"sn_err_{ev_id}",
+                    now,
+                    {
+                        "message": "sanic.request.server_error",
+                        "level": "error",
+                        "logger": "sanic.middleware",
+                        "metadata": {**meta, "errorType": type(err).__name__},
+                    },
+                )
+                runtime.client.issue(
+                    f"sn_iss_{ev_id}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        err,
+                        title=f"{type(err).__name__}: {method} {route}",
+                        message=sanitize_text(str(err)) or "[redacted]",
+                        mechanism="sanic.middleware",
+                        handled=False,
+                        metadata=meta,
+                    ),
+                )
+                request.ctx.logbrew_issue_recorded = True
+        finally:
+            if cm is not None:
+                cm.__exit__(None, None, None)
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线及通过 CLI 或 MCP 验证上报与脱敏</h2>
+
+使用 `pytest` 和 `sanic-testing`（`app.test_client`）对 `install_logbrew` 与 `LogBrewErrorHandler` 进行离线验证：在 `127.0.0.1:0` 上启动本地 `http.server.ThreadingHTTPServer`，并将 `http://127.0.0.1:<port>/v1/events` 作为 `events_endpoint` 传入，确保零遥测离开本机。发送 6 个请求：`/healthz`、携带入站 W3C `traceparent` 与 `Authorization: Bearer ...` 请求头的 `/api/v1/orders/ord_42?token=qs_secret_777`、含测试用 bearer 令牌与邮箱的 `400` `BadRequest`、含测试邮箱的 `404` `NotFound`、未匹配的 `404` 路径，以及含测试凭据的链式 `500` 异常。每次 `app.test_client` 周期都会触发 `@app.after_server_stop` 并刷空 `client.shutdown()`。断言本地接收端收到 `GET /api/v1/orders/<order_id:str>` Span 与 `http.server.duration` 指标、Span 与应用日志中的原始 `traceId`、`400` 及两个 `404` 请求对应 `0` 个问题的 `warning` 日志（未匹配路径映射为 `"/unmatched"` 和 `"Route not found"`）、`exceptionChain` 全部标记 `messageState: "redacted"` 的恰好 `1` 个聚合 `5xx` 问题、`/healthz` 对应 `0` 条事件且无任何测试敏感信息泄露。服务端脱敏规则请见[安全采集](/zh-Hans/guides/safe-capture)。
+
+配置好 `LOGBREW_SERVER_API_KEY` 并启动 Sanic（`sanic app:create_app --factory --workers=4`）后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 确认接入并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+通过[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)将任意 AI 编程智能体连接到托管的 LogBrew MCP 服务器 `https://logbrew.co/mcp`，将 `http.server.duration` 尖峰、`sanic.http_exception` 警告与聚合 `5xx` 问题直接关联到请求的 `traceId`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Span 和指标名称出现 `/api/v1/orders/ord_42` 这类高基数路径 | 遥测读取了 `request.path` 而非 Sanic 匹配的 URI 模板。 | 读取 `request.uri_template`（回退 `request.route.path`，未匹配 `404` 回退 `"/unmatched"`）。 |
+| 每个未捕获 `500` 错误生成两个 LogBrew 问题 | `LogBrewErrorHandler` 与 `@app.on_response` 对同一请求都调用了 `client.issue(...)`。 | 在 `LogBrewErrorHandler.default` 中设置 `request.ctx.logbrew_issue_recorded = True`，并在 `@app.on_response` 中检查该标记。 |
+| 异常凭据或未匹配原始 URL 出现在日志或问题中 | 记录了未清洗的 `str(exception)`，或将 `LogBrewLoggingHandler` 挂到了根日志器或 `sanic.error`。 | 传入 `message=sanitize_text(str(exception)) or "[redacted]"`，将未匹配 `404` 原因替换为 `"Route not found"`，且仅将 `LogBrewLoggingHandler` 挂载到应用日志器。 |
+| 活跃链路上下文串扰到同一工作进程的下一个请求 | `@app.on_request` 进入的 `use_logbrew_trace(trace)` 在 `@app.on_response` 报错或提前返回时未退出。 | 将上下文管理器保存在 `request.ctx.logbrew_trace_cm`，并始终在 `@app.on_response` 的 `finally` 中调用 `cm.__exit__(None, None, None)`。 |
+| 探活请求淹没链路追踪与耗时直方图 | `@app.on_request` 与 `@app.on_response` 将 `/healthz` 与业务路由一并埋点。 | 在 `EXCLUDED_PATHS` 中排除 `/healthz`，或为探活路由标记 `route.ctx.skip_logbrew = True`。 |
+| 工作进程重载时末尾 Span 丢失或 fork 后报错 | 在工作进程 fork 之前的导入阶段创建了 `LogBrewClient`，或 `@app.after_server_stop` 未执行 `client.shutdown()`。 | 使用 `--factory` 启动 Sanic，在 `@app.before_server_start` 中按 PID 创建客户端，并在 `@app.after_server_stop` 中调用 `runtime.shutdown()`。 |
+
+相关指南：[Litestar](/zh-Hans/guides/litestar)、[FastAPI](/zh-Hans/guides/fastapi)、[Django](/zh-Hans/guides/django)、[Dramatiq](/zh-Hans/guides/dramatiq)、[Flask](/zh-Hans/guides/flask)、[Uvicorn](/zh-Hans/guides/uvicorn)、[Gunicorn](/zh-Hans/guides/gunicorn)、[Python 日志](/zh-Hans/guides/python-logging)、[Pytest](/zh-Hans/guides/pytest)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[安全采集](/zh-Hans/guides/safe-capture)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+</section>
