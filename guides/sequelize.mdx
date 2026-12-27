@@ -1,0 +1,369 @@
+---
+title: "Sequelize slow queries, errors, and pool metrics"
+sidebarTitle: "Sequelize"
+description: "Log Sequelize slow queries, ValidationError and DatabaseError codes, hooks, and pool metrics in LogBrew without bind PII or DSNs, and triage via CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Node.js services running Sequelize (`sequelize` `6.37.8`) over [PostgreSQL](/guides/postgresql) (`pg` `8.23.1`, `pg-hstore` `2.3.4`) or [MySQL](/guides/mysql) rely on models, transactions, hooks, and `sequelize-pool` to serve production traffic. Default Sequelize logging (`logging: console.log`) and `logQueryParameters: true` print raw bind parameters and interpolated SQL literals containing emails, tokens, and customer data, while `ValidationErrorItem.value`, `DatabaseError.parameters`, `DatabaseError.sql` literals, and `DATABASE_URL` strings can leak PII or credentials into logs. Combine `benchmark: true`, `logQueryParameters: false`, a redacting `logging(sql, timingMs)` callback, `beforeQuery` and `afterQuery` hooks, `databaseOperationWithLogBrewSpan()`, and bounded `sequelize.connectionManager.pool` metrics with `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`) so slow SQL templates, classified errors, and pool pressure reach LogBrew with zero PII or credential leaks.
+
+| Sequelize signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Slow and failed SQL | `benchmark: true`, `logQueryParameters: false`, redacting `logging(sql, timingMs)`, and `reportSequelizeError()` calling `captureLogBrewLog()` and `client.issue()` | `logs`, `issues` | Redacted SQL templates, `duration_ms`, `error_class`, `sqlstate`, failing field names, and `trace_id` with zero bind values |
+| Request DB spans | `databaseOperationWithLogBrewSpan()` around model queries or transactions | `traces` | Child `postgresql` spans linked to Express, Fastify, or [NestJS](/guides/nestjs) traces |
+| Hooks and pool saturation | `beforeQuery`/`afterQuery` active-query gauge plus bounded interval reading `sequelize.connectionManager.pool` via `client.metric()` | `metrics` | `size`, `available`, `using`, and `waiting` counts before `ConnectionAcquireTimeoutError` fires |
+| Zero-PII test | `createLogBrewNodeClient({ automaticDelivery: false })`, `client.previewJson()`, and `RecordingTransport.alwaysAccept()` | Local test | Proves synthetic emails, `ValidationErrorItem.value`, `DatabaseError.parameters`, and `DATABASE_URL` passwords stay out of queued batches |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js `20+` with `sequelize` (`6.37.8`), `pg` (`8.23.1`), `pg-hstore` (`2.3.4`), `@logbrew/node` (`0.1.40`), and `@logbrew/sdk` (`0.1.60`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works; a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Keep `LOGBREW_SERVER_API_KEY` and `DATABASE_URL` in your secret store or an owner-only `0600` file, never in source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+export DATABASE_URL="postgres://app:replace_me@127.0.0.1:5432/orders"
+npm install sequelize pg pg-hstore @logbrew/node @logbrew/sdk
+```
+
+In a Bun project, install the same packages with `bun add`. When `serverApiKey` is omitted in `createLogBrewNodeClient()`, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Log slow queries, hooks, and errors without PII</h2>
+
+Enable `benchmark: true` and keep `logQueryParameters: false` in `new Sequelize(...)` so Sequelize passes `(sql, timingMs)` to `logging` without appending raw bind arrays. Because Sequelize ORM queries still interpolate string and numeric literals into `sql`, strip the `Executing (...):` prefix and replace single-quoted and numeric literals with `?` before sending slow SQL to LogBrew. Attach `sequelize.addHook("beforeQuery", ...)` and `sequelize.addHook("afterQuery", ...)` to track active queries cleanly across every execution. In Sequelize v6 (`6.37.8`), `afterQuery` runs in `finally` and no `queryError` hook exists (v7 alpha only), so classify rejected `ValidationError`, `UniqueConstraintError`, `ForeignKeyConstraintError`, `ConnectionAcquireTimeoutError`, and `DatabaseError` instances through a shared helper that never reads `ValidationErrorItem.value`, `UniqueConstraintError.fields` values, `DatabaseError.parameters`, `DatabaseError.sql` literals, `parent.detail`, or `DATABASE_URL`.
+
+<Steps>
+  <Step title="Wire slow-query logging, query hooks, and error classification">
+    Save `src/sequelize-observability.ts` and `src/db.ts`. `createSequelizeLogger()` emits `sequelize.query.slow` only above `200` ms with redacted SQL templates, `attachSequelizeQueryHooks()` tracks live in-flight queries via `beforeQuery` and `afterQuery`, and `reportSequelizeError()` logs structured error metadata plus a handled LogBrew issue. `findOrderStatus()` wraps model reads in `databaseOperationWithLogBrewSpan()` and closes Sequelize and LogBrew on `SIGTERM`.
+
+    <CodeGroup>
+
+    ```ts src/sequelize-observability.ts
+    import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import {
+      ConnectionAcquireTimeoutError, DatabaseError, ForeignKeyConstraintError,
+      UniqueConstraintError, ValidationError, type Sequelize
+    } from "sequelize";
+
+    type DriverErr = { code?: unknown; table?: unknown; constraint?: unknown };
+    const PG_CLASSES: Record<string, string> = {
+      "23505": "unique_violation", "23503": "foreign_key_violation", "23514": "check_violation",
+      "40P01": "deadlock_detected", "40001": "serialization_failure", "57014": "query_canceled",
+      "53300": "too_many_connections"
+    };
+
+    export const sanitizeSql = (raw: string): string =>
+      raw.replace(/^Executing\s*\([^)]*\):\s*/u, "").replaceAll(/'(?:[^']|'')*'/gu, "?")
+        .replaceAll(/\b\d+(?:\.\d+)?\b/gu, "?").replaceAll(/\s+/gu, " ").trim().slice(0, 300);
+
+    export function classifySequelizeError(error: unknown) {
+      if (error instanceof ConnectionAcquireTimeoutError) {
+        return { errorClass: "connection_acquire_timeout", sqlstate: "POOL_TIMEOUT" };
+      }
+      if (error instanceof UniqueConstraintError) {
+        const d = error.parent as DriverErr | undefined;
+        const fields = Object.keys(error.fields ?? {}).slice(0, 10).join(",");
+        return {
+          errorClass: "unique_violation", sqlstate: typeof d?.code === "string" ? d.code : "23505",
+          ...(fields ? { fields } : {}),
+          ...(typeof d?.constraint === "string" ? { constraint: d.constraint } : {})
+        };
+      }
+      if (error instanceof ValidationError) {
+        const fields = error.errors.slice(0, 10)
+          .map((item) => `${item.path || "field"}:${item.validatorKey || item.type || "invalid"}`).join(",");
+        return { errorClass: "validation_error", sqlstate: "VALIDATION", ...(fields ? { fields } : {}) };
+      }
+      if (error instanceof ForeignKeyConstraintError) {
+        const d = error.parent as DriverErr | undefined;
+        return {
+          errorClass: "foreign_key_violation", sqlstate: typeof d?.code === "string" ? d.code : "23503",
+          ...(typeof d?.table === "string" ? { table: d.table } : {}),
+          ...(typeof d?.constraint === "string" ? { constraint: d.constraint } : {})
+        };
+      }
+      if (error instanceof DatabaseError) {
+        const d = error.parent as DriverErr | undefined;
+        const code = typeof d?.code === "string" ? d.code : "";
+        return {
+          errorClass: PG_CLASSES[code] ?? (code ? "driver_error" : "database_error"),
+          sqlstate: code || "UNKNOWN",
+          ...(typeof d?.table === "string" ? { table: d.table } : {}),
+          ...(typeof d?.constraint === "string" ? { constraint: d.constraint } : {})
+        };
+      }
+      return { errorClass: "sequelize_error", sqlstate: "UNKNOWN" };
+    }
+
+    export function createSequelizeLogger(client: LogBrewClient, dbName: string, slowMs = 200) {
+      return (sql: string, timingMs?: number): void => {
+        if (typeof timingMs !== "number" || timingMs < slowMs) return;
+        const trace = getActiveLogBrewTrace();
+        captureLogBrewLog(client, {
+          message: "sequelize.query.slow", level: "warn", logger: "sequelize",
+          metadata: {
+            db_system: "postgresql", db_name: dbName, sql: sanitizeSql(sql),
+            duration_ms: Math.round(timingMs),
+            ...(trace ? { trace_id: trace.traceId } : {})
+          }
+        });
+      };
+    }
+
+    export function attachSequelizeQueryHooks(sequelize: Sequelize, client: LogBrewClient, dbName: string): () => void {
+      let activeQueries = 0;
+      const metadata = { db_system: "postgresql", db_name: dbName };
+      const emit = () => client.metric({
+        name: "sequelize.queries.active", kind: "gauge", value: activeQueries,
+        unit: "queries", temporality: "instant", metadata
+      });
+      sequelize.addHook("beforeQuery", "logbrewBeforeQuery", () => { activeQueries += 1; emit(); });
+      sequelize.addHook("afterQuery", "logbrewAfterQuery", () => {
+        activeQueries = Math.max(0, activeQueries - 1); emit();
+      });
+      return () => {
+        sequelize.removeHook("beforeQuery", "logbrewBeforeQuery");
+        sequelize.removeHook("afterQuery", "logbrewAfterQuery");
+      };
+    }
+
+    export function reportSequelizeError(client: LogBrewClient, dbName: string, error: unknown, operation: string): void {
+      const info = classifySequelizeError(error);
+      const trace = getActiveLogBrewTrace();
+      const metadata = {
+        db_system: "postgresql", db_name: dbName, operation,
+        error_class: info.errorClass, sqlstate: info.sqlstate,
+        ...("fields" in info && info.fields ? { fields: info.fields } : {}),
+        ...("table" in info && info.table ? { table_name: info.table } : {}),
+        ...("constraint" in info && info.constraint ? { constraint_name: info.constraint } : {}),
+        ...(trace ? { trace_id: trace.traceId } : {})
+      };
+      captureLogBrewLog(client, { message: "sequelize.query.failed", level: "error", logger: "sequelize", metadata });
+      client.issue(createIssueAttributesFromError(new Error(`sequelize query failed: ${info.errorClass}`), {
+        mechanism: "sequelize.query", handled: true, metadata
+      }));
+    }
+    ```
+
+    ```ts src/db.ts
+    import { DataTypes, Sequelize } from "sequelize";
+    import { createLogBrewNodeClient, databaseOperationWithLogBrewSpan } from "@logbrew/node";
+    import {
+      attachSequelizeQueryHooks, createSequelizeLogger, reportSequelizeError
+    } from "./sequelize-observability";
+
+    export const logbrew = createLogBrewNodeClient();
+    export const sequelize = new Sequelize(process.env.DATABASE_URL ?? "", {
+      dialect: "postgres",
+      benchmark: true,
+      logQueryParameters: false,
+      pool: { max: 25, min: 2, acquire: 30_000, idle: 10_000 },
+      logging: createSequelizeLogger(logbrew, "orders", 200)
+    });
+
+    const detachHooks = attachSequelizeQueryHooks(sequelize, logbrew, "orders");
+    export const Order = sequelize.define("Order", {
+      id: { type: DataTypes.UUID, primaryKey: true },
+      status: { type: DataTypes.STRING, allowNull: false }
+    }, { tableName: "orders", timestamps: false });
+
+    export async function findOrderStatus(orderId: string): Promise<string | null> {
+      try {
+        return await databaseOperationWithLogBrewSpan("orders.find_status", {
+          client: logbrew, system: "postgresql", operationKind: "SELECT", databaseName: "orders",
+          statementTemplate: "SELECT status FROM orders WHERE id = $1 LIMIT 1",
+          operation: async () => {
+            const row = await Order.findByPk(orderId, { attributes: ["status"] });
+            return row ? String(row.get("status")) : null;
+          }
+        });
+      } catch (err) {
+        reportSequelizeError(logbrew, "orders", err, "orders.find_status");
+        throw err;
+      }
+    }
+
+    process.once("SIGTERM", async () => {
+      detachHooks();
+      await sequelize.close();
+      await logbrew.shutdown();
+    });
+    ```
+
+    </CodeGroup>
+
+    **Checkpoint:** run a query slower than `200` ms or trigger a unique-constraint failure in staging. LogBrew receives `sequelize.query.slow` or `sequelize.query.failed` with redacted SQL, `error_class`, and `sqlstate`, linked to the `postgresql` span with zero bind values or SQL literals.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Track pool metrics and verify zero PII</h2>
+
+Pool saturation appears before callers hit `ConnectionAcquireTimeoutError`: `waiting` climbs when concurrent requests exhaust `pool.max`, while `available` drops to zero. Sample `sequelize.connectionManager.pool` (`size`, `available`, `using`, `waiting`) on a bounded interval with `client.metric()`, and prove offline in tests that synthetic SQL literals, `ValidationErrorItem.value`, `DatabaseError.parameters`, `parent.detail`, and `DATABASE_URL` credentials stay out of queued batches using `client.previewJson()` and `RecordingTransport.alwaysAccept()`.
+
+<CodeGroup>
+
+```ts src/pool-metrics.ts
+import type { Sequelize } from "sequelize";
+import type { LogBrewClient } from "@logbrew/sdk";
+
+type SequelizePool = { size: number; available: number; using: number; waiting: number };
+
+export function startSequelizePoolMetrics(
+  sequelize: Sequelize, client: LogBrewClient, dbName: string, intervalMs = 30_000
+): () => void {
+  const timer = setInterval(() => {
+    const cm = sequelize.connectionManager as { pool?: Partial<SequelizePool> } | undefined;
+    const pool = cm?.pool;
+    if (!pool || typeof pool.size !== "number" || typeof pool.available !== "number" ||
+        typeof pool.using !== "number" || typeof pool.waiting !== "number") return;
+    const metadata = { db_system: "postgresql", db_name: dbName };
+    const emit = (name: string, value: number) =>
+      client.metric({ name, kind: "gauge", value, unit: "connections", temporality: "instant", metadata });
+    emit("sequelize.pool.connections.size", pool.size);
+    emit("sequelize.pool.connections.available", pool.available);
+    emit("sequelize.pool.connections.using", pool.using);
+    emit("sequelize.pool.connections.waiting", pool.waiting);
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+```
+
+```ts tests/sequelize-privacy.test.ts
+import assert from "node:assert/strict";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import {
+  ConnectionAcquireTimeoutError, DatabaseError, UniqueConstraintError,
+  ValidationError, ValidationErrorItem
+} from "sequelize";
+import { createSequelizeLogger, reportSequelizeError } from "../src/sequelize-observability";
+
+const client = createLogBrewNodeClient({ serverApiKey: "lbw_ingest_example", automaticDelivery: false });
+const logSlow = createSequelizeLogger(client, "orders", 200);
+const secretEmail = "SYNTHETIC_SECRET_EMAIL";
+const secretParam = "SYNTHETIC_BIND_SECRET";
+const secretVal = "SYNTHETIC_VALIDATION_SECRET";
+const secretDsn = "postgres://app:SYNTHETIC_DSN_PASS@127.0.0.1:5432/orders";
+
+logSlow(`Executing (default): SELECT "id" FROM "orders" WHERE "email" = '${secretEmail}' AND "total" = 4299`, 265);
+const pgParent = Object.assign(new Error(`Key (email)=(${secretEmail}) already exists.`), {
+  code: "23505", detail: `Key (email)=(${secretEmail}) already exists.`,
+  sql: `INSERT INTO "orders" ("email") VALUES ('${secretEmail}')`,
+  parameters: [secretParam], table: "orders", constraint: "orders_email_key"
+});
+reportSequelizeError(client, "orders", new UniqueConstraintError({
+  parent: pgParent, original: pgParent, fields: { email: secretEmail }
+}), "orders.create");
+reportSequelizeError(client, "orders", new ValidationError("Validation error", [
+  new ValidationErrorItem("invalid", "Validation error", "email", secretVal, null as never, "isEmail", "isEmail", [])
+]), "orders.create");
+reportSequelizeError(client, "orders", new ConnectionAcquireTimeoutError(new Error(`connect ${secretDsn}`)), "orders.find");
+reportSequelizeError(client, "orders", new DatabaseError(Object.assign(new Error("deadlock"), {
+  code: "40P01", sql: `UPDATE "orders" SET "note" = '${secretParam}'`, parameters: [secretParam]
+})), "orders.update");
+
+const preview = client.previewJson();
+assert.equal(preview.includes("sequelize.query.slow") && preview.includes("sequelize.query.failed"), true);
+assert.equal(preview.includes("unique_violation") && preview.includes("connection_acquire_timeout"), true);
+assert.equal(preview.includes(secretEmail) || preview.includes(secretParam) || preview.includes(secretVal) || preview.includes(secretDsn), false);
+assert.equal((await client.shutdown(RecordingTransport.alwaysAccept())).statusCode, 202);
+```
+
+</CodeGroup>
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Bind parameters off | Set `logQueryParameters: false` and pass `sanitizeSql(sql)` in `logging` | Stops raw bind arrays and interpolated SQL literals from entering LogBrew logs. |
+| Validation field names only | Map `ValidationError.errors` to `path:validatorKey`; drop `.value` | Captures which schema rule failed without logging raw user input. |
+| Safe database error codes | Read `parent.code`, `table`, `constraint`, and `Object.keys(fields)`; ignore `parameters`, `sql`, and `detail` | Captures `23505`, `23503`, and `40P01` causes without echoing conflicting row values. |
+| DSN exclusion | Classify `ConnectionAcquireTimeoutError` by class instead of raw message | Prevents `DATABASE_URL` credentials from reaching telemetry during pool or socket failures. |
+| Offline redaction test | Assert `client.previewJson()` and `RecordingTransport.alwaysAccept()` in CI | Catches accidental `logQueryParameters: true` or literal leaks before code deploys. |
+
+LogBrew also redacts `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` metadata keys server-side. See [Safe capture](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm API connectivity, authentication, project access, and ingest readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read Sequelize slow queries, pool metrics, traces, and issues">
+    Query `sequelize.query.slow` and `sequelize.query.failed` logs, inspect `sequelize-pool` gauges, read linked traces, or stream errors with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "sequelize.query" --since 15m --json
+    logbrew read metrics --name sequelize.pool.connections.waiting --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns `sequelize.query.slow` and `sequelize.query.failed` entries with redacted SQL, `error_class`, and `sqlstate`, `logbrew read metrics` returns `sequelize.pool.connections.waiting`, and `logbrew read traces` links `postgresql` spans to HTTP requests.
+  </Step>
+
+  <Step title="Triage slow queries and pool waits with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and `issues_investigate`) load immediately, while `logs_list`, `traces_list`, and `metrics_list` load on demand:
+
+    ```text
+    In my orders-api LogBrew project, group sequelize.query.slow and sequelize.query.failed logs from the last 24 hours by sql template, error_class, and sqlstate, compare timestamps against sequelize.pool.connections.waiting spikes, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Raw emails, tokens, or `DATABASE_URL` passwords appear in logs | Code enabled `logQueryParameters: true` or logged raw `sql`, `ValidationErrorItem.value`, `DatabaseError.parameters`, or `parent.detail`. | Keep `logQueryParameters: false`, log only `sanitizeSql(sql)` and structured error codes, and verify with `client.previewJson()`. |
+| `createSequelizeLogger` never logs slow SQL | `benchmark: true` was omitted, so `timingMs` is `undefined`. | Set `benchmark: true` alongside `logging` in `new Sequelize(...)`. |
+| `sequelize.addHook("queryError", ...)` throws at startup | Sequelize v6 (`6.37.8`) exposes `beforeQuery` and `afterQuery`, not `queryError`. | Use `beforeQuery` and `afterQuery` for lifecycle metrics and call `reportSequelizeError()` in your error handler. |
+| `sequelize.query.slow` logs lack `trace_id` | Sequelize ran outside an active `@logbrew/node` request trace context. | Register `@logbrew/node` HTTP middleware or a framework integration ahead of route handlers. |
+| `sequelize.pool.connections.waiting` rises and `ConnectionAcquireTimeoutError` fires | `pool.max` is exhausted by slow queries or unclosed unmanaged transactions. | Add missing indexes, prefer managed `sequelize.transaction(async (t) => ...)` callbacks, and tune `pool.max` and `pool.acquire`. |
+| Migration scripts or workers drop final errors on exit | Process exited before buffered LogBrew batches flushed. | Stop pool sampling, detach hooks, call `await sequelize.close()`, and call `await logbrew.shutdown()` in `finally` or `SIGTERM`. |
+
+Related docs: [TypeORM](/guides/typeorm), [Prisma](/guides/prisma), [Drizzle ORM](/guides/drizzle), [Kysely](/guides/kysely), [Mongoose](/guides/mongoose), [PostgreSQL](/guides/postgresql), [MySQL](/guides/mysql), [NestJS](/guides/nestjs), [Node.js logging](/guides/node-logging), [Go GORM](/guides/gorm), [Rust SQLx](/guides/sqlx), [SQLAlchemy](/guides/sqlalchemy), [Safe capture](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Live tail](/guides/live-tail), [OpenTelemetry (OTLP)](/guides/opentelemetry), [SDK integration](/guides/sdk-ingestion), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Trace ID propagation guide](https://logbrew.co/en/guides/trace-id), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
