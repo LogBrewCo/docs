@@ -1,0 +1,351 @@
+---
+title: "Joi validation error logging and schema traces"
+sidebarTitle: "Joi"
+description: "Log Joi validation paths and rule types with @logbrew/node without leaking raw input or unknown keys, count failures, and verify with CLI and MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+TypeScript APIs, HTTP routers, and webhook consumers use Joi (`joi` 18.3.2) to validate untrusted objects with `Joi.object()`, `Joi.string()`, `Joi.number()`, and `schema.validate(input, { abortEarly: false, stripUnknown: true })` or `schema.validateAsync()`. Returning bare `400 Bad Request` responses hides which field broke after a client or upstream schema change. Logging a raw `ValidationError` is unsafe because Joi stores the complete raw payload in `error._original`, embeds raw values inside `error.annotate()`, `detail.context.value`, `detail.context.invalids`, and `string.pattern.base` messages, and copies caller-supplied unknown property names into `detail.path`, `detail.context.key`, `detail.context.child`, and `error.message` when `object.unknown` fires. This guide uses `@logbrew/node` `0.1.40`, `@logbrew/sdk` `0.1.60`, and `@logbrew/hono` `0.1.4` to log normalized dot-paths and rule types, count failures with `client.metric()`, classify request versus internal boundaries, and correlate logs with active traces without recording raw input or unknown keys.
+
+| Joi boundary | Recommended pattern | LogBrew destination | What it catches |
+| --- | --- | --- | --- |
+| Public API and webhook payloads (`request`) | `validate(input, { abortEarly: false, stripUnknown: true })` with `validateWithLogBrew()` | `logs`, `metrics`, and `traces` | Normalized dot-paths, `detail.type` rule codes, safe input types, `joi.validation.failures` counters, and active `trace_id` |
+| Hono v5 HTTP routes | `logbrewHonoMiddleware()` with `routePath(c)` | `traces`, `logs`, and `issues` | Matched route templates, 400 validation warnings, request duration metrics, and unhandled 5xx exceptions |
+| Startup config and internal contracts (`config`, `internal`) | `validateWithLogBrew(..., { boundary: "internal" })` or `validateAsyncWithLogBrew()` with `createIssueAttributesFromError()` | `logs`, `metrics`, and `issues` | Grouped boundary issues built from a safe error message plus active trace correlation via `getActiveLogBrewTrace()` |
+
+- **Keep raw input out of logs.** Read only `detail.path`, `detail.type`, and the JavaScript `typeof` of `detail.context.value` across `error.details`. Never log `error._original`, `error.annotate()`, `error.message`, `detail.message`, `detail.context.value`, `detail.context.invalids`, or `detail.context.key`.
+- **Normalize array indexes and unknown keys.** Convert numeric segments in `detail.path` such as `["items", 0, "qty"]` to `items.*.qty` and mask the final segment of `object.unknown` entries as `[unknown]` so schema drift queries group cleanly and caller-supplied keys never leak.
+- **Count and classify by boundary.** Emit a low-cardinality `joi.validation.failures` delta counter on every failure, keep untrusted `request` errors as warning logs, and promote only `config` or `internal` contract failures to issues.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js 18 or newer (or Bun) with TypeScript and `joi` 18.3.2.
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works for SDK ingestion, while a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` in a user-owned `0600` file or secret manager. Never commit ingest keys to source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create joi-api --kind server --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/joi-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/joi-api.server")"
+export LOGBREW_SERVICE_NAME="joi-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="joi-api@1.0.0"
+```
+
+Without `LOGBREW_SERVICE_NAME`, `@logbrew/node` reads the `name` field from your nearest `package.json`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Install and log Joi validation errors</h2>
+
+Pass `{ abortEarly: false, stripUnknown: true }` to `schema.validate()` or `schema.validateAsync()` at HTTP and webhook boundaries so Joi collects every failing field in `error.details` and strips unexpected properties before returning the validated object. Export `logJoiValidationError()`, `validateWithLogBrew()`, and `validateAsyncWithLogBrew()` so synchronous routes and async `.external()` validators emit identical allowlisted metadata, metrics, and boundary classification.
+
+<Steps>
+  <Step title="Install the packages">
+    ```bash
+    npm install joi @logbrew/sdk @logbrew/node
+    ```
+
+    In a Bun project, install the same packages with `bun add`. For a Hono v5 service (`hono` 5.0.6), also install `hono` and `@logbrew/hono` (`0.1.4`).
+  </Step>
+
+  <Step title="Build a privacy-safe helper and wire Hono or Node.js">
+    Save the reusable helper in `src/validate-joi.ts` for any Node.js, Bun, Express, Fastify, or worker handler, and wire it into a Hono v5 route in `src/hono-joi.ts`.
+
+    <CodeGroup>
+
+    ```ts src/validate-joi.ts
+    import Joi from "joi";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+
+    export interface CreateOrderInput {
+      customerId: string;
+      email: string;
+      items: Array<{ sku: string; qty: number }>;
+    }
+
+    export const createOrderSchema = Joi.object<CreateOrderInput>({
+      customerId: Joi.string().min(1).required(),
+      email: Joi.string().email().required(),
+      items: Joi.array()
+        .items(Joi.object({ sku: Joi.string().min(1).required(), qty: Joi.number().integer().min(1).required() }))
+        .min(1)
+        .required()
+    });
+
+    export type JoiBoundary = "request" | "internal" | "config";
+
+    export function normalizeJoiPath(detail: Joi.ValidationErrorItem): string {
+      if (detail.path.length === 0) return "root";
+      const segments = detail.path.map((segment) => (typeof segment === "number" ? "*" : String(segment)));
+      if (detail.type === "object.unknown") {
+        segments[segments.length - 1] = "[unknown]";
+      }
+      return segments.join(".");
+    }
+
+    export function safeReceivedType(detail: Joi.ValidationErrorItem): string {
+      const val: unknown = detail.context && "value" in detail.context ? detail.context.value : undefined;
+      if (val === null) return "null";
+      if (Array.isArray(val)) return "array";
+      return typeof val === "number" && Number.isNaN(val) ? "nan" : typeof val;
+    }
+
+    export function logJoiValidationError(
+      error: Joi.ValidationError,
+      client: LogBrewClient,
+      meta: { schemaName: string; route: string; boundary?: JoiBoundary }
+    ): void {
+      const boundary = meta.boundary ?? "request";
+      const details = error.details;
+      const paths = [...new Set(details.map(normalizeJoiPath))].slice(0, 5);
+      const rules = [...new Set(details.map((d) => d.type))].slice(0, 5);
+      const types = [...new Set(details.map(safeReceivedType))].slice(0, 5);
+      const firstPath = paths[0] ?? "root";
+      const firstRule = rules[0] ?? "unknown";
+      const metadata = {
+        schema: meta.schemaName,
+        route: meta.route,
+        boundary,
+        errorCount: details.length,
+        firstPath,
+        firstRule,
+        paths: paths.join(","),
+        rules: rules.join(","),
+        receivedTypes: types.join(",")
+      };
+
+      captureLogBrewLog(client, {
+        message: "joi.validation.failed",
+        level: boundary === "request" ? "warn" : "error",
+        logger: "joi",
+        metadata
+      });
+
+      client.metric({
+        name: "joi.validation.failures",
+        kind: "counter",
+        value: 1,
+        unit: "1",
+        temporality: "delta",
+        metadata: { schema: meta.schemaName, route: meta.route, boundary, firstRule }
+      });
+
+      if (boundary !== "request") {
+        const safeErr = new Error(`Joi ${boundary} validation failed: ${meta.schemaName} (${firstPath}:${firstRule})`);
+        safeErr.name = "JoiValidationBoundaryError";
+        client.issue(
+          createIssueAttributesFromError(safeErr, {
+            title: safeErr.message,
+            level: "error",
+            mechanism: "joi.validation",
+            trace: getActiveLogBrewTrace(),
+            fingerprint: `joi:${boundary}:${meta.schemaName}:${firstPath}:${firstRule}`,
+            metadata
+          })
+        );
+      }
+    }
+
+    export function validateWithLogBrew<T>(
+      schema: Joi.Schema<T>,
+      payload: unknown,
+      client: LogBrewClient,
+      meta: { schemaName: string; route: string; boundary?: JoiBoundary; stripUnknown?: boolean }
+    ): T | null {
+      const { error, value } = schema.validate(payload, {
+        abortEarly: false,
+        stripUnknown: meta.stripUnknown ?? true
+      });
+      if (error) {
+        logJoiValidationError(error, client, meta);
+        return null;
+      }
+      return value;
+    }
+
+    export async function validateAsyncWithLogBrew<T>(
+      schema: Joi.Schema<T>,
+      payload: unknown,
+      client: LogBrewClient,
+      meta: { schemaName: string; route: string; boundary?: JoiBoundary; stripUnknown?: boolean }
+    ): Promise<T | null> {
+      try {
+        return (await schema.validateAsync(payload, {
+          abortEarly: false,
+          stripUnknown: meta.stripUnknown ?? true
+        })) as T;
+      } catch (error) {
+        if (Joi.isError(error)) {
+          logJoiValidationError(error, client, meta);
+          return null;
+        }
+        throw error;
+      }
+    }
+    ```
+
+    ```ts src/hono-joi.ts
+    import { Hono } from "hono";
+    import { routePath } from "hono/route";
+    import { logbrewHonoErrorHandler, logbrewHonoMiddleware } from "@logbrew/hono";
+    import { createLogBrewNodeClient } from "@logbrew/node";
+    import { createOrderSchema, validateWithLogBrew } from "./validate-joi.js";
+
+    const client = createLogBrewNodeClient();
+    const app = new Hono();
+
+    app.use("*", logbrewHonoMiddleware({ client, captureRequestMetrics: true }));
+    app.onError(logbrewHonoErrorHandler({ fallback: (_err, c) => c.json({ error: "internal_error" }, 500) }));
+
+    app.post("/orders", async (c) => {
+      const body: unknown = await c.req.json().catch(() => null);
+      const order = validateWithLogBrew(createOrderSchema, body, client, {
+        schemaName: "createOrder",
+        route: `${c.req.method} ${routePath(c)}`,
+        boundary: "request"
+      });
+      if (!order) return c.json({ error: "validation_failed" }, 400);
+      return c.json({ ok: true, itemCount: order.items.length }, 201);
+    });
+
+    process.once("SIGTERM", async () => {
+      await client.shutdown();
+      process.exit(0);
+    });
+
+    export default app;
+    ```
+
+    </CodeGroup>
+
+    Start the server and send one invalid request to emit a correlated warning log and failure counter:
+
+    ```bash
+    curl -s -X POST http://127.0.0.1:3000/orders \
+      -H "Content-Type: application/json" \
+      -d '{"customerId":"cus_101","email":"not-an-email","items":[{"sku":"sku_1","qty":-2}]}'
+    ```
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Privacy controls and offline preview verification</h2>
+
+In `joi` 18.3.2, every `ValidationError` retains the full input payload in `error._original` and prints the entire object with inline markers in `error.annotate()`. Inside each `error.details` item, `detail.context.value` (and `detail.context.invalids` on rules such as `string.email`) holds the raw rejected input. When `string.pattern.base` fails, Joi writes the rejected string verbatim into `detail.message` and `error.message`. When `stripUnknown` is `false` (Joi's default), an `object.unknown` failure copies the caller-supplied unknown key name into `detail.path`, `detail.context.key`, `detail.context.child`, `detail.context.label`, and `error.message`. Use a flat scalar allowlist with `normalizeJoiPath()` and verify your helper offline with `RecordingTransport.alwaysAccept()` and `client.previewJson()` before deploying. See [Log redaction](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Flat scalar allowlist | Log only `schema`, `route`, `boundary`, `errorCount`, `firstPath`, `firstRule`, `paths`, `rules`, and `receivedTypes` | Keeps `error._original`, `error.annotate()`, `detail.context.value`, `detail.context.invalids`, `detail.message`, and `error.message` out of telemetry. |
+| Unknown key masking | Replace the final segment of `object.unknown` paths with `[unknown]` inside `normalizeJoiPath()` | Stops caller-supplied property names from leaking into `paths` or exploding field cardinality when `stripUnknown: false`. |
+| Safe boundary issues | Pass a synthetic `JoiValidationBoundaryError` into `createIssueAttributesFromError()` for `internal` and `config` boundaries | Prevents `string.pattern.base` values or `object.unknown` keys inside `error.message` from leaking into issue titles or exception messages. |
+| Offline preview test | `createLogBrewNodeClient({ transport: RecordingTransport.alwaysAccept(), automaticDelivery: false })` with `client.previewJson()` | Proves in CI that synthetic secrets and unknown keys never appear in serialized logs, metrics, or flushed batches. |
+| Contract drift alerts | `event_count` rule on `joi.validation.failed` or threshold alert on `joi.validation.failures` in [Alerting](/guides/alerting) | Alerts your team when a client release or webhook breaks a Joi schema contract. |
+
+Run a fast offline check with Bun or Node.js to confirm that rejected values and unknown keys stay out of the queued and flushed LogBrew payload:
+
+```ts scripts/verify-joi-privacy.ts
+import { createLogBrewNodeClient, createLogBrewTraceContext, runWithLogBrewTrace } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import { createOrderSchema, validateWithLogBrew } from "../src/validate-joi.js";
+
+const transport = RecordingTransport.alwaysAccept();
+const client = createLogBrewNodeClient({
+  serverApiKey: "lbw_ingest_preview_only",
+  transport,
+  automaticDelivery: false
+});
+
+const result = runWithLogBrewTrace(createLogBrewTraceContext(), () =>
+  validateWithLogBrew(
+    createOrderSchema,
+    {
+      customerId: "cus_101",
+      email: "SYNTHETIC_SECRET_EMAIL",
+      items: [{ sku: "sku_1", qty: "SYNTHETIC_SECRET_NUM", SYNTHETIC_SECRET_KEY: "SYNTHETIC_SECRET_VAL" }],
+      SYNTHETIC_SECRET_TOP_KEY: "SYNTHETIC_SECRET_TOP_VAL"
+    },
+    client,
+    { schemaName: "createOrder", route: "POST /orders", boundary: "request", stripUnknown: false }
+  )
+);
+
+const preview = client.previewJson();
+const response = await client.flush();
+if (result !== null || response.statusCode !== 202 || preview.includes("SYNTHETIC_SECRET")) {
+  throw new Error("Validation helper leaked rejected input or unknown key");
+}
+console.log(preview);
+```
+
+- **Never log `error._original` or `error.annotate()`.** Both serialize the complete incoming payload, including fields that passed validation and stripped unknown keys.
+- **Avoid dynamic map keys inside logged paths.** If a schema uses `Joi.object().pattern(...)` with user-controlled keys, collapse those dynamic segments before passing them to `captureLogBrewLog()`.
+- **Keep 400 responses out of 5xx issue alerts.** `logbrewHonoMiddleware()` sets `captureClientErrors` to `false` by default, so `request` boundary failures stay in warning logs, request spans, and `joi.validation.failures` counters while unhandled 5xx exceptions open issues.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor and inspect Joi logs, metrics, and traces">
+    Verify project readiness, warning logs, failure metrics, and correlated request spans with the [LogBrew CLI](/guides/cli) (`v0.1.102`):
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    logbrew read logs --service joi-api --search "joi.validation.failed" --since 15m --json
+    logbrew read metrics --service joi-api --search "joi.validation.failures" --since 15m --json
+    logbrew read traces --service joi-api --since 15m --json
+    logbrew read issues --service joi-api --since 15m --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` passes all seven readiness checks (api, auth, project, ingest_key, setup, telemetry, logs), `logbrew read logs` returns `joi.validation.failed` with `metadata.firstPath` set to `email`, `metadata.firstRule` set to `string.email`, `metadata.paths` set to `email,items.*.qty`, `metadata.rules` set to `string.email,number.min`, `metadata.receivedTypes` set to `string,number`, zero raw request values, and the same `traceId` as the `POST /orders` span, and `logbrew read metrics` shows `joi.validation.failures` with `value: 1`.
+  </Step>
+
+  <Step title="Investigate schema contract drift with hosted MCP">
+    Connect any AI coding agent to `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, 3 destructive), including `logs_list`, `traces_list`, `metrics_list`, and `issues_investigate`:
+
+    ```text
+    In my joi-api LogBrew project, group joi.validation.failed logs from the last 24 hours by schema, route, boundary, firstPath, and firstRule, compare against joi.validation.failures metrics, and check whether a recent release correlates with a spike. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Validation logs arrive without `trace_id` or `span_id` | `validateWithLogBrew()` ran before `logbrewHonoMiddleware()` or your HTTP middleware started the request trace. | Register `logbrewHonoMiddleware()` or HTTP request middleware before route handlers and validation hooks. |
+| Raw emails, regex values, or unknown keys appear in logs | Code logged `error._original`, `error.annotate()`, `error.message`, `detail.message`, `detail.context`, or raw `detail.path` on `object.unknown`. | Log only normalized `detail.path`, `detail.type`, and `safeReceivedType()` scalars via `logJoiValidationError()` and synthesize a safe `Error` for boundary issues. |
+| `errorCount` reports `1` and misses later invalid fields | Caller invoked `schema.validate(payload)` without `{ abortEarly: false }`, so Joi stopped on the first error. | Pass `{ abortEarly: false, stripUnknown: true }` in `validateWithLogBrew()` and `validateAsyncWithLogBrew()`. |
+| Path filters split into thousands of distinct values | Array item failures logged raw numeric segments such as `items.14.qty` or unmasked `object.unknown` keys. | Normalize numeric segments to `*` and `object.unknown` keys to `[unknown]` with `normalizeJoiPath()` before calling `captureLogBrewLog()`. |
+| Async `.external()` rules throw instead of logging | Handler called synchronous `schema.validate()` or caught errors without `Joi.isError(error)`. | Use `validateAsyncWithLogBrew()`, which awaits `schema.validateAsync()` and checks `Joi.isError(error)`. |
+| Final validation logs vanish during deploys | The process exited on `SIGTERM` before buffered SDK events flushed. | Call `await client.shutdown()` inside a `SIGTERM` handler before exiting. |
+
+Related docs: [Yup](/guides/yup), [Zod](/guides/zod), [TypeBox](/guides/typebox), [Valibot](/guides/valibot), [ArkType](/guides/arktype), [Hono](/guides/hono), [Fastify](/guides/fastify), [Express logger](/guides/express-logging), [Node.js logging](/guides/node-logging), [Bun](/guides/bun), [Pydantic](/guides/pydantic), [Log redaction](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Pino logger guide](https://logbrew.co/en/guides/pino-logger), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
