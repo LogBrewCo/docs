@@ -1,0 +1,440 @@
+---
+title: "Mongoose slow queries, errors, and pool metrics"
+sidebarTitle: "Mongoose"
+description: "Monitor Mongoose queries, model spans, ValidationError codes, and CMAP pool metrics in LogBrew without document PII or URIs, and triage via CLI or MCP."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier and no card needed.
+
+Node.js services running Mongoose (`mongoose` `9.13.6`, bundled `mongodb` driver `~7.9`) over [MongoDB](/guides/mongodb) rely on schemas, models, middleware, and the driver's connection pool to serve production traffic. Enabling `mongoose.set("debug", true)` prints raw filters and documents containing emails, tokens, and customer payloads, while `ValidationError.errors[field].value`, `CastError.value`, `MongoServerError.errmsg`, and `MONGODB_URI` strings can leak PII or credentials into logs. Combine `instrumentLogBrewMongooseModel()` from `@logbrew/node` (`0.1.40`), `monitorCommands: true` on `mongoose.connect()`, structured error classification, and CMAP pool metrics with `@logbrew/sdk` (`0.1.60`) so slow commands, model spans, classified errors, and pool pressure reach LogBrew with zero document PII or credential leaks.
+
+| Mongoose signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Slow and failed commands | `monitorCommands: true` with `commandStarted`, `commandSucceeded`, and `commandFailed` calling `captureLogBrewLog()` and `client.issue()` | `logs`, `issues` | Allowlisted `command_name`, `db_name`, `collection`, `duration_ms`, numeric `code`, `code_name`, and `trace_id` with zero raw filters |
+| Model and request spans | `instrumentLogBrewMongooseModel()` per model or `databaseOperationWithLogBrewSpan()` around multi-step work | `traces` | Child `mongoose` spans with model, collection, operation kind, and result count linked to active HTTP traces |
+| Connection and CMAP pool health | `mongoose.connection` lifecycle listeners plus `connectionCheckedOut`, `connectionCheckOutFailed`, and `connectionPoolCleared` via `client.metric()` | `logs`, `metrics` | `in_use` gauges, checkout latency, pool checkout timeouts, disconnects, and failover clears |
+| Zero-PII privacy test | `createLogBrewNodeClient({ automaticDelivery: false })`, `client.previewJson()`, and `RecordingTransport.alwaysAccept()` | Local test | Proves synthetic filter emails, `ValidationError` values, `E11000` keys, and `MONGODB_URI` passwords never enter queued batches |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+- Use Node.js `20.19+` (`mongoose` `9.13.6` engine requirement) with `@logbrew/node` (`0.1.40`) and `@logbrew/sdk` (`0.1.60`).
+- Create a project and a `server` ingest key (`lbw_ingest_...`) with the [LogBrew CLI](/guides/cli) (`v0.1.102`). An `sdk` key also works; a `read` key can only query telemetry. See [Project key kinds](/guides/verify-setup#project-key-kinds).
+- Store `LOGBREW_SERVER_API_KEY` and `MONGODB_URI` in your secret store or an owner-only `0600` file, never in source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime node --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="orders-api@1.0.0"
+export MONGODB_URI="mongodb://app:replace_me@127.0.0.1:27017/orders?authSource=admin"
+npm install mongoose @logbrew/node @logbrew/sdk
+```
+
+In a Bun project, install the same packages with `bun add`. When `serverApiKey` is omitted in `createLogBrewNodeClient()`, `@logbrew/node` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Monitor Mongoose commands, model spans, and errors</h2>
+
+Keep `mongoose.set("debug", true)` disabled in production because Mongoose debug output prints raw filter predicates, updates, and document payloads. Instead, enable `monitorCommands: true` in `mongoose.connect()` so the underlying `MongoClient` emits `commandStarted`, `commandSucceeded`, and `commandFailed` events, extract only the allowlisted command verb and collection name from `commandStarted`, and classify `ValidationError`, `CastError`, and `MongoServerError` by structured fields instead of raw `value`, `keyValue`, or `errmsg` text. Wrap each application model with `instrumentLogBrewMongooseModel()` for automatic model, query, and document spans with zero global patching.
+
+<Steps>
+  <Step title="Wire command monitoring, error classification, and model spans">
+    Save `src/mongoose-observability.ts` and `src/db.ts`. `attachMongooseObservability()` tracks allowlisted CRUD commands in a bounded map (`4096` entries), logs `mongoose.command.slow` warnings, reports classified `mongoose.command.failed` errors without raw document fields, and records `mongoose.connection` lifecycle transitions without logging `MONGODB_URI`. `src/db.ts` connects with `monitorCommands: true`, instruments the `Order` model with `instrumentLogBrewMongooseModel()`, wraps multi-step queries with `databaseOperationWithLogBrewSpan()`, and flushes LogBrew cleanly on `SIGTERM`.
+
+    <CodeGroup>
+
+    ```ts src/mongoose-observability.ts
+    import { captureLogBrewLog, getActiveLogBrewTrace } from "@logbrew/node";
+    import { createIssueAttributesFromError, type LogBrewClient } from "@logbrew/sdk";
+    import mongoose, { type Connection } from "mongoose";
+
+    const ALLOWED_COMMANDS = new Set([
+      "aggregate", "bulkWrite", "count", "delete", "distinct",
+      "find", "findAndModify", "getMore", "insert", "update"
+    ]);
+    const MONGO_CODES: Record<number, string> = {
+      11000: "duplicate_key", 50: "max_time_ms_expired", 112: "write_conflict",
+      189: "primary_stepped_down", 11600: "interrupted_at_shutdown"
+    };
+    const MAX_INFLIGHT = 4096;
+
+    type MongoErrLike = { code?: unknown; codeName?: unknown; errorLabels?: unknown };
+
+    export function classifyMongooseError(error: unknown) {
+      if (error instanceof mongoose.Error.ValidationError) {
+        const fields = Object.entries(error.errors).slice(0, 10)
+          .map(([path, item]) => `${path}:${item.kind || "invalid"}`).join(",");
+        return { errorClass: "validation_error", code: 0, codeName: "ValidationError", fields };
+      }
+      if (error instanceof mongoose.Error.CastError) {
+        return {
+          errorClass: "cast_error", code: 0, codeName: "CastError",
+          fields: `${error.path}:${error.kind || "cast"}`
+        };
+      }
+      const err = (error ?? {}) as MongoErrLike;
+      const code = typeof err.code === "number" ? err.code : 0;
+      const codeName = typeof err.codeName === "string" ? err.codeName : "UnknownMongoError";
+      const labels = Array.isArray(err.errorLabels)
+        ? err.errorLabels.filter((v): v is string => typeof v === "string").slice(0, 6).join(",") : "";
+      return {
+        errorClass: MONGO_CODES[code] ?? (code ? "mongo_server_error" : "mongoose_error"),
+        code, codeName, ...(labels ? { errorLabels: labels } : {})
+      };
+    }
+
+    export function attachMongooseObservability(
+      connection: Connection, client: LogBrewClient, dbName: string, slowMs = 200
+    ): () => void {
+      const mongoClient = connection.getClient();
+      const inflight = new Map<number, { command: string; collection: string }>();
+
+      const onStarted = (event: { requestId: number; commandName: string; command: Record<string, unknown> }) => {
+        if (!ALLOWED_COMMANDS.has(event.commandName) || inflight.size >= MAX_INFLIGHT) return;
+        const target = event.command?.[event.commandName];
+        const collection = typeof target === "string" ? target.slice(0, 80) : "unknown";
+        inflight.set(event.requestId, { command: event.commandName, collection });
+      };
+
+      const onSucceeded = (event: { requestId: number; duration: number }) => {
+        const entry = inflight.get(event.requestId);
+        if (!entry) return;
+        inflight.delete(event.requestId);
+        if (event.duration < slowMs) return;
+        const trace = getActiveLogBrewTrace();
+        captureLogBrewLog(client, {
+          message: "mongoose.command.slow", level: "warn", logger: "mongoose",
+          metadata: {
+            db_system: "mongodb", db_name: dbName, command_name: entry.command,
+            collection: entry.collection, duration_ms: Math.round(event.duration),
+            ...(trace ? { trace_id: trace.traceId } : {})
+          }
+        });
+      };
+
+      const onFailed = (event: { requestId: number; commandName: string; duration: number; failure: Error }) => {
+        const entry = inflight.get(event.requestId);
+        inflight.delete(event.requestId);
+        const info = classifyMongooseError(event.failure);
+        const trace = getActiveLogBrewTrace();
+        const metadata = {
+          db_system: "mongodb", db_name: dbName, command_name: entry?.command ?? event.commandName,
+          collection: entry?.collection ?? "unknown", duration_ms: Math.round(event.duration),
+          error_class: info.errorClass, error_code: info.code, code_name: info.codeName,
+          ...(info.errorLabels ? { error_labels: info.errorLabels } : {}),
+          ...(trace ? { trace_id: trace.traceId } : {})
+        };
+        captureLogBrewLog(client, { message: "mongoose.command.failed", level: "error", logger: "mongoose", metadata });
+        client.issue(createIssueAttributesFromError(new Error(`mongoose command failed: ${info.errorClass}`), {
+          mechanism: "mongoose.command", handled: true, metadata
+        }));
+      };
+
+      const logState = (state: string, level: "info" | "warn" | "error") => () => {
+        captureLogBrewLog(client, {
+          message: `mongoose.connection.${state}`, level, logger: "mongoose",
+          metadata: { db_system: "mongodb", db_name: dbName, ready_state: connection.readyState }
+        });
+      };
+
+      const onConnected = logState("connected", "info");
+      const onDisconnected = logState("disconnected", "warn");
+      const onReconnected = logState("reconnected", "info");
+      const onConnError = (err: unknown) => {
+        const info = classifyMongooseError(err);
+        captureLogBrewLog(client, {
+          message: "mongoose.connection.error", level: "error", logger: "mongoose",
+          metadata: { db_system: "mongodb", db_name: dbName, error_class: info.errorClass, error_code: info.code }
+        });
+      };
+
+      mongoClient.on("commandStarted", onStarted);
+      mongoClient.on("commandSucceeded", onSucceeded);
+      mongoClient.on("commandFailed", onFailed);
+      connection.on("connected", onConnected);
+      connection.on("disconnected", onDisconnected);
+      connection.on("reconnected", onReconnected);
+      connection.on("error", onConnError);
+
+      return () => {
+        mongoClient.off("commandStarted", onStarted);
+        mongoClient.off("commandSucceeded", onSucceeded);
+        mongoClient.off("commandFailed", onFailed);
+        connection.off("connected", onConnected);
+        connection.off("disconnected", onDisconnected);
+        connection.off("reconnected", onReconnected);
+        connection.off("error", onConnError);
+        inflight.clear();
+      };
+    }
+    ```
+
+    ```ts src/db.ts
+    import mongoose, { Schema } from "mongoose";
+    import {
+      createLogBrewNodeClient,
+      databaseOperationWithLogBrewSpan,
+      instrumentLogBrewMongooseModel
+    } from "@logbrew/node";
+    import { attachMongooseObservability, classifyMongooseError } from "./mongoose-observability";
+
+    export const logbrew = createLogBrewNodeClient();
+    const orderSchema = new Schema({ customerId: String, status: String }, { collection: "orders" });
+    export const Order = mongoose.model("Order", orderSchema);
+
+    let detachObserver: (() => void) | undefined;
+    let modelHandle: ReturnType<typeof instrumentLogBrewMongooseModel> | undefined;
+
+    export async function connectDatabase(): Promise<void> {
+      await mongoose.connect(process.env.MONGODB_URI ?? "", {
+        monitorCommands: true,
+        maxPoolSize: 25,
+        serverSelectionTimeoutMS: 5_000,
+        socketTimeoutMS: 10_000
+      });
+      detachObserver = attachMongooseObservability(mongoose.connection, logbrew, "orders", 200);
+      modelHandle = instrumentLogBrewMongooseModel(Order, {
+        client: logbrew,
+        databaseName: "orders",
+        metadata: { feature: "orders" }
+      });
+    }
+
+    export async function findOrderStatus(orderId: string): Promise<string | null> {
+      try {
+        const doc = await Order.findById(orderId).select("status").lean().exec();
+        return doc?.status ?? null;
+      } catch (error) {
+        const info = classifyMongooseError(error);
+        if (info.errorClass === "cast_error") return null;
+        throw error;
+      }
+    }
+
+    export async function archiveOrderBatch(status: string): Promise<number> {
+      return databaseOperationWithLogBrewSpan("orders.archive_batch", {
+        client: logbrew, system: "mongodb", operationKind: "updateMany", databaseName: "orders",
+        statementTemplate: "orders.updateMany({ status }, { $set: { archived: true } })",
+        operation: async () => (await Order.updateMany({ status }, { $set: { archived: true } }).exec()).modifiedCount
+      });
+    }
+
+    process.once("SIGTERM", async () => {
+      detachObserver?.();
+      modelHandle?.uninstall();
+      await mongoose.disconnect();
+      await logbrew.shutdown();
+    });
+    ```
+
+    </CodeGroup>
+
+    **Checkpoint:** run a slow query over `200` ms or trigger a duplicate-key (`11000`) insert in staging. LogBrew receives `mongoose.command.slow` or `mongoose.command.failed` containing `command_name`, `collection`, `duration_ms`, and `error_class`, plus child `mongoose` spans from `instrumentLogBrewMongooseModel()` with zero raw filters or document values.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Track CMAP pool metrics and verify zero PII</h2>
+
+Connection pool exhaustion surfaces in MongoDB's Connection Monitoring and Pooling (CMAP) events before application requests time out. Subscribe to `connectionCheckedOut`, `connectionCheckedIn`, `connectionCheckOutFailed`, and `connectionPoolCleared` on `mongoose.connection.getClient()` to emit `client.metric()` gauges and counters, and verify offline in CI that synthetic filter emails, `ValidationError` field values, `E11000` duplicate keys, and `MONGODB_URI` credentials never appear in queued batches via `client.previewJson()` and `RecordingTransport.alwaysAccept()`.
+
+<CodeGroup>
+
+```ts src/pool-metrics.ts
+import { captureLogBrewLog } from "@logbrew/node";
+import type { LogBrewClient } from "@logbrew/sdk";
+import type { Connection } from "mongoose";
+
+export function attachMongoosePoolMetrics(
+  connection: Connection, client: LogBrewClient, dbName: string, slowCheckoutMs = 100
+): () => void {
+  const mongoClient = connection.getClient();
+  const metadata = { db_system: "mongodb", db_name: dbName };
+  let inUse = 0;
+
+  const emitInUse = () => client.metric({
+    name: "mongoose.pool.connections.in_use", kind: "gauge",
+    value: inUse, unit: "connections", temporality: "instant", metadata
+  });
+
+  const onCheckedOut = (event: { durationMS: number }) => {
+    inUse += 1;
+    emitInUse();
+    if (event.durationMS >= slowCheckoutMs) {
+      captureLogBrewLog(client, {
+        message: "mongoose.pool.checkout.slow", level: "warn", logger: "mongoose-pool",
+        metadata: { ...metadata, duration_ms: Math.round(event.durationMS), in_use: inUse }
+      });
+    }
+  };
+
+  const onCheckedIn = () => {
+    inUse = Math.max(0, inUse - 1);
+    emitInUse();
+  };
+
+  const onCheckoutFailed = (event: { reason: string; durationMS: number }) => {
+    client.metric({
+      name: "mongoose.pool.checkout.failed", kind: "counter", value: 1,
+      unit: "events", temporality: "delta", metadata: { ...metadata, reason: event.reason }
+    });
+    captureLogBrewLog(client, {
+      message: "mongoose.pool.checkout.failed", level: "error", logger: "mongoose-pool",
+      metadata: { ...metadata, reason: event.reason, duration_ms: Math.round(event.durationMS) }
+    });
+  };
+
+  const onPoolCleared = (event: { interruptInUseConnections?: boolean }) => {
+    inUse = 0;
+    emitInUse();
+    captureLogBrewLog(client, {
+      message: "mongoose.pool.cleared", level: "warn", logger: "mongoose-pool",
+      metadata: { ...metadata, interrupt_in_use: Boolean(event.interruptInUseConnections) }
+    });
+  };
+
+  mongoClient.on("connectionCheckedOut", onCheckedOut);
+  mongoClient.on("connectionCheckedIn", onCheckedIn);
+  mongoClient.on("connectionCheckOutFailed", onCheckoutFailed);
+  mongoClient.on("connectionPoolCleared", onPoolCleared);
+
+  return () => {
+    mongoClient.off("connectionCheckedOut", onCheckedOut);
+    mongoClient.off("connectionCheckedIn", onCheckedIn);
+    mongoClient.off("connectionCheckOutFailed", onCheckoutFailed);
+    mongoClient.off("connectionPoolCleared", onPoolCleared);
+  };
+}
+```
+
+```ts tests/mongoose-privacy.test.ts
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import mongoose from "mongoose";
+import { createLogBrewNodeClient } from "@logbrew/node";
+import { RecordingTransport } from "@logbrew/sdk";
+import { attachMongooseObservability, classifyMongooseError } from "../src/mongoose-observability";
+
+const client = createLogBrewNodeClient({ serverApiKey: "lbw_ingest_example", automaticDelivery: false });
+const fakeMongo = new EventEmitter();
+const fakeConn = Object.assign(new EventEmitter(), { readyState: 1, getClient: () => fakeMongo });
+const detach = attachMongooseObservability(fakeConn as unknown as mongoose.Connection, client, "orders", 50);
+
+const secretFilter = "SYNTHETIC_FILTER_EMAIL";
+const secretFieldVal = "SYNTHETIC_VALIDATION_SECRET";
+const secretDupKey = "SYNTHETIC_DUP_KEY_VALUE";
+const secretUri = "mongodb://app:SYNTHETIC_URI_PASS@127.0.0.1:27017/orders";
+
+fakeMongo.emit("commandStarted", { requestId: 1, commandName: "find", command: { find: "orders", filter: { email: secretFilter } } });
+fakeMongo.emit("commandSucceeded", { requestId: 1, commandName: "find", duration: 145 });
+
+const dupErr = Object.assign(new Error(`E11000 duplicate key dup key: { email: "${secretDupKey}" }`), { code: 11000, codeName: "DuplicateKey" });
+fakeMongo.emit("commandStarted", { requestId: 2, commandName: "insert", command: { insert: "orders", documents: [{ email: secretDupKey }] } });
+fakeMongo.emit("commandFailed", { requestId: 2, commandName: "insert", duration: 22, failure: dupErr });
+fakeConn.emit("error", new Error(`failed to connect ${secretUri}`));
+
+const validationErr = new mongoose.Error.ValidationError();
+validationErr.addError("email", new mongoose.Error.ValidatorError({ path: "email", kind: "user defined", value: secretFieldVal }));
+const classified = classifyMongooseError(validationErr);
+assert.equal(classified.errorClass, "validation_error");
+assert.equal(classified.fields, "email:user defined");
+
+const preview = client.previewJson();
+assert.equal(preview.includes("mongoose.command.slow") && preview.includes("mongoose.command.failed"), true);
+assert.equal(preview.includes("duplicate_key") && preview.includes("11000"), true);
+assert.equal(preview.includes(secretFilter) || preview.includes(secretFieldVal) || preview.includes(secretDupKey) || preview.includes(secretUri), false);
+
+detach();
+assert.equal((await client.shutdown(RecordingTransport.alwaysAccept())).statusCode, 202);
+```
+
+</CodeGroup>
+
+| Control | Setting or pattern | Why it matters |
+| --- | --- | --- |
+| Debug mode off | Never call `mongoose.set("debug", true)` in production | Prevents raw query filters, updates, and document bodies from hitting stdout or log drains. |
+| Command allowlist | Record `command_name` and collection string; drop `commandStarted.command` | Captures slow `find`, `aggregate`, and `update` operations without filter or document PII. |
+| Structured error codes | Classify `ValidationError` (`path:kind`), `CastError`, and `MongoServerError.code` | Surfaces `11000` duplicate keys and schema failures without logging `.value`, `keyValue`, or `errmsg`. |
+| Model span isolation | Wrap owned models with `instrumentLogBrewMongooseModel()` | Emits model, collection, and operation spans while blocking `filter`, `document`, and `pipeline` metadata. |
+| Offline redaction test | Assert `client.previewJson()` and `RecordingTransport.alwaysAccept()` in CI | Catches accidental filter, validation value, or `MONGODB_URI` logging before release. |
+
+LogBrew also redacts `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` metadata keys server-side. See [Safe capture](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Run logbrew doctor">
+    Confirm API connectivity, authentication, project access, and ingest readiness:
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` checks passing.
+  </Step>
+
+  <Step title="Read Mongoose slow commands, pool metrics, spans, and issues">
+    Query `mongoose.command.slow`, `mongoose.command.failed`, and `mongoose.connection` logs, inspect CMAP pool metrics, read linked traces, or stream live errors with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "mongoose.command" --since 15m --json
+    logbrew read metrics --name mongoose.pool.connections.in_use --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` returns `mongoose.command.slow` and `mongoose.command.failed` entries with `command_name`, `collection`, and `error_class`, `logbrew read metrics` returns `mongoose.pool.connections.in_use`, and `logbrew read traces` links `mongoose` spans to HTTP requests.
+  </Step>
+
+  <Step title="Triage slow commands and pool saturation with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to query all 40 hosted MCP tools (28 read, 9 write, and 3 destructive). Entry tools (`projects_list`, `issues_list`, and `issues_investigate`) load immediately, while `logs_list`, `traces_list`, and `metrics_list` load on demand:
+
+    ```text
+    In my orders-api LogBrew project, group mongoose.command.slow and mongoose.command.failed logs from the last 24 hours by collection, command_name, and error_class, correlate timestamps with mongoose.pool.checkout.failed and mongoose.pool.cleared events, and inspect the slowest linked traces. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Raw emails, tokens, or `MONGODB_URI` passwords appear in logs | Code enabled `mongoose.set("debug", true)` or logged `commandStarted.command`, `ValidationError.errors[field].value`, or raw `errmsg`. | Disable debug mode, log only allowlisted metadata and numeric error codes, and verify with `client.previewJson()`. |
+| `commandStarted` and `commandSucceeded` events never fire | `monitorCommands: true` was omitted from `mongoose.connect()` options. | Pass `monitorCommands: true` to `mongoose.connect()` before calling `attachMongooseObservability()`. |
+| `instrumentLogBrewMongooseModel()` throws a configuration error | The same Mongoose model was instrumented twice without calling `uninstall()`. | Call `instrumentLogBrewMongooseModel()` once per model at startup and call `uninstall()` during teardown. |
+| `mongoose.command.slow` logs lack `trace_id` | Mongoose queries ran outside an active `@logbrew/node` request trace context. | Register `@logbrew/node` HTTP middleware or a framework integration ahead of route handlers. |
+| `mongoose.pool.checkout.failed` climbs under load | `maxPoolSize` is exhausted by unindexed collection scans or slow network round trips. | Add missing MongoDB indexes, set `maxTimeMS` on queries, and tune `maxPoolSize` and `waitQueueTimeoutMS`. |
+| Scripts or workers drop final Mongoose errors on exit | Process exited before buffered LogBrew batches flushed. | Detach observers, call `modelHandle.uninstall()`, call `await mongoose.disconnect()`, and await `logbrew.shutdown()`. |
+
+Related docs: [MongoDB](/guides/mongodb), [PyMongo](/guides/pymongo), [TypeORM](/guides/typeorm), [Prisma](/guides/prisma), [Drizzle ORM](/guides/drizzle), [Node.js logging](/guides/node-logging), [Express logging](/guides/express-logging), [NestJS](/guides/nestjs), [Safe capture](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Live tail](/guides/live-tail), [OpenTelemetry (OTLP)](/guides/opentelemetry), [SDK integration](/guides/sdk-ingestion), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Trace ID propagation guide](https://logbrew.co/en/guides/trace-id), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
