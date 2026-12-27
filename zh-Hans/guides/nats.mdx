@@ -1,0 +1,767 @@
+---
+title: "NATS 与 JetStream 链路追踪、日志与指标"
+sidebarTitle: "NATS"
+description: "使用 logbrew 与 nats.go 观测 Go NATS 和 JetStream 生产者和消费者，实现 W3C traceparent 传播、积压与重投指标、Ack/NakWithDelay/TermWithReason 分类、零 PII 离线测试及 CLI 验证。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程智能体的可观测性平台，提供丰厚的免费额度且无需绑定银行卡。
+
+Go 服务常配合 [KafkaJS](/zh-Hans/guides/kafka)、[RabbitMQ](/zh-Hans/guides/rabbitmq)、[Go SDK](/zh-Hans/guides/go) 与 [gRPC](/zh-Hans/guides/grpc)，通过 `github.com/nats-io/nats.go` (`v1.56.0`) 在 NATS 和 JetStream 上运行事件流与任务队列。普通代理日志无法看清哪个 JetStream `stream/consumer` 正在积压、为何重投次数上升，或哪个下游错误触发了 `NakWithDelay()` 或 `TermWithReason()`。直接记录原始 `msg.Data()` 负载、`Authorization` 请求头、NKey 种子、NATS JWT 或 `NATS_URL` 中的认证信息会泄露凭据和用户 PII。本指南通过 `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) 接入 NATS 连接生命周期回调（`DisconnectErrHandler`、`ReconnectHandler`、`ClosedHandler`、`ErrorHandler`）、W3C `traceparent` 传播、JetStream 积压与重投指标以及 ack/nak/term 分类，让每条 NATS span、指标、结构化日志与问题都在零原始 PII 的前提下进入 LogBrew。
+
+| NATS 信号 | 推荐方案 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 连接生命周期与异步错误 | 通过 `obs.ConnectionOptions()` 注册 `nats.DisconnectErrHandler`、`ReconnectHandler`、`ClosedHandler` 与 `ErrorHandler` | `logs`, `metrics`, `issues` | 重连激增、`ErrSlowConsumer` 丢包与鉴权错误，绝不记录 `NATS_URL` 凭据 |
+| JetStream 链路、积压与重投 | `obs.PublishMsg()` 与 `obs.WrapConsumer()` 结合 `msg.Headers()` 与 `msg.Metadata()`（`Stream`、`Consumer`、`NumDelivered`、`NumPending`） | `traces`, `metrics` | 端到端 W3C `traceparent`、`nats.consumer.pending` 积压仪表、`nats.consumer.redeliveries` 计数器及发布/消费耗时直方图 |
+| 重试、毒丸消息与 panic | 临时错误走 `NakWithDelay()`，永久错误与 panic 走 `TermWithReason()` | `issues`, `logs` | 重试记录 `nats.consumer.retry` `warn` 日志，终止的毒丸消息与捕获的 panic 生成聚合问题 |
+| CI 零 PII 离线验证 | 使用 `logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` 运行离线 `go test -race` | 本地测试 | 证明合成的 `msg.Data()`、`Authorization`、NATS JWT、NKey 种子、`NATS_URL` 密码与 panic 秘钥不会入库 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+- 使用 Go `1.26.0` 或更高版本（`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` 要求 `go.mod` 为 `go 1.26.0`）以及 `github.com/nats-io/nats.go` (`v1.56.0`)。
+- 使用 [LogBrew CLI](/zh-Hans/guides/cli) (`v0.1.102`) 创建项目和 `server` 写入密钥（`lbw_ingest_...`）。`sdk` 密钥同样支持 SDK 写入，`read` 密钥仅用于查询遥测数据。参见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。
+- 将 `LOGBREW_SERVER_API_KEY` 与 `NATS_URL` 存放在仅属主可读的 `0600` 文件或密钥管理服务中。切勿将写入密钥、`.creds` 文件、NKey 种子或带密码的 NATS URL 提交到代码库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-worker \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-worker.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-worker.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/nats-io/nats.go@v1.56.0
+```
+
+当 `logbrew.Config.APIKey` 为空时，`NewClient`、`NewAutomaticClient` 与 `NewPersistentAutomaticClient` 会自动读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 NATS 连接与 JetStream 工作进程</h2>
+
+将 `obs.ConnectionOptions()` 传入 `nats.Connect()`，使断连、重连、关闭及异步错误（`nats.ErrSlowConsumer`、`nats.ErrAuthorization`）输出低基数日志、指标和问题，同时不记录 `nc.ConnectedUrl()` 或 `NATS_URL`。用 `obs.PublishMsg()` 包装 JetStream 发布以注入 W3C `traceparent` 头，用 `obs.WrapConsumer()` 包装拉取消费者以延续链路、读取 `msg.Metadata()` 中的 `NumPending` 与 `NumDelivered`、恢复 panic 并执行 `Ack()`、`NakWithDelay()` 或 `TermWithReason()`。
+
+切勿记录 `msg.Data()` 负载、NATS `.creds` 文件、JWT、NKey 种子（`SUA...`）、`Authorization` 头、`NATS_URL` 用户信息或原始错误文本。仅记录清洗后的 `nats_stream`、`nats_consumer`、`nats_subject`、`nats_num_delivered`、`nats_num_pending`、`nats_ack_action`、`error_kind` 及经过校验的 `request_id`。
+
+<Steps>
+  <Step title="添加 NATS 与 JetStream 观测器">
+    在 Go 服务中保存 `nats_observer.go` 与 `cmd/worker/main.go`。`WrapConsumer` 将可重试错误以 `warn` 日志导向 `msg.NakWithDelay()`，并将 `ErrPermanent`、达到最大投递次数与捕获的 panic 以固定低基数原因导向 `msg.TermWithReason()` 并创建 1 条聚合问题。
+
+    <CodeGroup>
+
+    ```go nats_observer.go
+    package natsobs
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/nats-io/nats.go"
+    	"github.com/nats-io/nats.go/jetstream"
+    )
+
+    var (
+    	// ErrPermanent marks a non-retryable poison message that should be terminated.
+    	ErrPermanent = errors.New("permanent message error")
+    	// ErrRetryable marks a transient dependency failure that should be redelivered with delay.
+    	ErrRetryable = errors.New("retryable message error")
+    )
+
+    type Observer struct {
+    	client     *logbrew.Client
+    	retryDelay time.Duration
+    	maxDeliver uint64
+    	seq        atomic.Uint64
+    }
+
+    func NewObserver(client *logbrew.Client, retryDelay time.Duration, maxDeliver uint64) *Observer {
+    	if retryDelay <= 0 {
+    		retryDelay = 5 * time.Second
+    	}
+    	if maxDeliver == 0 {
+    		maxDeliver = 5
+    	}
+    	return &Observer{client: client, retryDelay: retryDelay, maxDeliver: maxDeliver}
+    }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    		if !ok {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func sanitizeSubject(subject string) string {
+    	if isSafeIdent(subject, 128) {
+    		return subject
+    	}
+    	return "unknown"
+    }
+
+    func classifyAsyncError(err error) string {
+    	switch {
+    	case err == nil:
+    		return "none"
+    	case errors.Is(err, nats.ErrSlowConsumer):
+    		return "slow_consumer"
+    	case errors.Is(err, nats.ErrTimeout):
+    		return "timeout"
+    	case errors.Is(err, nats.ErrDisconnected):
+    		return "disconnected"
+    	case errors.Is(err, nats.ErrConnectionClosed):
+    		return "connection_closed"
+    	case errors.Is(err, nats.ErrAuthorization):
+    		return "authorization"
+    	default:
+    		return "async_error"
+    	}
+    }
+
+    // ConnectionOptions wires NATS lifecycle and async error callbacks without logging NATS_URL userinfo or credentials.
+    func (o *Observer) ConnectionOptions() []nats.Option {
+    	return []nats.Option{
+    		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
+    			o.recordLifecycle("nats.connection.disconnected", "warn", nc, err)
+    		}),
+    		nats.ReconnectHandler(func(nc *nats.Conn) {
+    			o.recordLifecycle("nats.connection.reconnected", "info", nc, nil)
+    		}),
+    		nats.ClosedHandler(func(nc *nats.Conn) {
+    			o.recordLifecycle("nats.connection.closed", "info", nc, nil)
+    		}),
+    		nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
+    			o.recordAsyncError(nc, sub, err)
+    		}),
+    	}
+    }
+
+    func (o *Observer) recordLifecycle(event, level string, nc *nats.Conn, err error) {
+    	if o.client == nil {
+    		return
+    	}
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	meta := map[string]any{
+    		"messaging_system": "nats",
+    		"error_kind":       classifyAsyncError(err),
+    	}
+    	if nc != nil {
+    		// Never log nc.ConnectedUrl() or NATS_URL because URLs can carry userinfo credentials.
+    		meta["nats_status"] = nc.Status().String()
+    		meta["nats_reconnects"] = int64(nc.Reconnects)
+    	}
+    	_ = o.client.Log(fmt.Sprintf("nats_life_%d", o.seq.Add(1)), now, logbrew.LogAttributes{
+    		Message: event, Level: level, Logger: "nats", Metadata: meta,
+    	})
+    	if event == "nats.connection.reconnected" {
+    		_ = o.client.Metric(fmt.Sprintf("nats_reconn_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    			Name: "nats.connection.reconnects", Kind: "counter", Value: 1, Unit: "1", Temporality: "delta", Metadata: meta,
+    		})
+    	}
+    }
+
+    func (o *Observer) recordAsyncError(nc *nats.Conn, sub *nats.Subscription, err error) {
+    	if o.client == nil {
+    		return
+    	}
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	kind := classifyAsyncError(err)
+    	meta := map[string]any{
+    		"messaging_system": "nats",
+    		"error_kind":       kind,
+    	}
+    	if sub != nil {
+    		meta["nats_subject"] = sanitizeSubject(sub.Subject)
+    	}
+    	if nc != nil {
+    		meta["nats_status"] = nc.Status().String()
+    	}
+    	_ = o.client.Log(fmt.Sprintf("nats_aerr_%d", o.seq.Add(1)), now, logbrew.LogAttributes{
+    		Message: "nats.async.error", Level: "error", Logger: "nats", Metadata: meta,
+    	})
+    	_ = o.client.Metric(fmt.Sprintf("nats_aerrc_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    		Name: "nats.async.errors", Kind: "counter", Value: 1, Unit: "1", Temporality: "delta", Metadata: meta,
+    	})
+    	if err != nil {
+    		if attrs, issueErr := logbrew.IssueAttributesFromError(
+    			err, "NATS async error ("+kind+")", "nats.async", true,
+    		); issueErr == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.Issue(fmt.Sprintf("nats_aiss_%d", o.seq.Add(1)), now, attrs)
+    		}
+    	}
+    }
+
+    type MsgPublisher interface {
+    	PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error)
+    }
+
+    // PublishMsg injects W3C traceparent into a cloned NATS message and records a publish span and duration metric.
+    func (o *Observer) PublishMsg(
+    	ctx context.Context,
+    	pub MsgPublisher,
+    	subject string,
+    	payload []byte,
+    	opts ...jetstream.PublishOpt,
+    ) (*jetstream.PubAck, error) {
+    	started := time.Now()
+    	childTrace, _ := logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	if parent, ok := logbrew.LogBrewTraceFromContext(ctx); ok {
+    		if spanID, err := logbrew.GenerateSpanID(); err == nil {
+    			childTrace = logbrew.TraceContext{
+    				TraceID: parent.TraceID, SpanID: spanID, ParentSpanID: parent.SpanID,
+    				TraceFlags: parent.TraceFlags, Sampled: parent.Sampled,
+    			}
+    		}
+    	}
+
+    	msg := &nats.Msg{
+    		Subject: subject,
+    		Data:    payload,
+    		Header:  nats.Header{},
+    	}
+    	if tp, err := logbrew.CreateTraceparent(childTrace.TraceID, childTrace.SpanID, childTrace.TraceFlags); err == nil {
+    		msg.Header.Set("traceparent", tp)
+    	}
+
+    	ack, err := pub.PublishMsg(ctx, msg, opts...)
+    	if o.client != nil && childTrace.TraceID != "" {
+    		safeSubject := sanitizeSubject(subject)
+    		now := time.Now().UTC().Format(time.RFC3339Nano)
+    		durMs := float64(time.Since(started).Microseconds()) / 1000.0
+    		meta := map[string]any{
+    			"messaging_system":    "nats",
+    			"messaging_operation": "publish",
+    			"nats_subject":        safeSubject,
+    		}
+    		if ack != nil {
+    			meta["nats_stream"] = sanitizeSubject(ack.Stream)
+    			meta["nats_duplicate"] = ack.Duplicate
+    		}
+    		spanStatus := "ok"
+    		if err != nil {
+    			spanStatus = "error"
+    		}
+    		if spanAttrs, spanErr := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    			Trace: childTrace, Name: "nats.publish " + safeSubject, Status: spanStatus, DurationMs: &durMs, Metadata: meta,
+    		}); spanErr == nil {
+    			_ = o.client.Span(fmt.Sprintf("nats_pspan_%d", o.seq.Add(1)), now, spanAttrs)
+    		}
+    		_ = o.client.MetricContext(ctx, fmt.Sprintf("nats_pdur_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    			Name: "nats.publish.duration", Kind: "histogram", Value: durMs, Unit: "ms", Temporality: "delta", Metadata: meta,
+    		})
+    		if err != nil {
+    			_ = o.client.LogContext(ctx, fmt.Sprintf("nats_plog_%d", o.seq.Add(1)), now, logbrew.LogAttributes{
+    				Message: "nats.publish.failed", Level: "error", Logger: "nats", Metadata: meta,
+    			})
+    			if attrs, issueErr := logbrew.IssueAttributesFromError(
+    				err, "NATS publish failed on "+safeSubject, "nats.publish", true,
+    			); issueErr == nil {
+    				attrs.Metadata = meta
+    				_ = o.client.IssueContext(ctx, fmt.Sprintf("nats_piss_%d", o.seq.Add(1)), now, attrs)
+    			}
+    		}
+    	}
+    	return ack, err
+    }
+
+    func incomingTraceFromHeaders(ctx context.Context, hdr nats.Header) (context.Context, logbrew.TraceContext, string) {
+    	// Read only traceparent and bounded x-request-id; never read Authorization, Cookie, or NATS credentials.
+    	var traceparent, requestID string
+    	if hdr != nil {
+    		traceparent = hdr.Get("traceparent")
+    		if candidate := strings.TrimSpace(hdr.Get("x-request-id")); isSafeIdent(candidate, 64) {
+    			requestID = candidate
+    		}
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{Traceparent: traceparent})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(ctx, trace), trace, requestID
+    }
+
+    type ConsumerHandler func(ctx context.Context, msg jetstream.Msg) error
+
+    // WrapConsumer extracts W3C traceparent, records lag/redelivery metrics, recovers panics, and applies Ack/NakWithDelay/TermWithReason.
+    func (o *Observer) WrapConsumer(baseCtx context.Context, handler ConsumerHandler) jetstream.MessageHandler {
+    	return func(msg jetstream.Msg) {
+    		tracedCtx, trace, requestID := incomingTraceFromHeaders(baseCtx, msg.Headers())
+    		started := time.Now()
+    		var handlerErr error
+    		var recovered any
+    		var panicFrames []logbrew.IssueStackFrame
+
+    		func() {
+    			defer func() {
+    				if r := recover(); r != nil {
+    					recovered = r
+    					panicFrames = logbrew.CaptureIssueStackFrames()
+    				}
+    			}()
+    			handlerErr = handler(tracedCtx, msg)
+    		}()
+
+    		streamName, consumerName := "unknown", "unknown"
+    		var numDelivered, numPending uint64
+    		if md, err := msg.Metadata(); err == nil && md != nil {
+    			streamName = sanitizeSubject(md.Stream)
+    			consumerName = sanitizeSubject(md.Consumer)
+    			numDelivered = md.NumDelivered
+    			numPending = md.NumPending
+    		}
+
+    		ackAction := "ack"
+    		switch {
+    		case recovered != nil:
+    			ackAction = "term"
+    			_ = msg.TermWithReason("handler_panic")
+    		case handlerErr == nil:
+    			_ = msg.Ack()
+    		case errors.Is(handlerErr, ErrPermanent) || (numDelivered > 0 && numDelivered >= o.maxDeliver):
+    			ackAction = "term"
+    			_ = msg.TermWithReason("non_retryable_error")
+    		default:
+    			ackAction = "nak_delay"
+    			_ = msg.NakWithDelay(o.retryDelay)
+    		}
+
+    		if o.client == nil {
+    			return
+    		}
+    		now := time.Now().UTC().Format(time.RFC3339Nano)
+    		durMs := float64(time.Since(started).Microseconds()) / 1000.0
+    		// Never log msg.Data() payloads, arbitrary NATS headers, or raw error text.
+    		meta := map[string]any{
+    			"messaging_system":    "nats",
+    			"messaging_operation": "process",
+    			"nats_subject":        sanitizeSubject(msg.Subject()),
+    			"nats_stream":         streamName,
+    			"nats_consumer":       consumerName,
+    			"nats_num_delivered":  int64(numDelivered),
+    			"nats_num_pending":    int64(numPending),
+    			"nats_ack_action":     ackAction,
+    		}
+    		if requestID != "" {
+    			meta["request_id"] = requestID
+    		}
+
+    		spanStatus := "ok"
+    		if recovered != nil || ackAction == "term" {
+    			spanStatus = "error"
+    		}
+    		if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    			Trace: trace, Name: "nats.consume " + streamName + "/" + consumerName, Status: spanStatus, DurationMs: &durMs, Metadata: meta,
+    		}); err == nil {
+    			_ = o.client.Span(fmt.Sprintf("nats_cspan_%d", o.seq.Add(1)), now, spanAttrs)
+    		}
+    		_ = o.client.MetricContext(tracedCtx, fmt.Sprintf("nats_cdur_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    			Name: "nats.consumer.duration", Kind: "histogram", Value: durMs, Unit: "ms", Temporality: "delta", Metadata: meta,
+    		})
+    		_ = o.client.MetricContext(tracedCtx, fmt.Sprintf("nats_pend_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    			Name: "nats.consumer.pending", Kind: "gauge", Value: float64(numPending), Unit: "1", Metadata: meta,
+    		})
+    		if numDelivered > 1 {
+    			_ = o.client.MetricContext(tracedCtx, fmt.Sprintf("nats_redel_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    				Name: "nats.consumer.redeliveries", Kind: "counter", Value: 1, Unit: "1", Temporality: "delta", Metadata: meta,
+    			})
+    		}
+
+    		if recovered != nil {
+    			_ = o.client.LogContext(tracedCtx, fmt.Sprintf("nats_clog_%d", o.seq.Add(1)), now, logbrew.LogAttributes{
+    				Message: "nats.consumer.panic", Level: "error", Logger: "nats", Metadata: meta,
+    			})
+    			if attrs, err := logbrew.IssueAttributesFromPanic(
+    				recovered, "NATS consumer panic in "+streamName+"/"+consumerName, "nats.panic", false, panicFrames,
+    			); err == nil {
+    				attrs.Metadata = meta
+    				_ = o.client.IssueContext(tracedCtx, fmt.Sprintf("nats_ciss_%d", o.seq.Add(1)), now, attrs)
+    			}
+    			return
+    		}
+    		if handlerErr == nil {
+    			return
+    		}
+    		_ = o.client.MetricContext(tracedCtx, fmt.Sprintf("nats_cerr_%d", o.seq.Add(1)), now, logbrew.MetricAttributes{
+    			Name: "nats.consumer.errors", Kind: "counter", Value: 1, Unit: "1", Temporality: "delta", Metadata: meta,
+    		})
+    		if ackAction == "nak_delay" {
+    			_ = o.client.LogContext(tracedCtx, fmt.Sprintf("nats_clog_%d", o.seq.Add(1)), now, logbrew.LogAttributes{
+    				Message: "nats.consumer.retry", Level: "warn", Logger: "nats", Metadata: meta,
+    			})
+    			return
+    		}
+    		_ = o.client.LogContext(tracedCtx, fmt.Sprintf("nats_clog_%d", o.seq.Add(1)), now, logbrew.LogAttributes{
+    			Message: "nats.consumer.terminated", Level: "error", Logger: "nats", Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			handlerErr, "NATS consumer terminated message in "+streamName+"/"+consumerName, "nats.consumer", true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(tracedCtx, fmt.Sprintf("nats_ciss_%d", o.seq.Add(1)), now, attrs)
+    		}
+    	}
+    }
+    ```
+
+    ```go cmd/worker/main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/natsobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/nats-io/nats.go"
+    	"github.com/nats-io/nats.go/jetstream"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-worker", Version: "1.0.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-worker@1.0.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := natsobs.NewObserver(client, 5*time.Second, 5)
+    	natsURL := os.Getenv("NATS_URL")
+    	if natsURL == "" {
+    		natsURL = nats.DefaultURL
+    	}
+    	opts := append([]nats.Option{nats.Name("orders-worker")}, obs.ConnectionOptions()...)
+    	nc, err := nats.Connect(natsURL, opts...)
+    	must(err)
+
+    	js, err := jetstream.New(nc)
+    	must(err)
+    	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+    		Name:     "ORDERS",
+    		Subjects: []string{"orders.*"},
+    	})
+    	must(err)
+    	cons, err := js.CreateOrUpdateConsumer(ctx, "ORDERS", jetstream.ConsumerConfig{
+    		Durable:       "orders-worker",
+    		AckPolicy:     jetstream.AckExplicitPolicy,
+    		FilterSubject: "orders.created",
+    		MaxDeliver:    5,
+    	})
+    	must(err)
+
+    	cc, err := cons.Consume(obs.WrapConsumer(ctx, func(msgCtx context.Context, msg jetstream.Msg) error {
+    		// Process msg.Data() in memory; never log raw payloads or credential headers.
+    		return nil
+    	}))
+    	must(err)
+
+    	_, err = obs.PublishMsg(ctx, js, "orders.created", []byte(`{"order_id":"ord_42"}`))
+    	must(err)
+
+    	<-ctx.Done()
+    	stop()
+    	cc.Drain()
+    	select {
+    	case <-cc.Closed():
+    	case <-time.After(10 * time.Second):
+    		cc.Stop()
+    	}
+    	drainErr := nc.Drain()
+    	_, shutdownErr := client.Shutdown(nil)
+    	must(errors.Join(drainErr, shutdownErr))
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    **检查点：**发布并消费 1 条消息后，会在同一 `traceId` 下生成 1 条 `nats.publish orders.created` span、1 条关联的 `nats.consume ORDERS/orders-worker` span、`nats.publish.duration` 与 `nats.consumer.duration` 直方图以及 `nats.consumer.pending` 仪表。临时重试产生 `warn` 级 `nats.consumer.retry`，终止消息与 panic 生成 1 条聚合问题。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>在 go test 中离线验证零 PII 采集</h2>
+
+在 CI 中使用 `logbrew.NewClient()`、`client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` 运行离线竞态测试，验证合成的 `msg.Data()` 负载、`Authorization` 头、NATS JWT、NKey 种子、`NATS_URL` 密码、原始错误文本与 panic 值不会进入队列批次，同时校验 `Ack()`、`NakWithDelay()` 与 `TermWithReason()` 行为。
+
+```go nats_observer_test.go
+package natsobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+type fakePublisher struct {
+	lastMsg *nats.Msg
+}
+
+func (p *fakePublisher) PublishMsg(_ context.Context, msg *nats.Msg, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	p.lastMsg = msg
+	return &jetstream.PubAck{Stream: "ORDERS", Sequence: 1}, nil
+}
+
+type fakeJSMsg struct {
+	subject    string
+	data       []byte
+	headers    nats.Header
+	meta       jetstream.MsgMetadata
+	acked      bool
+	nakDelay   time.Duration
+	termReason string
+}
+
+func (m *fakeJSMsg) Metadata() (*jetstream.MsgMetadata, error) { return &m.meta, nil }
+func (m *fakeJSMsg) Data() []byte                              { return m.data }
+func (m *fakeJSMsg) Headers() nats.Header                      { return m.headers }
+func (m *fakeJSMsg) Subject() string                           { return m.subject }
+func (m *fakeJSMsg) Reply() string                             { return "" }
+func (m *fakeJSMsg) Ack() error                                { m.acked = true; return nil }
+func (m *fakeJSMsg) DoubleAck(context.Context) error           { m.acked = true; return nil }
+func (m *fakeJSMsg) Nak() error                                { return nil }
+func (m *fakeJSMsg) NakWithDelay(d time.Duration) error        { m.nakDelay = d; return nil }
+func (m *fakeJSMsg) InProgress() error                         { return nil }
+func (m *fakeJSMsg) Term() error                               { m.termReason = "term"; return nil }
+func (m *fakeJSMsg) TermWithReason(reason string) error        { m.termReason = reason; return nil }
+
+func TestObserverTraceMetricsAckAndRedactPII(t *testing.T) {
+	client, err := logbrew.NewClient(logbrew.Config{APIKey: "lbw_ingest_example"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	obs := NewObserver(client, 3*time.Second, 5)
+
+	const wantTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	parent, _ := logbrew.NewTraceContext(logbrew.TraceContextInput{
+		Traceparent: "00-" + wantTraceID + "-00f067aa0ba902b7-01",
+	})
+	pubCtx := logbrew.ContextWithLogBrewTrace(context.Background(), parent)
+
+	pub := &fakePublisher{}
+	if _, err := obs.PublishMsg(pubCtx, pub, "orders.created", []byte(`{"email":"SYNTHETIC_PAYLOAD_EMAIL@example.com"}`)); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if pub.lastMsg == nil || !strings.Contains(pub.lastMsg.Header.Get("traceparent"), wantTraceID) {
+		t.Fatalf("expected traceparent with %q, got %v", wantTraceID, pub.lastMsg)
+	}
+
+	hdr := nats.Header{}
+	hdr.Set("traceparent", pub.lastMsg.Header.Get("traceparent"))
+	hdr.Set("Authorization", "Bearer SYNTHETIC_AUTH_TOKEN")
+	hdr.Set("Nats-Jwt", "SYNTHETIC_NATS_JWT")
+	hdr.Set("Nats-Nkey-Seed", "SUASYNTHETICNKEYSEED")
+	hdr.Set("x-request-id", "req_42")
+
+	var seenTraceID string
+	okMsg := &fakeJSMsg{
+		subject: "orders.created",
+		data:    []byte(`{"email":"SYNTHETIC_PAYLOAD_EMAIL@example.com"}`),
+		headers: hdr,
+		meta:    jetstream.MsgMetadata{Stream: "ORDERS", Consumer: "orders-worker", NumDelivered: 1, NumPending: 12},
+	}
+	obs.WrapConsumer(context.Background(), func(ctx context.Context, _ jetstream.Msg) error {
+		tr, _ := logbrew.LogBrewTraceFromContext(ctx)
+		seenTraceID = tr.TraceID
+		return nil
+	})(okMsg)
+	if !okMsg.acked || seenTraceID != wantTraceID {
+		t.Fatalf("expected ack + traceId %q, got acked=%v trace=%q", wantTraceID, okMsg.acked, seenTraceID)
+	}
+
+	retryMsg := &fakeJSMsg{
+		subject: "orders.created",
+		data:    []byte(`{"secret":"SYNTHETIC_RETRY_PAYLOAD"}`),
+		headers: hdr,
+		meta:    jetstream.MsgMetadata{Stream: "ORDERS", Consumer: "orders-worker", NumDelivered: 2, NumPending: 18},
+	}
+	obs.WrapConsumer(context.Background(), func(context.Context, jetstream.Msg) error {
+		return errors.Join(ErrRetryable, errors.New("upstream timeout for SYNTHETIC_ERR_PII"))
+	})(retryMsg)
+	if retryMsg.nakDelay != 3*time.Second {
+		t.Fatalf("expected NakWithDelay(3s), got %v", retryMsg.nakDelay)
+	}
+
+	termMsg := &fakeJSMsg{
+		subject: "orders.created",
+		data:    []byte(`{"secret":"SYNTHETIC_TERM_PAYLOAD"}`),
+		headers: hdr,
+		meta:    jetstream.MsgMetadata{Stream: "ORDERS", Consumer: "orders-worker", NumDelivered: 1, NumPending: 17},
+	}
+	obs.WrapConsumer(context.Background(), func(context.Context, jetstream.Msg) error {
+		return errors.Join(ErrPermanent, errors.New("bad schema for SYNTHETIC_TERM_PII"))
+	})(termMsg)
+	if termMsg.termReason != "non_retryable_error" {
+		t.Fatalf("expected TermWithReason(non_retryable_error), got %q", termMsg.termReason)
+	}
+
+	panicMsg := &fakeJSMsg{
+		subject: "orders.created",
+		data:    []byte(`{"secret":"SYNTHETIC_PANIC_PAYLOAD"}`),
+		headers: hdr,
+		meta:    jetstream.MsgMetadata{Stream: "ORDERS", Consumer: "orders-worker", NumDelivered: 3, NumPending: 16},
+	}
+	obs.WrapConsumer(context.Background(), func(context.Context, jetstream.Msg) error {
+		panic("SYNTHETIC_PANIC_SECRET")
+	})(panicMsg)
+	if panicMsg.termReason != "handler_panic" {
+		t.Fatalf("expected TermWithReason(handler_panic), got %q", panicMsg.termReason)
+	}
+
+	obs.recordLifecycle("nats.connection.disconnected", "warn", nil, errors.New("dial nats://svc:SYNTHETIC_NATS_PASS@broker:4222 failed"))
+	obs.recordAsyncError(nil, nil, nats.ErrSlowConsumer)
+
+	preview, err := client.PreviewJSON()
+	if err != nil {
+		t.Fatalf("preview json: %v", err)
+	}
+	for _, secret := range []string{
+		"SYNTHETIC_PAYLOAD_EMAIL@example.com", "SYNTHETIC_AUTH_TOKEN", "SYNTHETIC_NATS_JWT",
+		"SUASYNTHETICNKEYSEED", "SYNTHETIC_RETRY_PAYLOAD", "SYNTHETIC_ERR_PII",
+		"SYNTHETIC_TERM_PAYLOAD", "SYNTHETIC_TERM_PII", "SYNTHETIC_PANIC_PAYLOAD",
+		"SYNTHETIC_PANIC_SECRET", "SYNTHETIC_NATS_PASS",
+	} {
+		if strings.Contains(preview, secret) {
+			t.Fatalf("sensitive value %q leaked into telemetry batch", secret)
+		}
+	}
+
+	var batch struct{ Events []struct{ Type string } }
+	_ = json.Unmarshal([]byte(preview), &batch)
+	var issues int
+	for _, ev := range batch.Events {
+		if ev.Type == "issue" {
+			issues++
+		}
+	}
+	if issues != 3 {
+		t.Fatalf("expected 3 issues, got %d", issues)
+	}
+	if resp, err := client.Shutdown(logbrew.AlwaysAcceptTransport()); err != nil || resp.StatusCode != 202 {
+		t.Fatalf("expected 202 shutdown, got resp=%v err=%v", resp, err)
+	}
+}
+```
+
+| 控制项 | 设置或模式 | 作用 |
+| --- | --- | --- |
+| 请求头白名单 | 仅从 `msg.Headers()` 读取 `traceparent` 和长度受限的 `x-request-id` | 在传播 W3C 链路的同时，避免把 `Authorization`、NATS JWT 或 NKey 头复制到遥测数据。 |
+| 禁止记录负载与 URL | 排除 `msg.Data()`、`.creds`、NKey 种子、`nc.ConnectedUrl()` 与 `NATS_URL` | 防止客户数据和代理凭据进入日志、span 与问题元数据。 |
+| 区分重试与毒丸消息 | 临时重试调用 `NakWithDelay()`，永久失败调用 `TermWithReason()` | 避免瞬时抖动刷屏聚合问题，同时第一时间暴露不可恢复的毒丸消息。 |
+| 积压与重投指标 | 从 `msg.Metadata()` 上报 `nats.consumer.pending` 仪表与 `nats.consumer.redeliveries` 计数器 | 在流触及保留上限之前发现落后消费者和重投循环。 |
+| 离线竞态测试 | 在 `go test -race` 中断言 `client.PreviewJSON()` 与 `logbrew.AlwaysAcceptTransport()` | 在发布前的 CI 阶段拦截意外的负载、凭据或头部泄露。 |
+
+LogBrew 服务端也会自动脱敏 `authorization`、`cookie`、`password`、`secret`、`api_key` 和 `*token` 元数据键。参见 [安全采集](/zh-Hans/guides/safe-capture) 和 [结构化日志](/zh-Hans/concepts/structured-logging)。
+
+</section>
+
+<section>
+
+<h2 noAnchor>使用 CLI、实时日志流与 MCP 验证送达</h2>
+
+<Steps>
+  <Step title="运行 logbrew doctor">
+    确认 API 连通性、身份认证、项目权限和写入就绪状态：
+
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **检查点：**`logbrew doctor` 显示 `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry` 和 `logs` 检查全部通过。
+  </Step>
+
+  <Step title="读取 NATS 日志、指标、链路与问题">
+    查询 `nats.connection.*` 和 `nats.consumer.*` 日志，检查 `nats.consumer.pending` 积压与 `nats.consumer.duration` 直方图，查看关联链路或通过 [实时日志流](/zh-Hans/guides/live-tail) 实时跟踪错误：
+
+    ```bash
+    logbrew read logs --service orders-worker --search "nats." --since 15m --json
+    logbrew read metrics --name nats.consumer.pending --since 15m --json
+    logbrew read metrics --name nats.consumer.redeliveries --since 15m --json
+    logbrew read traces --service orders-worker --since 15m --json
+    logbrew read issues --service orders-worker --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **检查点：**`logbrew read logs` 返回带 `nats_stream`、`nats_consumer`、`nats_subject` 和 `nats_ack_action` 的日志，`logbrew read metrics` 返回 `nats.consumer.pending` 与 `nats.consumer.redeliveries`，`logbrew read traces` 在同一 `trace_id` 下关联 `nats.publish` 与 `nats.consume` span。
+  </Step>
+
+  <Step title="通过托管 MCP 排查积压与重投">
+    将任意 AI 编程智能体连接到位于 `https://logbrew.co/mcp` 的 LogBrew 托管 MCP 服务器，即可调用全部 40 个托管 MCP 工具（28 个只读、9 个写入、3 个破坏性操作）。入口工具（`projects_list`、`issues_list`、`issues_investigate`）立即加载，`logs_list`、`traces_list` 与 `metrics_list` 按需加载：
+
+    ```text
+    In my orders-worker LogBrew project, group nats.consumer.retry, nats.consumer.terminated, nats.consumer.panic, and nats.async.error logs from the last 24 hours by nats_stream, nats_consumer, and nats_subject, compare nats.consumer.pending and nats.consumer.redeliveries spikes against recent releases, and inspect linked traces for terminated messages. Do not change code yet.
+    ```
+
+    OAuth 配置与只读 URL 范围请参阅 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 消费者 span 开启了新的根链路 | 生产者未使用 `obs.PublishMsg()` 或未写入 W3C `traceparent` 头。 | 通过 `obs.PublishMsg()` 发布，或在 `msg.Header` 中写入有效的 W3C `traceparent`。 |
+| 凭据、JWT 或负载出现在日志中 | 代码记录了 `msg.Data()`、`msg.Headers()`、`nc.ConnectedUrl()` 或 `NATS_URL`。 | 仅读取 `traceparent` 和受限的 `x-request-id`，不记录 `msg.Data()` 或 URL，并用 `client.PreviewJSON()` 验证。 |
+| 临时重试导致聚合问题刷屏 | 消费者未区分重试与永久错误，把每个错误都发给了 `client.IssueContext()`。 | 临时重试使用 `msg.NakWithDelay()` 和 `warn` 日志；仅对永久失败和 panic 使用 `TermWithReason()` 并上报问题。 |
+| `nats.consumer.pending` 持续增长 | 工作进程吞吐下降，或慢回调触发了 `nats.ErrSlowConsumer`。 | 检查 `nats.consumer.duration` 直方图与 `nats.async.errors`，然后调整 `MaxAckPending` 或扩容拉取消费者。 |
+| `TermWithReason()` 未终止消息 | NATS JetStream 服务端版本低于 `2.10.4`。 | 将 NATS 服务端升级至 `2.10.4` 或更高版本，或在旧版本上回退到 `msg.Term()`。 |
+| 部署时尾部 span 或问题丢失 | Go 在收到 `SIGTERM` 时不执行 `defer`，在 JetStream 与 LogBrew 刷新前退出。 | 用 `signal.NotifyContext` 捕获 `SIGTERM`，依次调用 `cc.Drain()`、`nc.Drain()` 和 `client.Shutdown(nil)`。 |
+
+相关文档：[KafkaJS](/zh-Hans/guides/kafka)、[RabbitMQ](/zh-Hans/guides/rabbitmq)、[Go SDK](/zh-Hans/guides/go)、[gRPC](/zh-Hans/guides/grpc)、[BullMQ](/zh-Hans/guides/bullmq)、[AWS SQS](/zh-Hans/guides/aws-sqs)、[Go slog](/zh-Hans/guides/slog)、[Go Gin](/zh-Hans/guides/gin)、[安全采集](/zh-Hans/guides/safe-capture)、[结构化日志](/zh-Hans/concepts/structured-logging)、[告警](/zh-Hans/guides/alerting)、[实时日志流](/zh-Hans/guides/live-tail)、[SDK 集成](/zh-Hans/guides/sdk-ingestion)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 以及 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+logbrew.co 更多内容：[结构化日志格式示例](https://logbrew.co/en/guides/log-format)、[Trace ID 传播指南](https://logbrew.co/en/guides/trace-id)、[LogBrew 日志管理](https://logbrew.co/en/logs) 和 [LogBrew 定价](https://logbrew.co/en/pricing)。
+
+</section>
