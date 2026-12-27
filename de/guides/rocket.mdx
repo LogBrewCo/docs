@@ -1,0 +1,420 @@
+---
+title: "Rust Rocket: Request-Logging, Fairings und Error Catcher"
+sidebarTitle: "Rust Rocket"
+description: "Rust Rocket 0.5 Requests, Fairings und Error Catcher mit logbrew 0.2.8 tracen, traceparent weitergeben, 5xx-Probleme erfassen und offline prüfen."
+---
+
+<section>
+
+LogBrew ist eine Observability-Plattform für Entwickler und Coding-Agents mit einem großzügigen kostenlosen Tarif, ohne Kreditkarte.
+
+Ein Rust-Dienst mit [Rocket](https://rocket.rs/) (`0.5.4`) verarbeitet asynchrone Routen über Request-Fairings und Status-Catcher. Das Standard-Log-Level `normal` von Rocket gibt bei jeder Anfrage rohe Query-Strings aus und schreibt rohe JSON-Request-Bodies auf stdout, wenn ein `Json<T>`-Data-Guard mit `422` fehlschlägt. Das direkte Loggen von `req.uri()` führt durch Bestell- oder Benutzer-IDs zudem zu unbegrenzter Kardinalität, während unbehandelte `5xx`-Fehler ohne gemeinsamen Trace-Kontext von Fairings und Catchern nicht korreliert werden. Kombiniere Rocket `0.5.4` mit dem `logbrew`-Crate (`0.2.8`, `--features http`), um gematchte Routenvorlagen (`/orders/<order_id>`), W3C-`traceparent`-Header, Latenzmetriken, strukturierte Logs und gruppierte `5xx`-Probleme ohne geleakte Header, Cookies, API-Keys oder Request-Bodies zu erfassen.
+
+| Rocket-Signal | Empfohlenes Muster | LogBrew-Ziel | Was es erfasst |
+| --- | --- | --- | --- |
+| Request-Spans und Latenz | `LogBrewFairing` (`on_request`, `on_response`) mit `HttpRequestTelemetry` | `traces`, `metrics`, `logs` | Gematchte Routenvorlagen (`/orders/<order_id>`), W3C-`traceparent` und `http.server.duration` |
+| Client-`4xx`-Ablehnungen | `#[catch(404)]` und `#[catch(422)]` loggen `rocket.catcher.client_error` als `warn` | `logs` | Begrenzte `error_kind`-Tags ohne rohe JSON-Bodies oder `4xx`-Problemrauschen |
+| Server-`5xx`-Fehler | `#[catch(500)]` und `#[catch(default)]` erfassen `IssueEvent` (`rocket.catcher`) | `logs`, `issues` | Gruppierte `5xx`-Vorfälle verknüpft mit `trace_id` und `span_id` der Anfrage |
+| Sauberes Leeren beim Stopp | `Fairing::on_shutdown` ruft `client.shutdown_owned()` auf | `traces`, `metrics`, `logs`, `issues` | Letzte gepufferte Batches werden vor Prozessende bei `SIGTERM` gesendet |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Voraussetzungen</h2>
+
+Nutze Rust `1.88` oder neuer (Edition `2024`, benötigt von `logbrew` `0.2.8`) mit `rocket` (`0.5.4`). Erstelle ein Projekt und einen `server`-Ingest-Key mit der [LogBrew CLI](/de/guides/cli) (`v0.1.102`). Siehe [Projektschlüsseltypen](/de/guides/verify-setup#project-key-kinds) für die Berechtigungen. Speichere `LOGBREW_SERVER_API_KEY` in deinem Secret-Manager oder einer `0600`-Datei und setze `ROCKET_LOG_LEVEL=critical` in Produktion, damit Rockets stdout-Logger keine rohen Query-Strings oder fehlgeschlagenen JSON-Payloads ausgibt.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api --runtime rust --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export ROCKET_LOG_LEVEL=critical
+```
+
+</section>
+
+<section>
+
+<h2 noAnchor>Rocket-Fairing und Error Catcher einrichten</h2>
+
+Speichere `Cargo.toml`, `src/fairing.rs`, `src/catchers.rs`, `src/lib.rs` und `src/main.rs`. `LogBrewFairing` legt den Startzeitpunkt und die W3C-Trace-IDs in `on_request` über `req.local_cache(...)` ab, sodass Routen und Catcher dieselbe `trace_id` und `span_id` nutzen. In `on_response` liest das Fairing `req.route()` für die Routenvorlage statt der rohen URL, setzt den ausgehenden `traceparent`-Antwortheader und reiht einen Span, eine Latenzmetrik sowie ein korreliertes strukturiertes Log ein. In `on_shutdown` ruft es `client.shutdown_owned()` auf, um verbleibende Batches vor dem Beenden zu senden.
+
+`LogBrewFairing` liest nur `req.route()`, `req.method()`, `res.status()` und den eingehenden `traceparent`-Header. Query-Strings, `Authorization`, `Cookie`, `X-Api-Key` und Request-Bodies werden nie gelesen. In `src/catchers.rs` schreiben die Catcher für `404` und `422` ausschließlich `warn`-Logs, während `500` und weitere `5xx`-Catcher ein `error`-Log sowie ein typisiertes `IssueEvent` mit Mechanismus `rocket.catcher` senden.
+
+<CodeGroup>
+
+```toml Cargo.toml
+[package]
+name = "rocket-orders"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+logbrew = { version = "0.2.8", features = ["http"] }
+rocket = { version = "0.5.4", features = ["json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+time = { version = "0.3", features = ["formatting"] }
+uuid = { version = "1", features = ["v4"] }
+```
+
+```rust src/fairing.rs
+use logbrew::{
+    HttpRequestTelemetry, LogBrewClient, LogEvent, TelemetryContext, TelemetryDeployment,
+    TelemetryNamedVersion, TelemetryResource, TelemetryTraceContext, Traceparent,
+};
+use rocket::fairing::{Fairing, Info, Kind};
+use rocket::http::Header;
+use rocket::{Data, Orbit, Request, Response, Rocket};
+use serde_json::{Map, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppTelemetry {
+    pub client: Arc<Mutex<LogBrewClient>>,
+    pub resource: TelemetryContext,
+}
+
+#[derive(Clone)]
+pub struct RequestTrace {
+    pub started: Instant,
+    pub trace_id: String,
+    pub span_id: String,
+    pub incoming_traceparent: Option<String>,
+}
+
+impl RequestTrace {
+    pub fn from_request(req: &Request<'_>) -> Self {
+        let incoming = req
+            .headers()
+            .get_one("traceparent")
+            .map(str::to_owned);
+        let trace_id = incoming
+            .as_deref()
+            .and_then(|raw| Traceparent::parse(raw).ok())
+            .map_or_else(|| Uuid::new_v4().simple().to_string(), |parsed| parsed.trace_id);
+        let span_id = Uuid::new_v4().simple().to_string()[..16].to_owned();
+        Self {
+            started: Instant::now(),
+            trace_id,
+            span_id,
+            incoming_traceparent: incoming,
+        }
+    }
+}
+
+pub fn matched_route(req: &Request<'_>) -> String {
+    req.route()
+        .map_or_else(|| "unmatched".to_owned(), |route| route.uri.to_string())
+}
+
+pub fn rfc3339_now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+pub fn rocket_resource_context(service: &str, version: &str, env: &str) -> TelemetryContext {
+    TelemetryContext::new().with_resource(
+        TelemetryResource::new()
+            .with_service(TelemetryNamedVersion::new(service).with_version(version))
+            .with_framework(TelemetryNamedVersion::new("rocket").with_version("0.5.4"))
+            .with_deployment(
+                TelemetryDeployment::new()
+                    .with_environment(env)
+                    .with_release(format!("{service}@{version}")),
+            ),
+    )
+}
+
+pub struct LogBrewFairing;
+
+#[rocket::async_trait]
+impl Fairing for LogBrewFairing {
+    fn info(&self) -> Info {
+        Info {
+            name: "LogBrew Request Telemetry",
+            kind: Kind::Request | Kind::Response | Kind::Shutdown,
+        }
+    }
+
+    async fn on_request(&self, req: &mut Request<'_>, _data: &mut Data<'_>) {
+        // Store start time and trace IDs before routing so handlers and catchers share them.
+        // Never read query strings, Authorization, Cookie, X-Api-Key, or request bodies here.
+        let _trace = req.local_cache(|| RequestTrace::from_request(req));
+    }
+
+    async fn on_response<'r>(&self, req: &'r Request<'_>, res: &mut Response<'r>) {
+        let Some(telemetry_state) = req.rocket().state::<AppTelemetry>() else {
+            return;
+        };
+        let trace = req.local_cache(|| RequestTrace::from_request(req)).clone();
+        let route = matched_route(req);
+        let status_code = res.status().code;
+        let duration_ms = trace.started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut builder = HttpRequestTelemetry::new(
+            route.clone(),
+            req.method().as_str(),
+            trace.trace_id.clone(),
+            trace.span_id.clone(),
+        )
+        .with_status_code(status_code)
+        .with_duration_ms(duration_ms)
+        .with_context(telemetry_state.resource.clone());
+
+        if let Some(parent) = trace.incoming_traceparent.as_deref() {
+            builder = builder.with_incoming_traceparent(parent);
+        }
+
+        let Ok(events) = builder.build() else {
+            return;
+        };
+        res.set_header(Header::new("traceparent", events.outgoing_traceparent.clone()));
+
+        let level = match status_code {
+            500.. => "error",
+            400.. => "warn",
+            _ => "info",
+        };
+        let trace_ctx = TelemetryTraceContext::new(events.trace_id.clone())
+            .with_span_id(events.span_id.clone());
+        let mut meta = Map::new();
+        meta.insert("route_template".into(), Value::String(route));
+        meta.insert("http_method".into(), Value::String(req.method().as_str().to_owned()));
+        meta.insert("status_code".into(), Value::from(status_code));
+        meta.insert("duration_ms".into(), Value::from((duration_ms * 100.0).round() / 100.0));
+
+        let log = LogEvent::new("rocket.request.completed", level)
+            .with_logger("rocket.fairing")
+            .with_context(telemetry_state.resource.clone().with_trace(trace_ctx))
+            .with_metadata(meta);
+
+        let now = rfc3339_now();
+        if let Ok(mut client) = telemetry_state.client.lock() {
+            let _ = client.span(format!("span_{}", events.span_id), &now, events.span);
+            if let Some(metric) = events.metric {
+                let _ = client.metric(format!("metric_{}", events.span_id), &now, metric);
+            }
+            let _ = client.log(format!("log_{}", events.span_id), &now, log);
+        }
+    }
+
+    async fn on_shutdown(&self, rocket: &Rocket<Orbit>) {
+        if let Some(state) = rocket.state::<AppTelemetry>() {
+            if let Ok(mut client) = state.client.lock() {
+                let _ = client.shutdown_owned();
+            }
+        }
+    }
+}
+```
+
+```rust src/catchers.rs
+use crate::fairing::{AppTelemetry, RequestTrace, matched_route, rfc3339_now};
+use logbrew::{
+    IssueEvent, IssueException, IssueExceptionMechanism, LogEvent, TelemetryTraceContext,
+};
+use rocket::http::Status;
+use rocket::serde::json::{Value as JsonValue, json};
+use rocket::{Request, catch};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+fn record_catcher(req: &Request<'_>, status: Status, error_kind: &'static str) {
+    let Some(state) = req.rocket().state::<AppTelemetry>() else {
+        return;
+    };
+    let trace = req.local_cache(|| RequestTrace::from_request(req)).clone();
+    let route = matched_route(req);
+    let trace_ctx = TelemetryTraceContext::new(trace.trace_id).with_span_id(trace.span_id);
+    let ctx = state.resource.clone().with_trace(trace_ctx);
+
+    let mut meta = Map::new();
+    meta.insert("route_template".into(), Value::String(route.clone()));
+    meta.insert("http_method".into(), Value::String(req.method().as_str().to_owned()));
+    meta.insert("status_code".into(), Value::from(status.code));
+    meta.insert("error_kind".into(), Value::String(error_kind.to_owned()));
+
+    let now = rfc3339_now();
+    let id = Uuid::new_v4().simple().to_string();
+    let Ok(mut client) = state.client.lock() else {
+        return;
+    };
+
+    if status.code >= 500 {
+        let log = LogEvent::new("rocket.catcher.server_error", "error")
+            .with_logger("rocket.catcher")
+            .with_context(ctx.clone())
+            .with_metadata(meta.clone());
+        let _ = client.log(format!("catch_log_{id}"), &now, log);
+
+        let exception = IssueException::new(format!("RocketHttp{}", status.code))
+            .with_mechanism(IssueExceptionMechanism::new("rocket.catcher", true));
+        let issue = IssueEvent::new(format!("Rocket {} on {}", status.code, route), "error")
+            .with_context(ctx)
+            .with_exception(exception)
+            .with_metadata(meta);
+        let _ = client.issue(format!("catch_iss_{id}"), &now, issue);
+    } else {
+        let log = LogEvent::new("rocket.catcher.client_error", "warn")
+            .with_logger("rocket.catcher")
+            .with_context(ctx)
+            .with_metadata(meta);
+        let _ = client.log(format!("catch_log_{id}"), &now, log);
+    }
+}
+
+#[catch(404)]
+pub fn not_found(req: &Request<'_>) -> JsonValue {
+    record_catcher(req, Status::NotFound, "not_found");
+    json!({ "error": "not_found" })
+}
+
+#[catch(422)]
+pub fn unprocessable_entity(req: &Request<'_>) -> JsonValue {
+    record_catcher(req, Status::UnprocessableEntity, "unprocessable_entity");
+    json!({ "error": "unprocessable_entity" })
+}
+
+#[catch(500)]
+pub fn internal_error(req: &Request<'_>) -> JsonValue {
+    record_catcher(req, Status::InternalServerError, "internal_server_error");
+    json!({ "error": "internal_server_error" })
+}
+
+#[catch(default)]
+pub fn default_catcher(status: Status, req: &Request<'_>) -> JsonValue {
+    record_catcher(req, status, "http_error");
+    json!({ "error": "request_failed", "status": status.code })
+}
+```
+
+```rust src/lib.rs
+pub mod catchers;
+pub mod fairing;
+
+use catchers::{default_catcher, internal_error, not_found, unprocessable_entity};
+use fairing::{AppTelemetry, LogBrewFairing};
+use rocket::http::Status;
+use rocket::serde::json::Json;
+use rocket::{Build, Rocket, catchers, get, post, routes};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+pub struct CreateOrderInput {
+    pub sku: String,
+    pub qty: u32,
+}
+
+#[derive(Serialize)]
+pub struct OrderResponse {
+    pub status: &'static str,
+    pub sku: String,
+    pub qty: u32,
+}
+
+#[get("/orders/<order_id>")]
+fn get_order(order_id: &str) -> Result<Json<OrderResponse>, Status> {
+    match order_id {
+        "missing" => Err(Status::NotFound),
+        "boom" => Err(Status::InternalServerError),
+        _ => Ok(Json(OrderResponse {
+            status: "ok",
+            sku: "sku_sample".to_owned(),
+            qty: 1,
+        })),
+    }
+}
+
+#[post("/orders", format = "json", data = "<input>")]
+fn create_order(input: Json<CreateOrderInput>) -> Result<Json<OrderResponse>, Status> {
+    if input.qty == 0 {
+        return Err(Status::InternalServerError);
+    }
+    Ok(Json(OrderResponse {
+        status: "created",
+        sku: input.sku.clone(),
+        qty: input.qty,
+    }))
+}
+
+pub fn build_rocket(telemetry: AppTelemetry) -> Rocket<Build> {
+    rocket::build()
+        .manage(telemetry)
+        .attach(LogBrewFairing)
+        .mount("/", routes![get_order, create_order])
+        .register(
+            "/",
+            catchers![not_found, unprocessable_entity, internal_error, default_catcher],
+        )
+}
+```
+
+```rust src/main.rs
+use logbrew::{AutomaticDeliveryConfig, HttpTransport, HttpTransportConfig, LogBrewClient};
+use rocket_orders::build_rocket;
+use rocket_orders::fairing::{AppTelemetry, rocket_resource_context};
+use std::sync::{Arc, Mutex};
+
+#[rocket::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transport = HttpTransport::new(HttpTransportConfig::default())?;
+    let resource = rocket_resource_context("orders-api", "1.2.3", "production");
+    let client = Arc::new(Mutex::new(
+        LogBrewClient::builder("orders-api", "1.2.3")
+            .context(resource.clone())
+            .build_with_owned_transport(transport, AutomaticDeliveryConfig::default())?,
+    ));
+
+    let telemetry = AppTelemetry { client: Arc::clone(&client), resource };
+    let _ignited = build_rocket(telemetry).launch().await?;
+    Ok(())
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Zustellung und Schwärzung offline sowie per CLI oder MCP prüfen</h2>
+
+Teste `LogBrewFairing` und deine Catcher in `cargo test` gegen einen lokalen HTTP-Empfänger auf `127.0.0.1:0` mit `HttpTransportConfig.endpoint` auf dem Mock-Server. Sende Anfragen über `rocket::local::asynchronous::Client::tracked` mit synthetischen Werten in Pfadsegmenten, Query-Parametern, `Authorization`, `Cookie`, `X-Api-Key` und einem fehlerhaften JSON-Body mit synthetischem Passwort. Rufe `client.shutdown_owned()` auf, um Batches an den Mock-Empfänger zu senden, und prüfe, dass `/orders/<order_id>`, die eingehende W3C-`trace_id`, `http.server.duration`, `rocket.request.completed`, `rocket.catcher.client_error`, `rocket.catcher.server_error` und `RocketHttp500` ankommen, während keine synthetischen Geheimnisse in einem Batch erscheinen. Siehe [Sichere Erfassung](/de/guides/safe-capture) für serverseitige Schwärzungsregeln.
+
+Nach dem Start des Dienstes mit gesetztem `LOGBREW_SERVER_API_KEY` prüfe die Einrichtung und frage Rocket-Telemetrie mit der [LogBrew CLI](/de/guides/cli) ab:
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "rocket." --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+Verbinde jeden KI-Coding-Agent über [KI-Agent mit MCP verbinden](/de/guides/mcp) mit dem gehosteten LogBrew-MCP-Server unter `https://logbrew.co/mcp`, um `RocketHttp500`-Probleme nach `route_template` zu gruppieren, `http.server.duration`-Spitzen mit verknüpften Traces zu vergleichen und `422`-Ablehnungen auszuwerten.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Fehlerbehebung</h2>
+
+| Symptom | Ursache | Lösung |
+| --- | --- | --- |
+| Rocket-stdout-Logs geben Query-Tokens oder rohe JSON-Bodies bei `422` aus | Das Standard-Log-Level `normal` von Rocket gibt Request-URIs und `Json<T>`-Parse-Payloads aus. | Setze `ROCKET_LOG_LEVEL=critical` in Produktion und nutze `LogBrewFairing` für strukturierte Logs. |
+| Spans zeigen rohe `/orders/ord_123`-URLs statt `/orders/<order_id>` | Die Telemetrie hat `req.uri().path()` statt der gematchten Route geloggt. | Lies `req.route().map(|r| r.uri.to_string())` und nutze `"unmatched"` als Fallback. |
+| Catcher-Logs und Request-Spans haben unterschiedliche Trace-IDs | Catcher haben eine neue Trace-ID erzeugt statt den Fairing-Cache zu lesen. | Initialisiere `RequestTrace` in `on_request` via `req.local_cache(...)` und nutze es in `on_response` und Catchern. |
+| Client-`404`- oder `422`-Antworten überfluten LogBrew-Probleme | Ein `default`-Catcher hat für jeden Fehlerstatus ein `IssueEvent` erzeugt. | Gib `warn`-Logs für `4xx`-Catcher aus und erfasse `IssueEvent` nur bei `status.code >= 500`. |
+| Letzte Spans oder `500`-Probleme verschwinden bei Deploy oder `SIGTERM` | Der Prozess beendete sich vor dem Leeren des automatischen Delivery-Workers. | Implementiere `Kind::Shutdown` in `LogBrewFairing` und rufe `client.shutdown_owned()` in `on_shutdown` auf. |
+
+Verwandte Anleitungen: [Rust](/de/guides/rust), [Rust Axum](/de/guides/axum), [Actix Web](/de/guides/actix-web), [Rust SQLx](/de/guides/sqlx), [Rust SeaORM](/de/guides/sea-orm), [Rust Diesel](/de/guides/diesel), [Sichere Erfassung](/de/guides/safe-capture), [OpenTelemetry (OTLP)](/de/guides/opentelemetry), [Einrichtung prüfen](/de/guides/verify-setup), [CLI verwenden](/de/guides/cli) und [KI-Agent mit MCP verbinden](/de/guides/mcp).
+
+</section>
