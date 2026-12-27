@@ -1,0 +1,520 @@
+---
+title: ".NET MassTransit logging, retries and traces"
+sidebarTitle: "MassTransit"
+description: "Observe .NET MassTransit consumers with LogBrew 0.1.17. Propagate W3C traceparent, separate retries from Fault issues, and scrub message PII."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier, no card needed.
+
+A .NET [MassTransit](https://masstransit.io/) (`8.5.13` Apache-2.0; observer and filter contracts also match `9.3.1`) bus dispatches message contracts asynchronously across RabbitMQ, Azure Service Bus, Amazon SQS, or the In-Memory transport, retries transient consumer failures through `UseMessageRetry`, and routes exhausted messages to `Fault<T>` and `<endpoint>_error` dead-letter queues. Without pipeline instrumentation, consumer logs lose the producer's W3C `traceparent`, transient retries open duplicate issues, and MassTransit's built-in `MassTransit.ReceiveTransport` `R-FAULT` logger writes raw `exception.Message` text carrying customer emails or bearer tokens into `ILogger`.
+
+Connect `LogBrewMassTransitPublishObserver` (`IPublishObserver` and `ISendObserver`) and `LogBrewMassTransitConsumeFilter` (`IFilter<ConsumeContext>`) with `LogBrew` (`0.1.17`) to propagate W3C `traceparent` across publish, send, and consume boundaries, tag `masstransit.consume.duration_ms` with bounded `endpoint` and `messageType` labels, log transient retries at `warning` with 0 issues, open 1 grouped `masstransit.consumer` issue on terminal `Fault<T>` exhaustion, scrub message and exception PII, and drain batches cleanly after `IBusControl.StopAsync()`.
+
+| MassTransit signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Publish and send correlation | `IPublishObserver` and `ISendObserver` stamping `LogBrew-Traceparent`, `traceparent`, and `LogBrew-PublishedAtUnixMs` | Traces, metrics | Links ASP.NET Core or producer `traceId` to downstream consumers and measures broker wait |
+| Consume spans and histograms | `IFilter<ConsumeContext>` with `Stopwatch.GetTimestamp()` | Traces, metrics, logs | `masstransit.consume` spans, `masstransit.consume.duration_ms` histograms, `endpoint`, `messageType`, and `retry_bucket` |
+| Retry warnings vs `Fault<T>` issues | `UseMessageRetry` registered outside `UseFilter`, checking `context.GetRetryAttempt() < maxRetries` | Logs, issues | `warning` log on transient retries with 0 issues; `error` log plus 1 grouped `masstransit.consumer` issue on terminal `_error` failure |
+| Structured `ILogger` and Serilog | `LogBrewTrace.Activate(trace)` plus `ActivitySource` bridging `ActivityContext.TryParse` | Logs, traces | Consumer `ILogger` and Serilog records inherit the active consume `traceId`, `spanId`, and opaque `subject` |
+| PII and secret scrubbing | Never log raw message contracts; filter `MassTransit.ReceiveTransport` and `MassTransit.Messages`; sanitize exception text | Logs, issues | Blocks unredacted `R-FAULT` logs, strips `Authorization`, `Bearer`, `api_key`, `password`, and emails |
+| Graceful bus shutdown | `HostOptions.ShutdownTimeout` above bus stop timeout plus `LOGBREW_REQUEST_TIMEOUT_MS`, then `client.Shutdown()` | Traces, metrics, logs, issues | Lets `IBusControl.StopAsync()` finish active consumers before the SDK flushes final HTTP batches |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+Use .NET 8 or newer (verified on .NET 11.0.101), `MassTransit` (`8.5.13`), and `LogBrew` (`0.1.17`). Create a project and a `server` ingest key with the [LogBrew CLI](/guides/cli). See [Project key kinds](/guides/verify-setup#project-key-kinds) for key scopes. Store `LOGBREW_SERVER_API_KEY` in your secret manager or an owner-only `0600` file, and keep it out of source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-bus-worker \
+  --kind server \
+  --runtime dotnet \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-bus-worker.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-bus-worker.server")"
+export LOGBREW_SERVICE_NAME="billing-bus-worker"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-bus-worker@1.4.0"
+```
+
+Passing `null` as the first argument to `LogBrewClient.CreateAutomatic(...)` reads `LOGBREW_SERVER_API_KEY` from the environment and trims whitespace automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Wire publish observers and consume middleware</h2>
+
+MassTransit exposes both observers (`IPublishObserver`, `ISendObserver`, `IConsumeObserver`) and pipe filters (`IFilter<ConsumeContext>`). Use observers on the outbound path and `IFilter<ConsumeContext>` on the inbound path so every consumer runs inside an active `LogBrewTrace` and `Activity` scope:
+
+- **`IPublishObserver` and `ISendObserver`:** Stamp `LogBrew-Traceparent`, `traceparent`, and an invariant Unix millisecond string `LogBrew-PublishedAtUnixMs` on outbound headers from `LogBrewTrace.Current` or `Activity.Current`. Store only bounded correlation headers and never copy message contract fields, customer emails, or credentials into headers or logs.
+- **`IFilter<ConsumeContext>` inside `UseMessageRetry`:** Register `cfg.UseMessageRetry(...)` before `cfg.UseFilter(new LogBrewMassTransitConsumeFilter(client, maxRetries))`. That order runs the filter once per delivery attempt with the exact `context.GetRetryAttempt()` count, activates `LogBrewTrace.Activate(trace)` and a `Consumer` `Activity` so `ILogger` (`AddLogBrew(client)`) and downstream HTTP or SQL calls share the same `traceId`, and emits `masstransit.consume` spans plus `masstransit.consume.duration_ms` histograms tagged only with low-cardinality `endpoint`, `messageType`, `status`, and `retry_bucket`.
+- **Retries vs terminal `Fault<T>` issues:** While `context.GetRetryAttempt() < maxRetries`, the filter logs `masstransit.consume.retry` at `warning` with scrubbed `reason` text and opens 0 issues. When `context.GetRetryAttempt() >= maxRetries`, MassTransit publishes `Fault<T>` and moves the message to `<endpoint>_error`; the filter logs `masstransit.consume.fault` at `error` and opens 1 grouped `masstransit.consumer` issue via `IssueAttributes.FromException(...)` (which omits raw exception messages and stack text by default).
+- **Suppress raw `R-FAULT` logger leaks:** MassTransit's built-in `MassTransit.ReceiveTransport` and `MassTransit.Messages` categories log raw `exception.Message` on every consumer failure. Filter both categories to `LogLevel.None` when wiring `AddLogBrew(client)` so unredacted emails or tokens cannot bypass `SanitizeText(...)`, and if you also observe dead-letter consumers with `IConsumeObserver` or `IConsumer<Fault<T>>`, log only `Fault.MessageId`, `Fault.FaultedMessageId`, and exception type names.
+- **Graceful `IBusControl.StopAsync()` drain:** Set `HostOptions.ShutdownTimeout` (`30s`) above your bus stop budget plus `LOGBREW_REQUEST_TIMEOUT_MS` (`10s`), and call `client.Shutdown()` in `ApplicationStopped` after MassTransit's hosted service finishes `IBusControl.StopAsync()`.
+
+<CodeGroup>
+
+```bash Install packages
+dotnet add package LogBrew --version 0.1.17
+dotnet add package MassTransit --version 8.5.13
+
+# Add your production broker transport (for example RabbitMQ):
+dotnet add package MassTransit.RabbitMQ --version 8.5.13
+```
+
+```csharp LogBrewMassTransitTelemetry.cs
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using LogBrew;
+using MassTransit;
+
+public sealed class LogBrewMassTransitPublishObserver : IPublishObserver, ISendObserver
+{
+    internal const string TraceHeaderKey = "LogBrew-Traceparent";
+    internal const string PublishedAtHeaderKey = "LogBrew-PublishedAtUnixMs";
+
+    private readonly LogBrewClient client;
+
+    public LogBrewMassTransitPublishObserver(LogBrewClient client)
+    {
+        this.client = client ?? throw new ArgumentNullException(nameof(client));
+    }
+
+    public Task PrePublish<T>(PublishContext<T> context) where T : class
+    {
+        StampTraceHeaders(context);
+        return Task.CompletedTask;
+    }
+
+    public Task PostPublish<T>(PublishContext<T> context) where T : class => Task.CompletedTask;
+
+    public Task PublishFault<T>(PublishContext<T> context, Exception exception) where T : class
+    {
+        RecordOutboundFault("publish", typeof(T).Name, context.DestinationAddress, exception);
+        return Task.CompletedTask;
+    }
+
+    public Task PreSend<T>(SendContext<T> context) where T : class
+    {
+        StampTraceHeaders(context);
+        return Task.CompletedTask;
+    }
+
+    public Task PostSend<T>(SendContext<T> context) where T : class => Task.CompletedTask;
+
+    public Task SendFault<T>(SendContext<T> context, Exception exception) where T : class
+    {
+        RecordOutboundFault("send", typeof(T).Name, context.DestinationAddress, exception);
+        return Task.CompletedTask;
+    }
+
+    private static void StampTraceHeaders(SendContext context)
+    {
+        var parent = LogBrewTrace.Current;
+        LogBrewTraceContext? trace = null;
+        if (parent != null)
+        {
+            trace = LogBrewTraceContext.CreateChild(parent);
+        }
+        else if (!LogBrewTraceContext.TryCreateChildFromCurrentActivity(out trace) || trace == null)
+        {
+            trace = LogBrewTraceContext.CreateRoot();
+        }
+
+        // Attach only bounded correlation headers; never copy message contract fields or credentials.
+        context.Headers.Set(TraceHeaderKey, trace.Traceparent);
+        context.Headers.Set("traceparent", trace.Traceparent);
+        context.Headers.Set(
+            PublishedAtHeaderKey,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+    }
+
+    private void RecordOutboundFault(string operation, string messageType, Uri? destination, Exception exception)
+    {
+        var trace = LogBrewTrace.Current ?? LogBrewTraceContext.CreateRoot();
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        var id = Guid.NewGuid().ToString("N");
+        var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["source"] = "masstransit.producer",
+            ["framework"] = "masstransit",
+            ["operation"] = operation,
+            ["endpoint"] = LogBrewMassTransitConsumeFilter.SafeEndpoint(destination),
+            ["messageType"] = messageType,
+            ["errorType"] = exception.GetType().FullName,
+            ["traceId"] = trace.TraceId
+        };
+        client.Log("mt_out_err_" + id, now, LogAttributes.Create($"masstransit.{operation}.fault", "error")
+            .WithLogger("masstransit.producer")
+            .WithMetadata(meta)
+            .WithContext(trace.ToTelemetryContext()));
+    }
+}
+
+public sealed class LogBrewMassTransitConsumeFilter : IFilter<ConsumeContext>
+{
+    private const string Source = "masstransit.consumer";
+    private static readonly ActivitySource ConsumerActivitySource = new("Billing.Worker.MassTransit");
+    private static readonly Regex SecretPattern = new(
+        @"(authorization|api[_-]?key|bearer|cookie|password|secret|session|token)\s*[:=\s].*",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex EmailPattern = new(
+        @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private readonly LogBrewClient client;
+    private readonly int maxRetries;
+
+    public LogBrewMassTransitConsumeFilter(LogBrewClient client, int maxRetries)
+    {
+        this.client = client ?? throw new ArgumentNullException(nameof(client));
+        this.maxRetries = Math.Max(0, maxRetries);
+    }
+
+    public async Task Send(ConsumeContext context, IPipe<ConsumeContext> next)
+    {
+        var trace = ResolveConsumeTrace(context);
+        var endpoint = SafeEndpoint(context.ReceiveContext.InputAddress);
+        var messageType = SafeMessageType(context);
+        var retryAttempt = context.GetRetryAttempt();
+        var waitMs = ResolveWaitMs(context);
+        var startedAt = Stopwatch.GetTimestamp();
+
+        Activity? activity = null;
+        if (ActivityContext.TryParse(trace.Traceparent, null, out var parentCtx))
+        {
+            activity = ConsumerActivitySource.StartActivity(
+                $"masstransit.consume {messageType}", ActivityKind.Consumer, parentCtx);
+        }
+
+        using var scope = LogBrewTrace.Activate(trace);
+        try
+        {
+            await next.Send(context).ConfigureAwait(false);
+            RecordTelemetry(trace, endpoint, messageType, retryAttempt, ElapsedMs(startedAt), waitMs, null);
+        }
+        catch (Exception ex)
+        {
+            RecordTelemetry(trace, endpoint, messageType, retryAttempt, ElapsedMs(startedAt), waitMs, ex);
+            throw;
+        }
+        finally
+        {
+            activity?.Dispose();
+        }
+    }
+
+    public void Probe(ProbeContext context)
+    {
+        var scope = context.CreateFilterScope("logbrewTelemetry");
+        scope.Add("maxRetries", maxRetries);
+    }
+
+    private void RecordTelemetry(
+        LogBrewTraceContext trace,
+        string endpoint,
+        string messageType,
+        int retryAttempt,
+        double durationMs,
+        double? waitMs,
+        Exception? exception)
+    {
+        var status = exception == null ? "ok" : "error";
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        var id = Guid.NewGuid().ToString("N");
+        var telemetryContext = trace.ToTelemetryContext();
+
+        var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["source"] = Source,
+            ["framework"] = "masstransit",
+            ["operation"] = "message.consume",
+            ["endpoint"] = endpoint,
+            ["messageType"] = messageType,
+            ["retryAttempt"] = retryAttempt,
+            ["status"] = status,
+            ["durationMs"] = Math.Round(durationMs, 2),
+            ["traceId"] = trace.TraceId,
+            ["spanId"] = trace.SpanId
+        };
+        if (waitMs.HasValue) { meta["brokerWaitMs"] = Math.Round(waitMs.Value, 2); }
+        if (exception != null) { meta["errorType"] = exception.GetType().FullName; }
+
+        var span = SpanAttributes.Create($"masstransit.consume {messageType}", trace.TraceId, trace.SpanId, status)
+            .WithDurationMs(durationMs)
+            .WithMetadata(meta)
+            .WithContext(telemetryContext);
+        if (trace.ParentSpanId != null) { span.WithParentSpanId(trace.ParentSpanId); }
+        client.Span("mt_span_" + id, now, span);
+
+        var labels = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["source"] = Source,
+            ["endpoint"] = endpoint,
+            ["messageType"] = messageType,
+            ["status"] = status,
+            ["retry_bucket"] = RetryBucket(retryAttempt)
+        };
+        client.Metric("mt_dur_" + id, now, MetricAttributes
+            .Create("masstransit.consume.duration_ms", "histogram", durationMs, "ms", "delta")
+            .WithDescription("Duration of one MassTransit message consume attempt.")
+            .WithMetadata(labels)
+            .WithContext(telemetryContext));
+
+        if (exception == null)
+        {
+            client.Log("mt_ok_" + id, now, LogAttributes.Create("masstransit.consume.completed", "info")
+                .WithLogger(Source)
+                .WithMetadata(meta)
+                .WithContext(telemetryContext));
+            return;
+        }
+
+        if (retryAttempt < maxRetries)
+        {
+            var retryMeta = new Dictionary<string, object?>(meta, StringComparer.Ordinal)
+            {
+                ["maxRetries"] = maxRetries,
+                ["reason"] = SanitizeText(exception.Message)
+            };
+            client.Log("mt_retry_" + id, now, LogAttributes.Create("masstransit.consume.retry", "warning")
+                .WithLogger(Source)
+                .WithMetadata(retryMeta)
+                .WithContext(telemetryContext));
+            return;
+        }
+
+        var faultMeta = new Dictionary<string, object?>(meta, StringComparer.Ordinal)
+        {
+            ["maxRetries"] = maxRetries,
+            ["deadLetterQueue"] = endpoint + "_error",
+            ["reason"] = SanitizeText(exception.Message)
+        };
+        client.Log("mt_fault_log_" + id, now, LogAttributes.Create("masstransit.consume.fault", "error")
+            .WithLogger(Source)
+            .WithMetadata(faultMeta)
+            .WithContext(telemetryContext));
+
+        // IssueAttributes.FromException omits raw exception messages and stack text by default.
+        client.Issue("mt_fault_iss_" + id, now, IssueAttributes
+            .FromException(exception, $"{messageType} consume failed", Source, false)
+            .WithMetadata(faultMeta)
+            .WithContext(telemetryContext));
+    }
+
+    private static LogBrewTraceContext ResolveConsumeTrace(ConsumeContext context)
+    {
+        var header = context.Headers.Get<string>(LogBrewMassTransitPublishObserver.TraceHeaderKey)
+            ?? context.Headers.Get<string>("traceparent");
+        if (!string.IsNullOrWhiteSpace(header)
+            && LogBrewTraceContext.TryFromTraceparent(header, out var parent)
+            && parent != null)
+        {
+            return LogBrewTraceContext.CreateChild(parent);
+        }
+        if (LogBrewTraceContext.TryCreateChildFromCurrentActivity(out var fromActivity) && fromActivity != null)
+        {
+            return fromActivity;
+        }
+        return LogBrewTraceContext.CreateRoot();
+    }
+
+    private static double? ResolveWaitMs(ConsumeContext context)
+    {
+        var raw = context.Headers.Get<string>(LogBrewMassTransitPublishObserver.PublishedAtHeaderKey);
+        if (!long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var publishedAt))
+        {
+            return null;
+        }
+        return Math.Max(0.0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - publishedAt);
+    }
+
+    private static double ElapsedMs(long startedAt) =>
+        Math.Max(0.0, (Stopwatch.GetTimestamp() - startedAt) * 1000.0 / Stopwatch.Frequency);
+
+    private static string RetryBucket(int attempt) => attempt <= 0 ? "0" : attempt <= 2 ? "1-2" : "3+";
+
+    internal static string SafeEndpoint(Uri? address)
+    {
+        if (address == null) { return "default"; }
+        var path = address.AbsolutePath.Trim('/');
+        if (string.IsNullOrWhiteSpace(path)) { return "default"; }
+        var lastSlash = path.LastIndexOf('/');
+        var segment = lastSlash >= 0 ? path[(lastSlash + 1)..] : path;
+        return segment.Length <= 80 ? segment : segment[..80];
+    }
+
+    private static string SafeMessageType(ConsumeContext context)
+    {
+        var urn = context.SupportedMessageTypes.FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(urn)) { return "UnknownMessage"; }
+        var idx = urn.LastIndexOf(':');
+        var raw = idx >= 0 ? urn[(idx + 1)..] : urn;
+        return raw.Length <= 120 ? raw : raw[..120];
+    }
+
+    public static string SanitizeText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) { return string.Empty; }
+        var line = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        if (SecretPattern.IsMatch(line)) { return "[redacted]"; }
+        var scrubbed = EmailPattern.Replace(line, "[redacted-email]");
+        return scrubbed.Length > 200 ? scrubbed[..200] : scrubbed;
+    }
+}
+```
+
+```csharp Program.cs
+using LogBrew;
+using MassTransit;
+using Microsoft.Extensions.Logging;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var serviceName = Environment.GetEnvironmentVariable("LOGBREW_SERVICE_NAME") ?? "billing-bus-worker";
+var environment = Environment.GetEnvironmentVariable("LOGBREW_ENVIRONMENT") ?? "production";
+var release = Environment.GetEnvironmentVariable("LOGBREW_RELEASE") ?? "billing-bus-worker@1.4.0";
+var endpoint = Environment.GetEnvironmentVariable("LOGBREW_ENDPOINT") ?? "https://api.logbrew.co/v1/events";
+
+var resource = TelemetryResource.Create()
+    .WithService(serviceName, "1.4.0")
+    .WithFramework("masstransit", "8.5.13")
+    .WithDeployment(environment, release)
+    .Build();
+
+var transport = new HttpTransport(new HttpTransportOptions { Endpoint = new Uri(endpoint) });
+var logBrewClient = LogBrewClient.CreateAutomatic(
+    null,
+    serviceName,
+    "1.4.0",
+    new LogBrewClientOptions { Context = TelemetryContext.Create().WithResource(resource).Build() },
+    transport);
+
+builder.Services.AddSingleton(logBrewClient);
+builder.Logging.AddFilter("MassTransit.ReceiveTransport", LogLevel.None);
+builder.Logging.AddFilter("MassTransit.Messages", LogLevel.None);
+builder.Logging.AddLogBrew(logBrewClient, new LogBrewLoggerOptions { MinimumLevel = LogLevel.Information });
+
+// Give IBusControl.StopAsync() time to drain active consumers before LogBrew flushes.
+builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
+
+const int maxRetries = 2;
+builder.Services.AddMassTransit(x =>
+{
+    x.AddConsumer<OrderSubmittedConsumer>();
+
+    x.UsingRabbitMq((ctx, cfg) =>
+    {
+        cfg.Host(builder.Configuration["RabbitMq:Host"] ?? "localhost", "/");
+
+        var observer = new LogBrewMassTransitPublishObserver(logBrewClient);
+        cfg.ConnectPublishObserver(observer);
+        cfg.ConnectSendObserver(observer);
+
+        // Register UseMessageRetry outside UseFilter so each attempt reports GetRetryAttempt().
+        cfg.UseMessageRetry(r => r.Interval(maxRetries, TimeSpan.FromSeconds(2)));
+        cfg.UseFilter(new LogBrewMassTransitConsumeFilter(logBrewClient, maxRetries));
+
+        cfg.ReceiveEndpoint("orders-worker", e => e.ConfigureConsumer<OrderSubmittedConsumer>(ctx));
+    });
+});
+
+var app = builder.Build();
+app.Lifetime.ApplicationStopped.Register(() =>
+{
+    logBrewClient.Shutdown();
+    transport.Dispose();
+});
+
+app.MapPost("/orders/{orderId}/submit", async (string orderId, IPublishEndpoint publish) =>
+{
+    await publish.Publish(new OrderSubmitted(orderId));
+    return Results.Accepted();
+});
+
+app.Run();
+```
+
+```csharp OrderSubmittedConsumer.cs
+using LogBrew;
+using MassTransit;
+using Microsoft.Extensions.Logging;
+
+public sealed record OrderSubmitted(string OrderId);
+
+public sealed class OrderSubmittedConsumer(ILogger<OrderSubmittedConsumer> logger)
+    : IConsumer<OrderSubmitted>
+{
+    public Task Consume(ConsumeContext<OrderSubmitted> context)
+    {
+        // Bind an opaque user or tenant ID; never log raw emails, payment cards, or tokens.
+        LogBrewTrace.SetUser("user_opaque_42");
+        logger.LogInformation("order.submitted.processed order_ref={OrderRef}", context.Message.OrderId);
+        return Task.CompletedTask;
+    }
+}
+```
+
+</CodeGroup>
+
+When pairing MassTransit with [Serilog](/guides/serilog) (`Serilog.Sinks.OpenTelemetry`), include `IncludedData.TraceIdField | IncludedData.SpanIdField` in `WriteTo.OpenTelemetry(...)` and register an `ActivityListener` (or OpenTelemetry `.AddSource("Billing.Worker.MassTransit")`) so Serilog copies the active consumer `Activity` `trace_id` and `span_id` onto every log record.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery and redaction offline and with CLI or MCP</h2>
+
+Test `LogBrewMassTransitPublishObserver` and `LogBrewMassTransitConsumeFilter` offline with xUnit, `AddMassTransitTestHarness` (`UsingInMemory`), and a local loopback `HttpListener` bound on `http://127.0.0.1:<port>/v1/events` so zero telemetry leaves your machine. Dispatch 4 messages inside active `LogBrewTrace` scopes carrying synthetic customer emails, `Bearer` tokens, API keys, and passwords in both message contracts and thrown exception messages:
+
+1. A published `OrderSubmitted` message on `orders-worker` that binds `LogBrewTrace.SetUser("user_opaque_42")` and writes an `ILogger` record.
+2. A point-to-point `Send` to `queue:orders-worker` proving `ISendObserver` W3C `traceparent` propagation.
+3. A flaky `FlakyInvoiceSync` consumer on `invoices-worker` (`maxRetries = 2`) that throws once with a synthetic email and `Bearer` header, then succeeds on retry attempt 1.
+4. A terminal `TerminalSettlement` consumer on `settlements-worker` (`maxRetries = 2`) that throws on all 3 attempts and publishes `Fault<TerminalSettlement>` for `settlements-worker_error`.
+
+Stop the bus (`IBusControl.StopAsync()` via `harness.Stop()`), call `client.Shutdown()`, and assert that the loopback HTTP receiver captures:
+
+- Matching W3C `traceId` across every publish and send scope, `masstransit.consume` span, `ILogger` record, `masstransit.consume.retry` warning, and `masstransit.consume.fault` issue.
+- `masstransit.consume.duration_ms` histograms tagged only with low-cardinality `endpoint`, `messageType`, `status`, and `retry_bucket` (never `MessageId` or `CorrelationId`).
+- `warning` logs on transient retries with `reason: "[redacted]"` and 0 issues for the recovered `FlakyInvoiceSync` message.
+- Exactly 1 grouped `masstransit.consumer` issue for the exhausted `TerminalSettlement` message tagged with `deadLetterQueue: "settlements-worker_error"`, and 0 synthetic emails, passwords, API keys, or bearer tokens in any transmitted JSON payload.
+
+See [Safe capture](/guides/safe-capture) for server-side redaction rules. Once your worker runs against LogBrew with `LOGBREW_SERVER_API_KEY` set, verify delivery and inspect MassTransit telemetry with the [LogBrew CLI](/guides/cli):
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-bus-worker --since 15m --json
+logbrew read logs --service billing-bus-worker --search "masstransit.consume." --since 15m --json
+logbrew read metrics --name masstransit.consume.duration_ms --since 15m --json
+logbrew read issues --service billing-bus-worker --since 15m --json
+```
+
+Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` via [Connect an AI agent with MCP](/guides/mcp) to correlate `masstransit.consume.retry` spikes, `masstransit.consume.duration_ms` latency regressions, and terminal `masstransit.consumer` issues back to the originating producer trace.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Every transient retry opens a new LogBrew issue | `UseFilter(new LogBrewMassTransitConsumeFilter(...))` ran outside `UseMessageRetry`, or `maxRetries` did not match the retry policy. | Register `cfg.UseMessageRetry(...)` before `cfg.UseFilter(...)` and pass the same `maxRetries` count so transient retries log `warning` and only exhausted attempts open 1 issue. |
+| Consumer spans start a new root trace instead of matching the producer | `IPublishObserver` and `ISendObserver` were not connected on the producing ASP.NET Core or worker bus. | Call `cfg.ConnectPublishObserver(observer)` and `cfg.ConnectSendObserver(observer)` on every bus that calls `Publish` or `Send`. |
+| Customer emails or tokens appear in `R-FAULT` logs | MassTransit's built-in `MassTransit.ReceiveTransport` and `MassTransit.Messages` loggers write raw `exception.Message` to `ILogger`. | Filter both logger categories to `LogLevel.None` for LogBrew and rely on `LogBrewMassTransitConsumeFilter.SanitizeText(...)` plus default `IssueAttributes.FromException`. |
+| High-cardinality metric series on `masstransit.consume.duration_ms` | `MessageId`, `CorrelationId`, or full broker URIs were attached as metric tags. | Keep metric tags bounded to `endpoint` (`SafeEndpoint`), `messageType` (`SafeMessageType`), `status`, and `retry_bucket`. |
+| `ILogger` or Serilog records inside consumers miss `traceId` and `spanId` | `AddLogBrew(client)` used a different `LogBrewClient`, or Serilog had no active `ActivityListener`. | Share 1 `LogBrewClient` singleton with `AddLogBrew(client)` and add `Billing.Worker.MassTransit` to OpenTelemetry or `ActivitySource.AddActivityListener`. |
+| Final consume spans or `Fault<T>` issues drop during deploys | The host exited before `IBusControl.StopAsync()` finished active consumers or before `client.Shutdown()` drained queued HTTP batches. | Set `HostOptions.ShutdownTimeout` above the bus stop window plus `LOGBREW_REQUEST_TIMEOUT_MS`, and call `client.Shutdown()` inside `ApplicationStopped`. |
+
+Related guides: [ASP.NET Core](/guides/aspnetcore), [Hangfire](/guides/hangfire), [Serilog](/guides/serilog), [RabbitMQ](/guides/rabbitmq), [NLog](/guides/nlog), [SQL Server](/guides/sql-server), [BullMQ](/guides/bullmq), [Solid Queue](/guides/solid-queue), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Safe capture](/guides/safe-capture), [Live tail](/guides/live-tail), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+</section>
