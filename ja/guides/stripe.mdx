@@ -1,0 +1,185 @@
+---
+title: "Stripe Webhook の署名検証と決済エラーの追跡"
+sidebarTitle: "Stripe"
+description: "TypeScript で Stripe Webhook の署名を検証し、同じイベントの再送を識別します。カード情報をログに残さず、決済の失敗や Checkout のエラーを追跡し、リクエスト ID から Stripe で原因を調べる方法を説明します。"
+---
+
+<section>
+
+決済失敗の通知が 2 回届いたら、まずイベント ID を比較します。LogBrew の無料枠で Stripe のエラーを追跡できます。カード登録は不要です。
+
+<h2 noAnchor>JSON を解析する前に署名を検証する</h2>
+
+Bun 1.4.5 と Stripe の Node.js SDK を使い、`payments.ts` を保存します。本文は元のバイト列のまま一度だけ読み取ります。JSON を再生成して空白が変わると[署名の検証](https://docs.stripe.com/webhooks/signature)に失敗します。
+
+```bash
+bun add stripe@23.4.0 @logbrew/node@0.1.40 @logbrew/sdk@0.1.60
+```
+
+Bun の標準プロバイダーは非同期です。ここでは `node:crypto` で HMAC を同期的に計算します。Stripe が署名とタイムスタンプを検証します。
+
+```ts payments.ts
+import Stripe from "stripe"
+import { Database } from "bun:sqlite"
+import { createLogBrewTraceContext } from "@logbrew/node"
+import type { LogBrewClient } from "@logbrew/sdk"
+import { createHmac } from "node:crypto"
+
+class WebhookCrypto extends Stripe.CryptoProvider {
+  override computeHMACSignature(payload: string, secret: string) {
+    return createHmac("sha256", secret).update(payload).digest("hex")
+  }
+}
+export const cryptoProvider = new WebhookCrypto()
+
+export function payments(stripe: Stripe, secret: string, db: Database, client: LogBrewClient) {
+  db.run("CREATE TABLE IF NOT EXISTS failures (event_id TEXT PRIMARY KEY, intent TEXT NOT NULL)")
+  const save = db.query("INSERT INTO failures VALUES (?, ?) ON CONFLICT(event_id) DO NOTHING")
+
+  function report(title: string, start: number, metadata: Record<string, string>) {
+    const trace = createLogBrewTraceContext()
+    const context = { schemaVersion: 1 as const, trace }
+    client.issue({ title, level: "error", context, metadata })
+    client.span({
+      name: title, traceId: trace.traceId, spanId: trace.spanId,
+      durationMs: performance.now() - start, status: "error", metadata
+    })
+  }
+
+  async function webhook(req: Request) {
+    const start = performance.now()
+    let event: Stripe.Event
+    try {
+      const body = Buffer.from(await req.arrayBuffer())
+      const signature = req.headers.get("stripe-signature") ?? ""
+      event = stripe.webhooks.constructEvent(body, signature, secret, undefined, cryptoProvider)
+    } catch {
+      return new Response(null, { status: 400 })
+    }
+    if (event.type === "payment_intent.payment_failed") {
+      const intent = event.data.object
+      let inserted
+      try {
+        inserted = save.run(event.id, intent.id).changes
+      } catch {
+        return new Response(null, { status: 500 })
+      }
+      if (inserted) {
+        report(event.type, start, {
+          eventId: event.id, payment_intent: intent.id,
+          decline_code: intent.last_payment_error?.decline_code ?? "unknown"
+        })
+      }
+    }
+    return new Response(null, { status: 204 })
+  }
+
+  async function checkout(params: Stripe.Checkout.SessionCreateParams, attempt: string) {
+    const start = performance.now()
+    try {
+      return await stripe.checkout.sessions.create(params, { idempotencyKey: attempt })
+    } catch (error) {
+      report("stripe.checkout.failed", start, {
+        stripeRequestId: error instanceof Stripe.errors.StripeError
+          ? error.requestId ?? "unknown" : "unknown"
+      })
+      return null
+    }
+  }
+  return { webhook, checkout }
+}
+```
+
+<h2 noAnchor>再送と新しい決済を区別する</h2>
+
+SQLite の主キーで同じイベントの二重登録を防ぎます。初回も再送も 204 を返します。書き込みに失敗したら再送用に 500 を返します。他のイベントは保存せず 204 を返します。
+
+ファイルを永続化し、複数のインスタンスでテーブルを共有します。同じ PaymentIntent に別のイベントが届く場合があります。出荷前に注文 ID にも一意制約を設定します。[イベントの重複](https://docs.stripe.com/webhooks#handle-duplicate-events)を参照してください。
+
+サーバー側で価格を決め、`checkout(params, attempt)` を呼び出します。試行ごとにランダムな UUID を保存します。パラメーターが同じ再試行に限り[冪等性キー](https://docs.stripe.com/api/idempotent_requests)を再利用します。null の場合は先に Stripe でリクエストを確認します。
+
+<h2 noAnchor>決済失敗をテストする</h2>
+
+`STRIPE_SECRET_KEY` にテストキーを設定し、`stripe listen --forward-to 127.0.0.1:3000/stripe` を実行します。リスナーの署名シークレットを `STRIPE_WEBHOOK_SECRET` に、[サーバーの取り込みキー](/ja/guides/bun)を `LOGBREW_SERVER_API_KEY` に設定します。
+
+```ts server.ts
+import Stripe from "stripe"
+import { Database } from "bun:sqlite"
+import { createLogBrewNodeClient } from "@logbrew/node"
+import { payments } from "./payments"
+
+const { STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET } = process.env
+if (!STRIPE_SECRET_KEY || !STRIPE_WEBHOOK_SECRET) throw new Error("Missing Stripe settings")
+const client = createLogBrewNodeClient({ breadcrumbs: false, captureRuntimeContext: false })
+const db = new Database("payments.sqlite")
+const { webhook } = payments(new Stripe(STRIPE_SECRET_KEY), STRIPE_WEBHOOK_SECRET, db, client)
+const server = Bun.serve({
+  hostname: "127.0.0.1", port: 3000, maxRequestBodySize: 1048576,
+  routes: { "/stripe": { POST: webhook } }
+})
+
+let stopping = false
+async function stop() {
+  if (stopping) return
+  stopping = true
+  const deadline = setTimeout(() => process.exit(1), 10000)
+  await server.stop(false)
+  await client.shutdown()
+  db.close()
+  clearTimeout(deadline)
+}
+process.once("SIGINT", stop)
+process.once("SIGTERM", stop)
+```
+
+`bun server.ts` を実行し、別の端末で `stripe trigger payment_intent.payment_failed` を実行します。204 を確認し、LogBrew で課題 `payment_intent.payment_failed` を開きます。トレース ID でスパンを特定し、`decline_code` で理由を調べます。`stripe.checkout.failed` の場合は Stripe で `stripeRequestId` を検索します。
+
+400 の場合は元の本文と署名シークレットを確認します。カード番号、メールアドレス、請求先住所、キー、署名、本文、エラーオブジェクトは記録しません。Ctrl+C で処理中のリクエストを完了し、キューを送信します。
+
+<h2 noAnchor>送信内容を確認する</h2>
+
+`payments.test.ts` を保存し、`bun test` を実行します。署名済みのテストイベントを 2 回送信します。メモリ内の課題とスパンが各 1 件で、メールアドレスと署名が含まれないことを確認します。
+
+```ts payments.test.ts
+import { expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import Stripe from "stripe"
+import { createLogBrewNodeClient } from "@logbrew/node"
+import { RecordingTransport } from "@logbrew/sdk"
+import { payments, cryptoProvider } from "./payments"
+
+test("duplicate payment failure", async () => {
+  const transport = RecordingTransport.alwaysAccept()
+  const client = createLogBrewNodeClient({
+    serverApiKey: "example", transport, automaticDelivery: false,
+    breadcrumbs: false, captureRuntimeContext: false
+  })
+  const db = new Database(":memory:")
+  const stripe = new Stripe("example")
+  const secret = "example-signing-secret"
+  const { webhook } = payments(stripe, secret, db, client)
+  const payload = JSON.stringify({
+    id: "evt_test", type: "payment_intent.payment_failed",
+    data: { object: { id: "pi_test", receipt_email: "test@example.com" } }
+  })
+  const signature = stripe.webhooks.generateTestHeaderString({ payload, secret, cryptoProvider })
+  for (let i = 0; i < 2; i++) {
+    const response = await webhook(new Request("http://localhost/stripe", {
+      method: "POST", body: payload, headers: { "stripe-signature": signature }
+    }))
+    expect(response.status).toBe(204)
+  }
+  const batch = client.previewJson()
+  expect(client.pendingEvents()).toBe(2)
+  expect(batch).toContain("evt_test")
+  for (const value of [secret, signature, "test@example.com"]) {
+    expect(batch).not.toContain(value)
+  }
+  await client.shutdown()
+  db.close()
+})
+```
+
+ルート設定は [Express](/ja/guides/express-logging)、[Fastify](/ja/guides/fastify)、[Hono](/ja/guides/hono) を参照してください。注文データは [Zod](/ja/guides/zod) で検証します。
+
+</section>
