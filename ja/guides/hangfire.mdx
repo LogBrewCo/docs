@@ -1,0 +1,453 @@
+---
+title: ".NET Hangfire ジョブログ、リトライとトレース"
+sidebarTitle: "Hangfire"
+description: "LogBrew 0.1.17 と LogBrew.Hangfire 0.1.4 で .NET Hangfire バックグラウンドジョブを監視。IClientFilter、IServerFilter、IElectStateFilter で traceparent を伝搬し、リトライ警告分離と機密マスクを実装。"
+---
+
+<section>
+
+LogBrew は、クレジットカード不要で十分な無料枠を備えた開発者およびコーディングエージェント向けのオブザーバビリティプラットフォームです。
+
+.NET の [Hangfire](https://www.hangfire.io/) (`1.8.25`) ワーカーは、ジョブを投入した ASP.NET Core リクエストとは別プロセスでバックグラウンドジョブを実行し、`AutomaticRetryAttribute` で一時失敗を再試行し、シリアライズ済み引数を SQL Server、PostgreSQL、または Redis に保存します。フィルター計測がないとワーカーログから元の W3C `traceparent` が失われ、一時リトライで重複課題がアラートを埋め尽くします。また Hangfire は `exception.Message` をリトライ理由にコピーするため、`BackgroundJob.Job.Args` や `ScheduledState.Reason` を記録すると顧客データや秘密情報が漏えいします。
+
+`LogBrew.Hangfire` (`0.1.4`、`LogBrew` `0.1.17` を同梱) を導入すると 1 行でサーバーフィルタートレース (`job.execute` スパン、`messaging.process.duration` ヒストグラム、未処理 `hangfire.job` 課題) を有効化できます。あるいは `LogBrew` (`0.1.17`) で `IClientFilter`、`IServerFilter`、`IElectStateFilter` を統合登録し、投入から実行まで W3C `traceparent` を伝搬し、`queue`・`worker`・`retryCount` を付与し、リトライを `warning` で記録し、最終的な `FailedState` のみ 1 件の課題を作成して終了時にバッチをフラッシュできます。
+
+| Hangfire シグナル | 推奨パターン | 送信先 | 捕捉する内容 |
+| --- | --- | --- | --- |
+| 投入時の相関付け | `IClientFilter.OnCreating` で記録 `LogBrewTraceparent`, `LogBrewEnqueuedAtUnixMs`, `LogBrewQueue` | トレース、メトリクス | Web リクエストの `traceId` をワーカー実行へ連結し、キュー待機時間を計測 |
+| ジョブスパンとヒストグラム | `IServerFilter` (`OnPerforming` / `OnPerformed`) + `Stopwatch.GetTimestamp()` | トレース、メトリクス、ログ | `job.execute` スパン、`messaging.process.duration`、`hangfire.job.wait_ms`、キュー、ワーカー、試行回数 |
+| リトライ警告と最終課題の分離 | `IElectStateFilter` (`Order = int.MaxValue`) / `AutomaticRetryAttribute` (`Order = 20`) | ログ、課題 | `ScheduledState` リトライ時は課題 0 件で `warning` ログ、最終 `FailedState` 時のみ `error` ログと 1 件の集約課題 |
+| 構造化 `ILogger` と Serilog | `builder.Logging.AddLogBrew(client)` / `ActivitySource` + `ActivityContext.Parse(...)` | ログ、トレース | ジョブ内のアプリログが実行中ジョブの `traceId` と `spanId` を自動継承 |
+| PII とシークレット除去 | `Job.Args` / `ScheduledState.Reason` / `IssueAttributes.FromException` | ログ、課題 | `Authorization`、`Bearer`、`api_key`、`password`、メールアドレスを除去し、既定で生例外メッセージを除外 |
+| 安全なワーカー終了処理 | `HostOptions.ShutdownTimeout` > `BackgroundJobServerOptions.ShutdownTimeout` + `client.Shutdown()` | トレース、メトリクス、ログ、課題 | 実行中の Hangfire ワーカー完了後に最終スパン、メトリクス、失敗課題を送信 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+.NET 8 以降 (.NET 11.0.101 で検証済み)、`Hangfire.Core` (`1.8.25`)、および `LogBrew` (`0.1.17`) または `LogBrew.Hangfire` (`0.1.4`) を使用します。[LogBrew CLI](/ja/guides/cli) でプロジェクトと `server` 取り込みキーを作成してください。キー種別は [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。`LOGBREW_SERVER_API_KEY` はシークレットマネージャーまたは所有者のみ読み取り可能な `0600` ファイルに保存し、ソース管理には含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create billing-worker \
+  --kind server \
+  --runtime dotnet \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/billing-worker.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/billing-worker.server")"
+export LOGBREW_SERVICE_NAME="billing-worker"
+export LOGBREW_ENVIRONMENT="production"
+export LOGBREW_RELEASE="billing-worker@1.4.0"
+```
+
+`LogBrewClient.CreateAutomatic(...)` の第 1 引数に `null` を渡すと、環境変数 `LOGBREW_SERVER_API_KEY` を読み込み、前後の空白を自動で除去します。
+
+</section>
+
+<section>
+
+<h2 noAnchor>クイックスタートまたは完全な Hangfire フィルター構成を選ぶ</h2>
+
+既存の Hangfire サーバーへ手早く導入するには `LogBrew.Hangfire` (`0.1.4`) の `GlobalConfiguration.Configuration.UseLogBrewHangfire(client)` を呼び出します。これにより `LogBrewHangfireJobFilter` (`IServerFilter`) が登録され、ジョブごとに `job.execute` スパンと `messaging.process.duration` ヒストグラムを作成し、`AddLogBrew(client)` の `ILogger` ログを紐付け、例外発生時に未処理の `hangfire.job` 課題を記録します。
+
+ASP.NET Core からジョブを投入し一時障害をリトライする本番ワーカーでは、`UseLogBrewHangfire(client)` の代わりに下記の `LogBrewHangfireTelemetryFilter` を使用します (同一サーバーに両方を登録するとスパンと課題が重複します)。
+
+- **`IClientFilter` (`OnCreating`):** `BackgroundJob.Enqueue(...)` 実行時に `LogBrewTrace.Current` (または `Activity.Current`) を読み取り、子 `LogBrewTraceContext` を生成して `LogBrewTraceparent`、`LogBrewEnqueuedAtUnixMs`、`LogBrewQueue` のみを Hangfire ジョブパラメーターに保存します。
+- **`IServerFilter` (`OnPerforming` / `OnPerformed`):** `PerformContext` から `LogBrewTraceparent` を解析し、`LogBrewTrace.Activate(trace)` を有効化し、`Serilog.Sinks.OpenTelemetry` (`4.3.1`) が同じ W3C `trace_id` と `span_id` を記録できるよう任意で `System.Diagnostics.Activity` を開始します。さらに `[Queue("...")]` 属性と `RetryCount` を解決し、上限付きラベル (`queue`、`status`、`retry_bucket`) で `job.execute`、`messaging.process.duration`、`hangfire.job.wait_ms` を送信します。
+- **`IElectStateFilter` (`OnStateElection`):** Hangfire 標準の `AutomaticRetryAttribute` (`Order = 20`) より後に動くよう `Order = int.MaxValue` を設定します。一時失敗が `RetryCount > 0` の `ScheduledState` に変換された場合は `ScheduledState.Reason` をサニタイズした上で `hangfire.job.retry_scheduled` を `warning` で記録し、課題は 0 件にします。リトライ上限到達後も `CandidateState` が `FailedState` のままなら、`error` の `hangfire.job.failed` ログとメカニズム `hangfire.job` の集約 `IssueAttributes.FromException` イベントを 1 件送信します。
+- **グレースフルシャットダウン:** `HostOptions.ShutdownTimeout` (`30s`) を `BackgroundJobServerOptions.ShutdownTimeout` (`15s`) と `LOGBREW_REQUEST_TIMEOUT_MS` (`10s`) の合計より長く設定し、`ApplicationStopped` (または `BackgroundJobServer.Dispose()` 後) に `client.Shutdown()` を呼び出して実行中ジョブ完了後に最終 HTTP バッチをフラッシュします。
+
+<CodeGroup>
+
+```bash Install packages
+# Quick start (includes LogBrew 0.1.17 automatically):
+dotnet add package LogBrew.Hangfire --version 0.1.4
+
+# Or install LogBrew directly for custom IClientFilter + IServerFilter + IElectStateFilter:
+dotnet add package LogBrew --version 0.1.17
+dotnet add package Hangfire.Core --version 1.8.25
+dotnet add package Hangfire.AspNetCore --version 1.8.25
+```
+
+```csharp QuickStart.cs
+using Hangfire;
+using LogBrew;
+using LogBrew.Hangfire;
+using Microsoft.Extensions.Logging;
+
+// Passing null reads LOGBREW_SERVER_API_KEY from the environment.
+using var transport = new HttpTransport();
+var client = LogBrewClient.CreateAutomatic(null, "billing-worker", "1.4.0", transport);
+
+using var loggerFactory = LoggerFactory.Create(builder =>
+    builder.AddLogBrew(client, new LogBrewLoggerOptions { MinimumLevel = LogLevel.Information }));
+
+GlobalConfiguration.Configuration.UseLogBrewHangfire(client);
+
+// Dispose BackgroundJobServer before calling client.Shutdown() so final batches flush.
+client.Shutdown();
+```
+
+```csharp LogBrewHangfireTelemetryFilter.cs
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using Hangfire;
+using Hangfire.Client;
+using Hangfire.Common;
+using Hangfire.Server;
+using Hangfire.States;
+using LogBrew;
+
+public sealed class LogBrewHangfireTelemetryFilter
+    : JobFilterAttribute, IClientFilter, IServerFilter, IElectStateFilter
+{
+    private const string TraceParamKey = "LogBrewTraceparent";
+    private const string EnqueuedAtParamKey = "LogBrewEnqueuedAtUnixMs";
+    private const string QueueParamKey = "LogBrewQueue";
+    private const string StateItemKey = "LogBrew.Hangfire.TelemetryState";
+    private const string Source = "hangfire.job";
+
+    private static readonly ActivitySource JobActivitySource = new("Billing.Worker.Hangfire");
+    private static readonly Regex SecretPattern = new(
+        @"(authorization|api[_-]?key|bearer|cookie|password|secret|session|token)\s*[:=\s].*",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex EmailPattern = new(
+        @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private readonly LogBrewClient client;
+    private readonly string workerName;
+
+    public LogBrewHangfireTelemetryFilter(LogBrewClient client, string workerName)
+    {
+        this.client = client ?? throw new ArgumentNullException(nameof(client));
+        this.workerName = string.IsNullOrWhiteSpace(workerName) ? "hangfire-worker" : workerName.Trim();
+        // Run after AutomaticRetryAttribute (Order = 20) to see the final elected state.
+        Order = int.MaxValue;
+    }
+
+    public void OnCreating(CreatingContext context)
+    {
+        var parent = LogBrewTrace.Current;
+        LogBrewTraceContext? trace = null;
+        if (parent != null) { trace = LogBrewTraceContext.CreateChild(parent); }
+        else if (!LogBrewTraceContext.TryCreateChildFromCurrentActivity(out trace) || trace == null)
+        {
+            trace = LogBrewTraceContext.CreateRoot();
+        }
+        // Store only bounded correlation fields; never store raw arguments, headers, or cookies.
+        context.SetJobParameter(TraceParamKey, trace.Traceparent);
+        context.SetJobParameter(EnqueuedAtParamKey, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        context.SetJobParameter(QueueParamKey, ResolveQueue(context.InitialState, context.Job, null));
+    }
+
+    public void OnCreated(CreatedContext context) { }
+
+    public void OnPerforming(PerformingContext context)
+    {
+        var traceparent = context.GetJobParameter<string>(TraceParamKey);
+        var trace = LogBrewTraceContext.TryFromTraceparent(traceparent, out var parsed) && parsed != null
+            ? parsed
+            : LogBrewTraceContext.CreateRoot();
+        var jobName = SafeJobName(context.BackgroundJob.Job);
+        var queue = ResolveQueue(null, context.BackgroundJob?.Job, context.GetJobParameter<string>(QueueParamKey));
+        var retryCount = context.GetJobParameter<int>("RetryCount");
+        var enqueuedAtMs = context.GetJobParameter<long?>(EnqueuedAtParamKey);
+        var waitMs = enqueuedAtMs.HasValue
+            ? Math.Max(0.0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - enqueuedAtMs.Value)
+            : (double?)null;
+
+        // Bridge W3C traceparent to System.Diagnostics.Activity for Serilog.Sinks.OpenTelemetry.
+        Activity? activity = null;
+        if (ActivityContext.TryParse(trace.Traceparent, null, out var parentCtx))
+        {
+            activity = JobActivitySource.StartActivity(jobName, ActivityKind.Consumer, parentCtx);
+        }
+
+        context.Items[StateItemKey] = new JobExecutionState(
+            jobName, queue, retryCount, waitMs, trace,
+            LogBrewTrace.Activate(trace), activity, Stopwatch.GetTimestamp());
+    }
+
+    public void OnPerformed(PerformedContext context)
+    {
+        if (!context.Items.TryGetValue(StateItemKey, out var raw) || raw is not JobExecutionState state) { return; }
+        try
+        {
+            var durationMs = Math.Max(0.0, (Stopwatch.GetTimestamp() - state.StartedAt) * 1000.0 / Stopwatch.Frequency);
+            var failed = context.Exception != null || context.Canceled;
+            var status = failed ? "error" : "ok";
+            var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            var id = Guid.NewGuid().ToString("N");
+            var telemetryContext = state.Trace.ToTelemetryContext();
+
+            var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["source"] = Source, ["framework"] = "hangfire", ["operation"] = "job.execute",
+                ["jobName"] = state.JobName, ["queue"] = state.Queue, ["worker"] = workerName,
+                ["retryCount"] = state.RetryCount, ["status"] = status,
+                ["durationMs"] = Math.Round(durationMs, 2),
+                ["traceId"] = state.Trace.TraceId, ["spanId"] = state.Trace.SpanId
+            };
+            if (state.WaitMs.HasValue) { meta["queueWaitMs"] = Math.Round(state.WaitMs.Value, 2); }
+            if (context.Exception != null) { meta["errorType"] = context.Exception.GetType().FullName; }
+            if (context.Canceled) { meta["canceled"] = true; }
+
+            var span = SpanAttributes.Create(state.JobName, state.Trace.TraceId, state.Trace.SpanId, status)
+                .WithDurationMs(durationMs).WithMetadata(meta).WithContext(telemetryContext);
+            if (state.Trace.ParentSpanId != null) { span.WithParentSpanId(state.Trace.ParentSpanId); }
+            client.Span("hf_span_" + id, now, span);
+
+            var labels = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["source"] = Source, ["queue"] = state.Queue,
+                ["status"] = status, ["retry_bucket"] = RetryBucket(state.RetryCount)
+            };
+            client.Metric("hf_dur_" + id, now, MetricAttributes
+                .Create("messaging.process.duration", "histogram", durationMs, "ms", "delta")
+                .WithDescription("Duration of one Hangfire background job execution.")
+                .WithMetadata(labels).WithContext(telemetryContext));
+            if (state.WaitMs.HasValue)
+            {
+                client.Metric("hf_wait_" + id, now, MetricAttributes
+                    .Create("hangfire.job.wait_ms", "histogram", state.WaitMs.Value, "ms", "delta")
+                    .WithDescription("Time a Hangfire job waited in queue before execution.")
+                    .WithMetadata(labels).WithContext(telemetryContext));
+            }
+            if (!failed)
+            {
+                client.Log("hf_log_" + id, now, LogAttributes.Create("hangfire.job.completed", "info")
+                    .WithLogger("hangfire.server").WithMetadata(meta).WithContext(telemetryContext));
+            }
+        }
+        finally
+        {
+            state.Activity?.Dispose();
+            state.Scope.Dispose();
+            context.Items.Remove(StateItemKey);
+        }
+    }
+
+    public void OnStateElection(ElectStateContext context)
+    {
+        var jobName = SafeJobName(context.BackgroundJob.Job);
+        var queue = ResolveQueue(context.CandidateState, context.BackgroundJob?.Job,
+            context.GetJobParameter<string>(QueueParamKey));
+        var retryCount = context.GetJobParameter<int>("RetryCount");
+        var traceparent = context.GetJobParameter<string>(TraceParamKey);
+        var trace = LogBrewTraceContext.TryFromTraceparent(traceparent, out var parsed) && parsed != null
+            ? parsed
+            : LogBrewTraceContext.CreateRoot();
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        var id = Guid.NewGuid().ToString("N");
+        var telemetryContext = trace.ToTelemetryContext();
+
+        if (context.CandidateState is ScheduledState scheduled && retryCount > 0)
+        {
+            client.Log("hf_retry_" + id, now, LogAttributes.Create("hangfire.job.retry_scheduled", "warn")
+                .WithLogger("hangfire.state")
+                .WithMetadata(new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["source"] = Source, ["jobName"] = jobName, ["queue"] = queue,
+                    ["worker"] = workerName, ["retryCount"] = retryCount,
+                    ["enqueueAt"] = scheduled.EnqueueAt.ToString("O", CultureInfo.InvariantCulture),
+                    ["reason"] = SanitizeText(scheduled.Reason), ["traceId"] = trace.TraceId
+                })
+                .WithContext(telemetryContext));
+            return;
+        }
+
+        if (context.CandidateState is FailedState failed)
+        {
+            var error = failed.Exception ?? new InvalidOperationException("hangfire job failed");
+            var meta = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["source"] = Source, ["framework"] = "hangfire", ["jobName"] = jobName,
+                ["queue"] = queue, ["worker"] = workerName, ["retryCount"] = retryCount,
+                ["errorType"] = error.GetType().FullName, ["traceId"] = trace.TraceId
+            };
+            client.Log("hf_fail_log_" + id, now, LogAttributes.Create("hangfire.job.failed", "error")
+                .WithLogger("hangfire.state").WithMetadata(meta).WithContext(telemetryContext));
+            // IssueAttributes.FromException omits raw exception messages and stack text by default.
+            client.Issue("hf_fail_iss_" + id, now, IssueAttributes
+                .FromException(error, jobName + " failed", Source, false)
+                .WithMetadata(meta).WithContext(telemetryContext));
+        }
+    }
+
+    public static string SanitizeText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) { return string.Empty; }
+        var line = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        if (SecretPattern.IsMatch(line)) { return "[redacted]"; }
+        var scrubbed = EmailPattern.Replace(line, "[redacted-email]");
+        return scrubbed.Length > 200 ? scrubbed[..200] : scrubbed;
+    }
+
+    private static string RetryBucket(int retries) => retries <= 0 ? "0" : retries <= 2 ? "1-2" : "3+";
+
+    private static string ResolveQueue(IState? state, Job? job, string? paramQueue)
+    {
+        if (state is EnqueuedState enq && !string.IsNullOrWhiteSpace(enq.Queue) && enq.Queue != "default") { return enq.Queue; }
+        if (!string.IsNullOrWhiteSpace(job?.Queue)) { return job.Queue; }
+        var attrQueue = job?.Method.GetCustomAttribute<QueueAttribute>(true)?.Queue
+            ?? job?.Type.GetCustomAttribute<QueueAttribute>(true)?.Queue;
+        if (!string.IsNullOrWhiteSpace(attrQueue)) { return attrQueue; }
+        if (!string.IsNullOrWhiteSpace(paramQueue)) { return paramQueue; }
+        return state is EnqueuedState fallback && !string.IsNullOrWhiteSpace(fallback.Queue) ? fallback.Queue : "default";
+    }
+
+    private static string SafeJobName(Job? job)
+    {
+        if (job == null) { return "hangfire.job"; }
+        var type = (job.Type.FullName ?? job.Type.Name).Split('`')[0];
+        var name = type + "." + job.Method.Name;
+        return name.Length <= 160 ? name : "hangfire.job";
+    }
+
+    private sealed record JobExecutionState(
+        string JobName, string Queue, int RetryCount, double? WaitMs,
+        LogBrewTraceContext Trace, IDisposable Scope, Activity? Activity, long StartedAt);
+}
+```
+
+```csharp Program.cs
+using Hangfire;
+using LogBrew;
+using Microsoft.Extensions.Logging;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var serviceName = Environment.GetEnvironmentVariable("LOGBREW_SERVICE_NAME") ?? "billing-worker";
+var environment = Environment.GetEnvironmentVariable("LOGBREW_ENVIRONMENT") ?? "production";
+var release = Environment.GetEnvironmentVariable("LOGBREW_RELEASE") ?? "billing-worker@1.4.0";
+var endpoint = Environment.GetEnvironmentVariable("LOGBREW_ENDPOINT") ?? "https://api.logbrew.co/v1/events";
+
+var resource = TelemetryResource.Create()
+    .WithService(serviceName, "1.4.0")
+    .WithFramework("hangfire", "1.8.25")
+    .WithDeployment(environment, release)
+    .Build();
+
+var transport = new HttpTransport(new HttpTransportOptions { Endpoint = new Uri(endpoint) });
+var logBrewClient = LogBrewClient.CreateAutomatic(
+    null,
+    serviceName,
+    "1.4.0",
+    new LogBrewClientOptions { Context = TelemetryContext.Create().WithResource(resource).Build() },
+    transport);
+
+builder.Services.AddSingleton(logBrewClient);
+builder.Logging.AddLogBrew(logBrewClient, new LogBrewLoggerOptions { MinimumLevel = LogLevel.Information });
+
+// Give active Hangfire jobs time to finish, then drain LogBrew batches before exit.
+builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
+
+builder.Services.AddHangfire(config => config
+    .SetDataCompatibilityLevel(CompatibilityLevel.Version_180)
+    .UseSimpleAssemblyNameTypeSerializer()
+    .UseRecommendedSerializerSettings()
+    .UseFilter(new LogBrewHangfireTelemetryFilter(logBrewClient, Environment.MachineName)));
+
+builder.Services.AddHangfireServer(options =>
+{
+    options.WorkerCount = 4;
+    options.Queues = new[] { "billing", "default" };
+    options.ShutdownTimeout = TimeSpan.FromSeconds(15);
+});
+
+var app = builder.Build();
+app.Lifetime.ApplicationStopped.Register(() =>
+{
+    logBrewClient.Shutdown();
+    transport.Dispose();
+});
+
+app.MapPost("/invoices/{invoiceId}/sync", (string invoiceId, IBackgroundJobClient jobs) =>
+{
+    jobs.Enqueue<BillingJobs>(job => job.SyncInvoice(invoiceId));
+    return Results.Accepted();
+});
+
+app.Run();
+```
+
+```csharp BillingJobs.cs
+using Hangfire;
+using LogBrew;
+using Microsoft.Extensions.Logging;
+
+public sealed class BillingJobs(ILogger<BillingJobs> logger)
+{
+    [Queue("billing")]
+    [AutomaticRetry(Attempts = 2, DelaysInSeconds = new[] { 10, 30 })]
+    public void SyncInvoice(string invoiceId)
+    {
+        // Bind an opaque user or tenant ID for this job; it clears when the scope ends.
+        LogBrewTrace.SetUser("user_opaque_42");
+        logger.LogInformation("invoice.sync.started invoice_ref={InvoiceRef}", invoiceId);
+        // Never log raw secrets, payment cards, or customer emails from job payloads.
+        logger.LogInformation("invoice.sync.completed invoice_ref={InvoiceRef}", invoiceId);
+    }
+}
+```
+
+</CodeGroup>
+
+Hangfire と [Serilog](/ja/guides/serilog) (`Serilog.Sinks.OpenTelemetry` `4.3.1`) を併用する場合は、`WriteTo.OpenTelemetry(...)` に `IncludedData.TraceIdField | IncludedData.SpanIdField` を指定し、`ActivityListener` (または OpenTelemetry の `.AddSource("Billing.Worker.Hangfire")`) を登録して、実行中ジョブの `Activity` から `trace_id` と `span_id` を各ログにコピーします。
+
+</section>
+
+<section>
+
+<h2 noAnchor>オフライン、CLI、MCP で配信とマスキングを検証する</h2>
+
+xUnit、`Hangfire.InMemory` (`1.0.0`)、および `http://127.0.0.1:<port>/v1/events` で待機するローカルループバック `HttpListener` を使い、外部送信ゼロで `LogBrewHangfireTelemetryFilter` と `LogBrewHangfireJobFilter` をテストします。有効な `LogBrewTrace` スコープ内で、ジョブ引数と例外メッセージの両方に合成の `Bearer`、`password`、`api_key`、メールアドレスを含む 3 件のジョブを投入します。
+
+1. `LogBrewTrace.SetUser("user_opaque_42")` を設定して `ILogger` ログを出力する成功 `[Queue("billing")]` ジョブ。
+2. 1 回目の試行で例外を投げ、2 回目で成功する `[AutomaticRetry(Attempts = 2, DelaysInSeconds = new[] { 1, 1 })]` の不安定ジョブ。
+3. 両方の試行で失敗して `FailedState` に入る `[AutomaticRetry(Attempts = 1, DelaysInSeconds = new[] { 1 })]` の恒久失敗ジョブ。
+
+`BackgroundJobServer` を破棄して `client.Shutdown()` を呼び出し、ループバック HTTP 受信側で次を確認します。
+
+- 投入スコープ、`job.execute` スパン、`ILogger` ログ、`hangfire.job.retry_scheduled` 警告、`hangfire.job.failed` 課題のすべてで `traceId` が一致する。
+- `messaging.process.duration` と `hangfire.job.wait_ms` ヒストグラムに `queue: "billing"`、`status`、`retry_bucket` が付与される (`jobId` は含めない)。
+- `ScheduledState` リトライ時に `reason: "[redacted]"` 付きの `warning` ログが出力され、回復したジョブの課題は 0 件である。
+- リトライを使い切った失敗ジョブに対して `hangfire.job` 課題がちょうど 1 件作成され、送信された全 JSON ペイロードに合成シークレットやメールアドレスが 0 件である。
+
+サーバー側のマスキング規則は [安全なキャプチャ](/ja/guides/safe-capture) を確認してください。`LOGBREW_SERVER_API_KEY` を設定してワーカーを起動した後、[LogBrew CLI](/ja/guides/cli) で配信を確認します。
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service billing-worker --since 15m --json
+logbrew read logs --service billing-worker --search "hangfire.job." --since 15m --json
+logbrew read metrics --name messaging.process.duration --since 15m --json
+logbrew read issues --service billing-worker --since 15m --json
+```
+
+[MCP で AI エージェントを接続](/ja/guides/mcp) の手順で任意のコーディングエージェントを `https://logbrew.co/mcp` に接続すると、`hangfire.job.retry_scheduled` の急増、`hangfire.job.wait_ms` のキュー遅延、最終的な `hangfire.job` 課題を投入元の HTTP トレースへ紐付けて調査できます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処方法 |
+| --- | --- | --- |
+| 一時的なリトライのたびに新しい LogBrew 課題が作成される | `UseLogBrewHangfire(client)` または既定 `Order` の `IElectStateFilter` が `AutomaticRetryAttribute` (`Order = 20`) より前に実行された。 | `Order = int.MaxValue` の `LogBrewHangfireTelemetryFilter` を使い `UseLogBrewHangfire(client)` を外すと、リトライは `warning` ログになり最終 `FailedState` のみ 1 課題になります。 |
+| ワーカースパンが HTTP リクエストに紐付かず新しいルートトレースになる | Hangfire がジョブパラメーターに W3C `traceparent` を持たない別スレッドまたは別プロセスでジョブを実行した。 | 投入側 (ASP.NET Core API) に `IClientFilter`、ワーカー側に `IServerFilter` を登録し、`LogBrewTraceparent` をジョブストレージ経由で引き継ぎます。 |
+| `[Queue("billing")]` を付けてもスパンとメトリクスが常に `queue: "default"` になる | `[Queue(...)]` は状態選択時のメソッド属性フィルターとして動作し、`GetJobParameter<string>("Queue")` には保存されない。 | `OnCreating` と `OnStateElection` で `ResolveQueue(...)` を使い、`EnqueuedState.Queue`、`Job.Queue`、`QueueAttribute` を読み取ります。 |
+| リトライログに例外内の秘密情報が表示される | Hangfire の `AutomaticRetryAttribute` が `exception.Message` を `ScheduledState.Reason` にコピーする。 | ログ出力前に `scheduled.Reason` を `SanitizeText(...)` に通し、`IssueAttributes.FromException` の既定メッセージ除外を維持します。 |
+| ジョブ内の `ILogger` や Serilog ログに `traceId` と `spanId` が付かない | `AddLogBrew(client)` に別の `LogBrewClient` を渡した、または Serilog 実行時に有効な `Activity` がなかった。 | 同一の `LogBrewClient` を `AddLogBrew(client)` に渡し、Serilog では `JobActivitySource` のリスナーと `IncludedData.TraceIdField \| IncludedData.SpanIdField` を有効にします。 |
+| デプロイ時に最後のジョブスパンや失敗課題が欠落する | `BackgroundJobServer` が実行中ジョブを終える前、または `client.Shutdown()` がバッチを送信し終える前にホストが終了した。 | `HostOptions.ShutdownTimeout` を `BackgroundJobServerOptions.ShutdownTimeout` と `LOGBREW_REQUEST_TIMEOUT_MS` の合計より長くし、`ApplicationStopped` で `client.Shutdown()` を呼びます。 |
+
+関連ガイド: [ASP.NET Core](/ja/guides/aspnetcore)、[Serilog](/ja/guides/serilog)、[NLog](/ja/guides/nlog)、[SQL Server](/ja/guides/sql-server)、[BullMQ](/ja/guides/bullmq)、[Solid Queue](/ja/guides/solid-queue)、[Sidekiq](/ja/guides/sidekiq)、[OpenTelemetry (OTLP)](/ja/guides/opentelemetry)、[安全なキャプチャ](/ja/guides/safe-capture)、[ライブテール](/ja/guides/live-tail)、[セットアップの確認](/ja/guides/verify-setup)、[CLI の使用](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+</section>
