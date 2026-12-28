@@ -61,7 +61,7 @@ const jobs = parseJobs(docs);
 type Finding = {
   page: string;
   width: number;
-  kind: "sideways scroll" | "small target" | "merged paragraphs" | "hidden code" | "not mirrored" | "not loaded";
+  kind: "sideways scroll" | "small target" | "overlapping controls" | "merged paragraphs" | "hidden code" | "not mirrored" | "not loaded";
   detail: string;
 };
 
@@ -117,6 +117,24 @@ const inspect = ({ target, labelMax, rtl }: { target: number; labelMax: number; 
     return Math.hypot(dx, dy) < target / 2 - 0.5;
   };
   boxes.forEach((box, i) => {
+    const current = controls[i];
+    if (!current) return;
+    if (box.top >= 0 && box.bottom <= innerHeight) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const other = boxes[j];
+        const neighbor = controls[j];
+        if (!other || !neighbor) continue;
+        if (other.top < 0 || other.bottom > innerHeight) continue;
+        const overlapX = Math.min(box.right, other.right) - Math.max(box.left, other.left);
+        const overlapY = Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top);
+        if (overlapX > 1 && overlapY > 1) {
+          problems.push({
+            kind: "overlapping controls",
+            detail: `${Math.round(overlapX)}x${Math.round(overlapY)}px ${name(current)} over ${name(neighbor)}`,
+          });
+        }
+      }
+    }
     if (!small(box)) return;
     const x = box.left + box.width / 2;
     const y = box.top + box.height / 2;
@@ -126,9 +144,8 @@ const inspect = ({ target, labelMax, rtl }: { target: number; labelMax: number; 
       return small(other) && Math.hypot(other.left + other.width / 2 - x, other.top + other.height / 2 - y) < target - 0.5;
     });
     if (crowded >= 0) {
-      const current = controls[i];
       const neighbor = controls[crowded];
-      if (current && neighbor) {
+      if (neighbor) {
         problems.push({
           kind: "small target",
           detail: `${Math.round(box.width)}x${Math.round(box.height)} ${name(current)} near ${name(neighbor)}`,
