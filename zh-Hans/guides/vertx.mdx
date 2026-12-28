@@ -1,0 +1,533 @@
+---
+title: "Eclipse Vert.x 日志、链路、指标与错误监控"
+sidebarTitle: "Eclipse Vert.x"
+description: "使用 OTLP/HTTP 与 logbrew-sdk 0.1.19 追踪 Eclipse Vert.x 5.2 Router、EventBus 和 WebClient，透传 W3C traceparent，捕获事件循环阻塞、区分 4xx/5xx 并脱敏请求头与载荷中的 PII。"
+---
+
+<section>
+
+LogBrew 是面向开发者和 AI 编程代理的可观测性平台，提供慷慨的免费额度，无需绑定银行卡。
+
+[Eclipse Vert.x](https://vertx.io/)（Java 17+ 上的 `5.2.5`）服务通过 `VertxWeb` `Router` 处理非阻塞 HTTP 路由，通过 `EventBus` 进行内部消息通信，并通过 `WebClient` 发起下游调用。若未显式接入，EventBus 消息和 WebClient 请求会丢失传入的 W3C `traceparent` 请求头，事件循环线程上的慢调用会阻塞并发请求，而 `BlockedThreadChecker` 警告只停留在本地日志中，宽泛的 `Router.failureHandler` 还会把预期的 4xx `HttpException` 混入 5xx 告警。直接记录 `ctx.request().uri()` 或原始 EventBus JSON 消息体会因订单 ID 导致基数爆炸，并泄露 `Authorization`、`Cookie`、`X-Api-Key` 或客户邮箱。将 `VertxOptions` 和 `OpenTelemetryOptions` 与 `io.vertx:vertx-opentelemetry`（`5.2.5`）、OpenTelemetry OTLP/HTTP（`1.69.1`）以及 `co.logbrew:logbrew-sdk`（`0.1.19`）结合使用，可在 Router、EventBus 与 WebClient 间透传 W3C `traceparent`，仅用有界标签导出 `vertx.http.server.duration_ms`、`vertx.eventbus.delivery_ms` 和 `vertx.eventloop.blocked_warnings`，将 4xx 记为 0 问题的警告日志，为 5xx 故障创建 1 条带 `messageState: "redacted"` 的脱敏问题，并在关闭时优雅刷新批次。完整的 OTLP/HTTP 端点和限制请参阅 [OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)。
+
+| Vert.x 信号 | 推荐模式 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| Router、EventBus 与 WebClient 链路 | `VertxOptions` + `OpenTelemetryOptions` + `DeliveryOptions` `traceparent` | 链路、日志 | 从 HTTP 入口经 EventBus 到 WebClient 的端到端 W3C traceparent 透传 |
+| 有界标签 `VertxMetrics` 与 OTLP/HTTP | 自定义 `VertxMetricsFactory` + `OtlpHttpMetricExporter` | 指标 | 仅按路由、地址、线程池和结果打标的 HTTP 延迟、EventBus 投递耗时与阻塞计数 |
+| `BlockedThreadChecker` 警告 | `VertxInternal.blockedThreadChecker().setThreadBlockedHandler(...)` | 日志、指标 | 超过 `maxEventLoopExecuteTime` 的事件循环卡顿导出到 OTLP `/v1/logs` 与 `vertx.eventloop.blocked_warnings` |
+| 客户端 4xx 与服务端 5xx 故障 | 检查 `HttpException` 状态码的 `Router.failureHandler` | 日志、问题 | 4xx 记为 warn 且 0 问题；5xx 故障打开 1 条带 `messageState: "redacted"` 的问题 |
+| 请求头与 EventBus 载荷脱敏 | `sanitizeMetadata`、`sanitizeText` 与 `IssueExceptionChainEntry.redactedMessage()` | 日志、链路、问题 | 过滤 Authorization、Cookie、X-Api-Key、查询参数、邮箱和原始 EventBus 载荷 |
+| 优雅停机刷新 | 关闭 Vert.x，调用 `openTelemetry.close()` 与 `client.shutdown()` | 链路、指标、日志、问题 | 在进程退出前发送剩余的 OTLP/HTTP 和 SDK 批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请准备 Java 17 或更高版本、Maven 3.9+、Eclipse Vert.x `5.2.5`、OpenTelemetry SDK `1.69.1` 以及 `co.logbrew:logbrew-sdk`（`0.1.19`）。使用 [LogBrew CLI](/zh-Hans/guides/cli)（`v0.1.102`）创建项目和 `server` 接入密钥。密钥作用域说明见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。将 `LOGBREW_SERVER_API_KEY` 保存在密钥管理器或仅所有者可读的 0600 文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-vertx --kind server --runtime java --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-vertx.server" --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-vertx.server")"
+export LOGBREW_OTLP_ENDPOINT="https://api.logbrew.co"
+export LOGBREW_EVENTS_ENDPOINT="https://api.logbrew.co/v1/events"
+```
+
+请保持 `LOGBREW_OTLP_ENDPOINT` 为不带路径后缀的 `https://api.logbrew.co`，以便导出器自动拼接 `/v1/traces`、`/v1/metrics` 和 `/v1/logs`，并附带 `x-logbrew-key` 请求头与 `gzip` 压缩。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Vert.x Router、EventBus、WebClient 与 OTLP/HTTP</h2>
+
+保存 `pom.xml`、`src/main/java/com/example/orders/LogBrewVertxObservability.java` 和 `src/main/java/com/example/orders/OrdersServer.java`。
+
+- **OTLP/HTTP 与 OpenTelemetryOptions：** `LogBrewVertxObservability` 使用 `x-logbrew-key` 和 `gzip` 配置 `OtlpHttpSpanExporter`、`OtlpHttpMetricExporter` 及 `OtlpHttpLogRecordExporter`，注册 `W3CTraceContextPropagator`，并将 `OpenTelemetryOptions` 与 `OpenTelemetryTracingFactory` 传入 `Vertx.builder()`。
+- **Router 路由模板与 Router.failureHandler：** `attachRouter` 以顺序 -1000 在业务路由前运行，跳过 `/healthz`、`/readyz` 和 `/metrics`，仅从 `ctx.currentRoute().getPath()` 读取匹配的路由模板（未匹配时回退为 `/unmatched`），并在响应中回写 `traceparent`。`handleFailure` 将 4xx `HttpException` 记为 warn 且不产生问题，对 5xx 或未捕获异常使用 `IssueExceptionChainEntry.redactedMessage()`（`messageState: "redacted"`）记录 1 条去重问题。
+- **EventBus 与 WebClient 透传：** `deliveryOptionsWithTrace` 设置 `TracingPolicy.PROPAGATE` 并将 W3C `traceparent` 写入 `DeliveryOptions` 请求头。`OrdersServer` 以 `TracingPolicy.PROPAGATE` 创建 `WebClient`，向下游 HTTP 请求透传 `traceparent`，仅使用规范化的 `address` 和 `outcome` 标签记录 `vertx.eventbus.delivery_ms`，绝不记录原始 EventBus 载荷。
+- **BlockedThreadChecker 与 VertxMetrics：** `createVertx` 注册自定义 `VertxMetricsFactory` 并绑定 `((VertxInternal) vertx).blockedThreadChecker().setThreadBlockedHandler(this::onBlockedThread)`。每次事件循环阻塞警告都会发送一条 OTLP `/v1/logs` 记录与 `vertx.eventloop.blocked_thread` 警告日志，并以有界 `pool`（`eventloop`、`worker`、`other`）和 `outcome` 标签递增 `vertx.eventloop.blocked_warnings`。
+
+<CodeGroup>
+
+```xml pom.xml
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>io.vertx</groupId><artifactId>vertx-stack-depchain</artifactId>
+      <version>5.2.5</version><type>pom</type><scope>import</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.opentelemetry</groupId><artifactId>opentelemetry-bom</artifactId>
+      <version>1.69.1</version><type>pom</type><scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+<dependencies>
+  <dependency><groupId>io.vertx</groupId><artifactId>vertx-core</artifactId></dependency>
+  <dependency><groupId>io.vertx</groupId><artifactId>vertx-web</artifactId></dependency>
+  <dependency><groupId>io.vertx</groupId><artifactId>vertx-web-client</artifactId></dependency>
+  <dependency><groupId>io.vertx</groupId><artifactId>vertx-opentelemetry</artifactId></dependency>
+  <dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-sdk</artifactId></dependency>
+  <dependency><groupId>io.opentelemetry</groupId><artifactId>opentelemetry-exporter-otlp</artifactId></dependency>
+  <dependency><groupId>co.logbrew</groupId><artifactId>logbrew-sdk</artifactId><version>0.1.19</version></dependency>
+</dependencies>
+```
+
+```java src/main/java/com/example/orders/LogBrewVertxObservability.java
+package com.example.orders;
+
+import co.logbrew.sdk.*;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.common.*;
+import io.opentelemetry.api.logs.*;
+import io.opentelemetry.api.metrics.*;
+import io.opentelemetry.api.trace.*;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.propagation.ContextPropagators;
+import io.opentelemetry.exporter.otlp.http.logs.OtlpHttpLogRecordExporter;
+import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporter;
+import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.logs.SdkLoggerProvider;
+import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
+import io.opentelemetry.sdk.resources.Resource;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
+import io.vertx.core.*;
+import io.vertx.core.eventbus.*;
+import io.vertx.core.http.HttpServerConfig;
+import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.internal.threadchecker.BlockedThreadEvent;
+import io.vertx.core.metrics.MetricsOptions;
+import io.vertx.core.net.SocketAddress;
+import io.vertx.core.spi.VertxMetricsFactory;
+import io.vertx.core.spi.metrics.*;
+import io.vertx.core.spi.observability.*;
+import io.vertx.core.tracing.TracingPolicy;
+import io.vertx.ext.web.*;
+import io.vertx.ext.web.handler.HttpException;
+import io.vertx.tracing.opentelemetry.*;
+import java.net.URI;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+public final class LogBrewVertxObservability implements AutoCloseable {
+    public static final String TRACE_KEY = "lb.trace", START_KEY = "lb.start", ISSUE_KEY = "lb.issue";
+    private static final String VERTX_VERSION = "5.2.5";
+    private static final Pattern SECRET_RE = Pattern.compile(
+        "(authorization|bearer\\s+\\S+|api[_-]?key|password|passwd|secret|cookie|"
+            + "(?:access|auth|refresh|session)[_-]?token|"
+            + "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|"
+            + "lbw_ingest_\\S+|sk_live_\\S+|postgres(?:ql)?://\\S+|redis://\\S+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern EMAIL_RE = Pattern.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
+    private static final Pattern SENSITIVE_KEY_RE = Pattern.compile(
+        "(authorization|bearer|api[_-]?key|password|passwd|secret|cookie|set-cookie|"
+            + "email|phone|payload|body|raw|card|ssn|^(?:token|access_token|auth_token|refresh_token|id_token)$)",
+        Pattern.CASE_INSENSITIVE);
+    private static final Pattern TAG_RE = Pattern.compile("^[a-z0-9][a-z0-9._:/-]{0,63}$");
+    private static final AttributeKey<String> ATTR_METHOD = AttributeKey.stringKey("http.method");
+    private static final AttributeKey<String> ATTR_ROUTE = AttributeKey.stringKey("http.route");
+    private static final AttributeKey<String> ATTR_OUTCOME = AttributeKey.stringKey("outcome");
+    private static final AttributeKey<String> ATTR_ADDRESS = AttributeKey.stringKey("eventbus.address");
+    private static final AttributeKey<String> ATTR_POOL = AttributeKey.stringKey("thread.pool");
+
+    private final OpenTelemetrySdk openTelemetry;
+    private final LogBrewClient client;
+    private final Logger otelLogger;
+    private final DoubleHistogram httpDurationMs;
+    private final DoubleHistogram eventBusDeliveryMs;
+    private final LongCounter blockedWarnings;
+
+    public LogBrewVertxObservability(String serviceName, String serviceVersion, String environment,
+            String apiKey, String otlpBaseEndpoint, String eventsEndpoint, Duration metricInterval) {
+        String resolvedKey = resolveApiKey(apiKey);
+        String base = otlpBaseEndpoint.replaceAll("/+$", "");
+        Resource resource = Resource.getDefault().merge(Resource.create(Attributes.of(
+            AttributeKey.stringKey("service.name"), serviceName,
+            AttributeKey.stringKey("service.version"), serviceVersion,
+            AttributeKey.stringKey("deployment.environment.name"), environment)));
+
+        OtlpHttpSpanExporter spanExp = OtlpHttpSpanExporter.builder()
+            .setEndpoint(base + "/v1/traces").addHeader("x-logbrew-key", resolvedKey).setCompression("gzip").build();
+        OtlpHttpMetricExporter metricExp = OtlpHttpMetricExporter.builder()
+            .setEndpoint(base + "/v1/metrics").addHeader("x-logbrew-key", resolvedKey).setCompression("gzip").build();
+        OtlpHttpLogRecordExporter logExp = OtlpHttpLogRecordExporter.builder()
+            .setEndpoint(base + "/v1/logs").addHeader("x-logbrew-key", resolvedKey).setCompression("gzip").build();
+
+        this.openTelemetry = OpenTelemetrySdk.builder()
+            .setTracerProvider(SdkTracerProvider.builder().setResource(resource)
+                .addSpanProcessor(BatchSpanProcessor.builder(spanExp).setScheduleDelay(Duration.ofSeconds(1)).build()).build())
+            .setMeterProvider(SdkMeterProvider.builder().setResource(resource)
+                .registerMetricReader(PeriodicMetricReader.builder(metricExp).setInterval(metricInterval).build()).build())
+            .setLoggerProvider(SdkLoggerProvider.builder().setResource(resource)
+                .addLogRecordProcessor(BatchLogRecordProcessor.builder(logExp).setScheduleDelay(Duration.ofSeconds(1)).build()).build())
+            .setPropagators(ContextPropagators.create(W3CTraceContextPropagator.getInstance()))
+            .build();
+
+        this.otelLogger = openTelemetry.getLogsBridge().get("com.example.orders.vertx");
+        Meter meter = openTelemetry.getMeter("com.example.orders.vertx");
+        this.httpDurationMs = meter.histogramBuilder("vertx.http.server.duration_ms").setUnit("ms").build();
+        this.eventBusDeliveryMs = meter.histogramBuilder("vertx.eventbus.delivery_ms").setUnit("ms").build();
+        this.blockedWarnings = meter.counterBuilder("vertx.eventloop.blocked_warnings").build();
+
+        TelemetryContext ctx = TelemetryContext.builder()
+            .resource(TelemetryResource.builder().service(serviceName, serviceVersion)
+                .framework("vertx", VERTX_VERSION).deployment(environment, serviceName + "@" + serviceVersion).build()).build();
+        this.client = LogBrewClient.createAutomatic(resolvedKey, serviceName, serviceVersion,
+            HttpTransport.builder().endpoint(URI.create(eventsEndpoint)).build(),
+            LogBrewClientOptions.builder().context(ctx).build());
+    }
+
+    public Vertx createVertx(long maxEventLoopExecuteMs, long checkIntervalMs) {
+        VertxOptions options = new VertxOptions()
+            .setTracingOptions(new OpenTelemetryOptions())
+            .setMetricsOptions(new MetricsOptions().setEnabled(true))
+            .setMaxEventLoopExecuteTime(maxEventLoopExecuteMs).setMaxEventLoopExecuteTimeUnit(TimeUnit.MILLISECONDS)
+            .setBlockedThreadCheckInterval(checkIntervalMs).setBlockedThreadCheckIntervalUnit(TimeUnit.MILLISECONDS)
+            .setWarningExceptionTime(maxEventLoopExecuteMs).setWarningExceptionTimeUnit(TimeUnit.MILLISECONDS);
+        Vertx vertx = Vertx.builder().with(options)
+            .withTracer(new OpenTelemetryTracingFactory(openTelemetry))
+            .withMetrics(metricsFactory()).build();
+        ((VertxInternal) vertx).blockedThreadChecker().setThreadBlockedHandler(this::onBlockedThread);
+        return vertx;
+    }
+
+    private VertxMetricsFactory metricsFactory() {
+        return opts -> new VertxMetrics() {
+            @Override
+            public HttpServerMetrics<Long, Object> createHttpServerMetrics(
+                    HttpServerConfig cfg, SocketAddress local, SocketAddress remote) {
+                return new HttpServerMetrics<>() {
+                    @Override public Long requestBegin(SocketAddress r, HttpRequest req) { return System.nanoTime(); }
+                    @Override public void responseEnd(Long start, HttpResponse res, long bytes) {
+                        if (start == null || res == null) { return; }
+                        double ms = (System.nanoTime() - start) / 1_000_000.0;
+                        httpDurationMs.record(ms, Attributes.of(
+                            ATTR_METHOD, "HTTP", ATTR_ROUTE, "vertx.http", ATTR_OUTCOME, classifyStatus(res.statusCode())));
+                    }
+                };
+            }
+            @Override
+            public EventBusMetrics<String> createEventBusMetrics() {
+                return new EventBusMetrics<>() {
+                    @Override public String handlerRegistered(String addr) { return normalizeTag(addr, "eventbus.unknown"); }
+                    @Override public void replyFailure(String addr, ReplyFailure failure) {
+                        String kind = failure != null ? failure.name().toLowerCase(Locale.ROOT) : "unknown";
+                        eventBusDeliveryMs.record(0.0, Attributes.of(
+                            ATTR_ADDRESS, normalizeTag(addr, "eventbus.unknown"), ATTR_OUTCOME, kind));
+                    }
+                };
+            }
+        };
+    }
+
+    public void attachRouter(Router router) {
+        router.route().order(-1000).handler(ctx -> {
+            if (shouldSkipPath(ctx.request().path())) { ctx.next(); return; }
+            LogBrewTraceContext trace = resolveTrace(ctx.request().getHeader("traceparent"));
+            ctx.put(TRACE_KEY, trace);
+            ctx.put(START_KEY, System.nanoTime());
+            ctx.response().putHeader("traceparent", trace.traceparent());
+            ctx.addBodyEndHandler(v -> {
+                String route = resolveRoute(ctx), method = ctx.request().method().name();
+                int status = ctx.response().getStatusCode();
+                double ms = ctx.get(START_KEY) instanceof Long s ? (System.nanoTime() - s) / 1_000_000.0 : 0.0;
+                String outcome = classifyStatus(status), id = uid(), now = Instant.now().toString();
+                String level = status >= 500 ? "error" : (status >= 400 ? "warn" : "info");
+                httpDurationMs.record(ms, Attributes.of(ATTR_METHOD, method, ATTR_ROUTE, route, ATTR_OUTCOME, outcome));
+                Map<String, Object> meta = LogBrewTrace.metadataWithTrace(trace, sanitizeMetadata(Map.of(
+                    "httpMethod", method, "routeTemplate", route, "statusCode", status, "outcome", outcome, "durationMs", ms)));
+                TelemetryContext tctx = trace.telemetryContext();
+                SpanAttributes span = SpanAttributes.create(method + " " + route, trace.traceId(), trace.spanId(),
+                    status >= 500 ? "error" : "ok").durationMs(ms).metadata(meta).context(tctx);
+                if (trace.parentSpanId() != null) { span.parentSpanId(trace.parentSpanId()); }
+                client.span("span_" + id, now, span);
+                client.metric("metric_" + id, now, MetricAttributes.create(
+                    "vertx.http.server.duration_ms", "histogram", ms, "ms", "delta")
+                    .metadata(Map.of("httpMethod", method, "routeTemplate", route, "outcome", outcome)).context(tctx));
+                client.log("log_" + id, now, LogAttributes.create("vertx.http.request.completed", level)
+                    .logger("vertx.web.router").metadata(meta).context(tctx));
+            });
+            ctx.next();
+        });
+        router.route().failureHandler(this::handleFailure);
+    }
+
+    public void handleFailure(RoutingContext ctx) {
+        Throwable failure = ctx.failure();
+        int status = failure instanceof HttpException ex ? ex.getStatusCode() : (ctx.statusCode() >= 400 ? ctx.statusCode() : 500);
+        String route = resolveRoute(ctx), method = ctx.request().method().name(), now = Instant.now().toString(), id = uid();
+        LogBrewTraceContext trace = activeTrace(ctx);
+        if (status >= 400 && status < 500) {
+            Map<String, Object> meta = LogBrewTrace.metadataWithTrace(trace, sanitizeMetadata(Map.of(
+                "httpMethod", method, "routeTemplate", route, "statusCode", status, "outcome", "client_error",
+                "errorKind", failure != null ? failure.getClass().getSimpleName() : "HttpStatus" + status)));
+            client.log("warn_" + id, now, LogAttributes.create("vertx.http.client_error", "warn")
+                .logger("vertx.web.failure_handler").metadata(meta).context(trace.telemetryContext()));
+            if (!ctx.response().ended()) {
+                ctx.response().setStatusCode(status).putHeader("content-type", "application/json")
+                    .end("{\"error\":\"client_error\",\"status\":" + status + "}");
+            }
+            return;
+        }
+        if (!Boolean.TRUE.equals(ctx.get(ISSUE_KEY))) {
+            ctx.put(ISSUE_KEY, Boolean.TRUE);
+            Throwable root = failure != null ? failure : new IllegalStateException("http_" + status);
+            recordRedactedIssue(root, "vertx.router.failure_handler", false, trace, Map.of(
+                "httpMethod", method, "routeTemplate", route, "statusCode", status,
+                "outcome", "server_error", "errorKind", root.getClass().getSimpleName()));
+        }
+        if (!ctx.response().ended()) {
+            ctx.response().setStatusCode(status).putHeader("content-type", "application/json")
+                .end("{\"error\":\"internal_server_error\",\"status\":" + status + "}");
+        }
+    }
+
+    public DeliveryOptions deliveryOptionsWithTrace(LogBrewTraceContext trace) {
+        DeliveryOptions opts = new DeliveryOptions().setTracingPolicy(TracingPolicy.PROPAGATE);
+        if (trace != null) { opts.addHeader("traceparent", trace.traceparent()); }
+        return opts;
+    }
+
+    public <T> void recordEventBusConsumer(String address, Message<T> msg, long startNanos, Throwable failure) {
+        String safeAddr = normalizeTag(address, "eventbus.unknown");
+        double ms = (System.nanoTime() - startNanos) / 1_000_000.0;
+        String outcome = failure == null ? "ok" : "error", now = Instant.now().toString(), id = uid();
+        LogBrewTraceContext trace = resolveTrace(msg.headers().get("traceparent"));
+        eventBusDeliveryMs.record(ms, Attributes.of(ATTR_ADDRESS, safeAddr, ATTR_OUTCOME, outcome));
+        Map<String, Object> meta = LogBrewTrace.metadataWithTrace(trace, sanitizeMetadata(Map.of(
+            "address", safeAddr, "outcome", outcome, "durationMs", ms)));
+        TelemetryContext tctx = trace.telemetryContext();
+        SpanAttributes span = SpanAttributes.create("eventbus.consume " + safeAddr, trace.traceId(), trace.spanId(), outcome)
+            .durationMs(ms).metadata(meta).context(tctx);
+        if (trace.parentSpanId() != null) { span.parentSpanId(trace.parentSpanId()); }
+        client.span("eb_span_" + id, now, span);
+        client.metric("eb_metric_" + id, now, MetricAttributes.create(
+            "vertx.eventbus.delivery_ms", "histogram", ms, "ms", "delta")
+            .metadata(Map.of("address", safeAddr, "outcome", outcome)).context(tctx));
+        client.log("eb_log_" + id, now, LogAttributes.create("vertx.eventbus.processed", failure == null ? "info" : "error")
+            .logger("vertx.eventbus").metadata(meta).context(tctx));
+        if (failure != null) {
+            recordRedactedIssue(failure, "vertx.eventbus.consumer", false, trace, Map.of(
+                "address", safeAddr, "outcome", "error", "errorKind", failure.getClass().getSimpleName()));
+        }
+    }
+
+    public void onBlockedThread(BlockedThreadEvent event) {
+        if (event == null) { return; }
+        String pool = classifyPool(event.thread() != null ? event.thread().getName() : "");
+        double blockedMs = Math.round((event.duration() / 1_000_000.0) * 100.0) / 100.0;
+        double maxExecMs = Math.round((event.maxExecTime() / 1_000_000.0) * 100.0) / 100.0;
+        String now = Instant.now().toString(), id = uid();
+        blockedWarnings.add(1L, Attributes.of(ATTR_POOL, pool, ATTR_OUTCOME, "blocked"));
+        otelLogger.logRecordBuilder().setSeverity(Severity.WARN).setBody("vertx.eventloop.blocked_thread")
+            .setAttribute(ATTR_POOL, pool).setAttribute(ATTR_OUTCOME, "blocked").emit();
+        client.metric("btc_metric_" + id, now, MetricAttributes.create(
+            "vertx.eventloop.blocked_warnings", "counter", 1.0, "1", "delta")
+            .metadata(Map.of("pool", pool, "outcome", "blocked")));
+        client.log("btc_log_" + id, now, LogAttributes.create("vertx.eventloop.blocked_thread", "warn")
+            .logger("vertx.blocked_thread_checker")
+            .metadata(Map.of("pool", pool, "blockedMs", blockedMs, "maxExecMs", maxExecMs)));
+    }
+
+    public void recordRedactedIssue(Throwable failure, String mechanism, boolean handled,
+            LogBrewTraceContext trace, Map<String, Object> rawMeta) {
+        String now = Instant.now().toString(), id = uid();
+        Map<String, Object> meta = LogBrewTrace.metadataWithTrace(trace, sanitizeMetadata(rawMeta));
+        TelemetryContext tctx = trace.telemetryContext();
+        client.log("err_log_" + id, now, LogAttributes.create(mechanism + ".failed", "error")
+            .logger(mechanism).metadata(meta).context(tctx));
+        List<IssueStackFrame> frames = extractFrames(failure);
+        client.issue("err_iss_" + id, now, IssueAttributes.create(failure.getClass().getSimpleName(), "error")
+            .message("[redacted]")
+            .exception(IssueException.create(failure.getClass().getName())
+                .mechanism(IssueExceptionMechanism.create(mechanism, handled)))
+            .stackFrames(frames).exceptionChain(buildRedactedChain(failure, mechanism, handled))
+            .metadata(meta).context(tctx));
+    }
+
+    private static List<IssueStackFrame> extractFrames(Throwable t) {
+        List<IssueStackFrame> frames = new ArrayList<>();
+        for (StackTraceElement ste : t.getStackTrace()) {
+            if (frames.size() >= 12) { break; }
+            frames.add(IssueStackFrame.create(ste.getFileName() != null ? ste.getFileName() : ste.getClassName(),
+                Math.max(1, ste.getLineNumber()), 1).function(ste.getClassName() + "." + ste.getMethodName())
+                .inApp(ste.getClassName().startsWith("com.example.")));
+        }
+        return frames;
+    }
+
+    private static IssueExceptionChain buildRedactedChain(Throwable root, String mechanism, boolean handled) {
+        List<IssueExceptionChainEntry> entries = new ArrayList<>();
+        Throwable cur = root;
+        for (int i = 0; cur != null && i < 5; i++, cur = cur.getCause()) {
+            IssueExceptionRelationship rel = i == 0 ? IssueExceptionRelationship.REPORTED : IssueExceptionRelationship.CAUSE;
+            IssueExceptionChainEntry entry = IssueExceptionChainEntry.create(i, rel, cur.getClass().getName()).redactedMessage();
+            if (i == 0) { entry.mechanism(IssueExceptionMechanism.create(mechanism, handled)); } else { entry.parentId(i - 1); }
+            List<IssueStackFrame> frames = extractFrames(cur);
+            if (!frames.isEmpty()) { entry.stackFrames(frames, cur.getStackTrace().length > frames.size()); }
+            entries.add(entry);
+        }
+        return IssueExceptionChain.create(entries, cur != null);
+    }
+
+    public static LogBrewTraceContext resolveTrace(String tp) {
+        SpanContext sc = Span.current().getSpanContext();
+        if (sc.isValid()) { return LogBrewOpenTelemetry.traceContextFromSpanContext(sc).orElseGet(LogBrewTraceContext::generate); }
+        if (tp != null && !tp.isBlank()) {
+            try { return LogBrewTraceContext.fromTraceparent(tp.trim()); } catch (RuntimeException ignored) {}
+        }
+        return LogBrewTraceContext.generate();
+    }
+
+    public static LogBrewTraceContext activeTrace(RoutingContext ctx) {
+        return ctx.get(TRACE_KEY) instanceof LogBrewTraceContext t ? t : resolveTrace(ctx.request().getHeader("traceparent"));
+    }
+
+    public static String resolveRoute(RoutingContext ctx) {
+        Route r = ctx.currentRoute();
+        return r != null && r.getPath() != null && !r.getPath().isBlank() ? r.getPath() : "/unmatched";
+    }
+
+    public static String sanitizeText(String raw) {
+        if (raw == null || raw.isBlank()) { return ""; }
+        if (SECRET_RE.matcher(raw).find()) { return "[redacted]"; }
+        String scrubbed = EMAIL_RE.matcher(raw.split("\\R", 2)[0].trim()).replaceAll("[redacted-email]");
+        return scrubbed.length() > 200 ? scrubbed.substring(0, 200) : scrubbed;
+    }
+
+    public static Map<String, Object> sanitizeMetadata(Map<String, ?> raw) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (raw == null) { return out; }
+        for (Map.Entry<String, ?> e : raw.entrySet()) {
+            if (e.getKey() == null || e.getValue() == null || SENSITIVE_KEY_RE.matcher(e.getKey()).find()) { continue; }
+            if (e.getValue() instanceof String s) { out.put(e.getKey(), sanitizeText(s)); }
+            else if (e.getValue() instanceof Number || e.getValue() instanceof Boolean) { out.put(e.getKey(), e.getValue()); }
+        }
+        return out;
+    }
+
+    public static String normalizeTag(String raw, String fallback) {
+        if (raw == null) { return fallback; }
+        String clean = raw.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9._:/-]+", "_");
+        return TAG_RE.matcher(clean).matches() ? clean : fallback;
+    }
+
+    private static String classifyStatus(int s) { return s >= 500 ? "server_error" : (s >= 400 ? "client_error" : "ok"); }
+    private static String classifyPool(String n) {
+        String l = n.toLowerCase(Locale.ROOT);
+        return l.contains("eventloop") ? "eventloop" : (l.contains("worker") ? "worker" : "other");
+    }
+    private static boolean shouldSkipPath(String p) { return "/healthz".equals(p) || "/readyz".equals(p) || "/metrics".equals(p); }
+    private static String resolveApiKey(String explicit) {
+        String k = explicit != null && !explicit.isBlank() ? explicit : System.getenv("LOGBREW_SERVER_API_KEY");
+        if (k == null || k.isBlank()) { throw new IllegalStateException("LOGBREW_SERVER_API_KEY is required"); }
+        return k.trim();
+    }
+    private static String uid() { return UUID.randomUUID().toString().replace("-", ""); }
+    @Override public void close() { openTelemetry.close(); client.shutdown(); }
+}
+```
+
+```java src/main/java/com/example/orders/OrdersServer.java
+package com.example.orders;
+
+import co.logbrew.sdk.LogBrewTraceContext;
+import io.vertx.core.*;
+import io.vertx.core.eventbus.DeliveryOptions;
+import io.vertx.core.http.HttpServer;
+import io.vertx.core.json.JsonObject;
+import io.vertx.core.tracing.TracingPolicy;
+import io.vertx.ext.web.Router;
+import io.vertx.ext.web.client.*;
+import io.vertx.ext.web.handler.HttpException;
+
+public final class OrdersServer {
+    public static final String EVENTBUS_ADDRESS = "orders.enrich";
+    private OrdersServer() {}
+
+    public static Future<HttpServer> start(Vertx vertx, LogBrewVertxObservability obs, int port, int downstreamPort) {
+        WebClient webClient = WebClient.create(vertx, new WebClientOptions().setTracingPolicy(TracingPolicy.PROPAGATE));
+        vertx.eventBus().<JsonObject>consumer(EVENTBUS_ADDRESS, msg -> {
+            long start = System.nanoTime();
+            LogBrewTraceContext trace = LogBrewVertxObservability.resolveTrace(msg.headers().get("traceparent"));
+            // Never log msg.body() directly; it may carry customer emails or tokens.
+            String sku = msg.body() != null ? msg.body().getString("sku", "sku_default") : "sku_default";
+            webClient.get(downstreamPort, "127.0.0.1", "/inventory")
+                .putHeader("traceparent", trace.traceparent()).send()
+                .onSuccess(res -> {
+                    obs.recordEventBusConsumer(EVENTBUS_ADDRESS, msg, start, null);
+                    msg.reply(new JsonObject().put("sku", sku).put("available", res.statusCode() == 200));
+                })
+                .onFailure(err -> {
+                    obs.recordEventBusConsumer(EVENTBUS_ADDRESS, msg, start, err);
+                    msg.fail(500, "downstream_failed");
+                });
+        });
+
+        Router router = Router.router(vertx);
+        obs.attachRouter(router);
+        router.get("/healthz").handler(ctx -> ctx.response().end("ok"));
+        router.get("/orders/:orderId").handler(ctx -> {
+            String orderId = ctx.pathParam("orderId");
+            if ("missing".equals(orderId)) { ctx.fail(new HttpException(404, "order not found")); return; }
+            if ("boom".equals(orderId)) { ctx.fail(new IllegalStateException("payment gateway timeout")); return; }
+            DeliveryOptions opts = obs.deliveryOptionsWithTrace(LogBrewVertxObservability.activeTrace(ctx));
+            vertx.eventBus().<JsonObject>request(EVENTBUS_ADDRESS, new JsonObject().put("sku", "sku_sample"), opts)
+                .onSuccess(reply -> ctx.response().putHeader("content-type", "application/json").end(reply.body().encode()))
+                .onFailure(ctx::fail);
+        });
+        return vertx.createHttpServer().requestHandler(router).listen(port, "127.0.0.1");
+    }
+}
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线及通过 CLI 或 MCP 验证送达与脱敏</h2>
+
+在 JUnit 5 中将 `com.sun.net.httpserver.HttpServer` 绑定到 `127.0.0.1:0`，并将该回环地址同时传给 `otlpBaseEndpoint`（`http://127.0.0.1:<port>`）和 `eventsEndpoint`（`http://127.0.0.1:<port>/v1/events`），即可离线测试 `LogBrewVertxObservability` 与 `OrdersServer`，确保零数据离开本机。依次发送 `/healthz`、携带传入 W3C `traceparent` 与模拟 `Authorization`、`Cookie`、`X-Api-Key` 及查询参数密钥的匹配请求 `GET /orders/ord_98421`（途经 Router、EventBus 和 WebClient）、预期的 404 `HttpException`、包含模拟密钥和客户邮箱的未捕获 500 错误，以及超过 50ms 测试阈值 `maxEventLoopExecuteTime` 的短时事件循环休眠。关闭 Vert.x 并调用 `obs.close()`，随后断言 OTLP `/v1/traces`、`/v1/metrics` 和 `/v1/logs` 全部送达，下游 WebClient 保留上游 `traceId`，`vertx.http.server.duration_ms`、`vertx.eventbus.delivery_ms` 与 `vertx.eventloop.blocked_warnings` 仅含有界标签，404 仅记录 warn 级 `vertx.http.client_error` 且 0 问题，500 生成 1 条 `messageState: "redacted"` 的聚合问题，且无任何密钥、邮箱、订单 ID 或 `/healthz` 探针泄露。服务端脱敏规则请参阅 [安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 启动 Vert.x 服务后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 确认连通性并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-vertx --since 15m --json
+logbrew read logs --service orders-vertx --search "vertx." --since 15m --json
+logbrew read metrics --name vertx.http.server.duration_ms --since 15m --json
+logbrew read issues --service orders-vertx --since 15m --json
+```
+
+通过 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp) 将任意 AI 编程代理连接到位于 `https://logbrew.co/mcp` 的托管 LogBrew MCP 服务器，即可将 `vertx.eventloop.blocked_warnings` 峰值与 `vertx.http.server.duration_ms` 的 p99 延迟关联，追踪跨 WebClient 的 EventBus 投递延迟，并分析聚合的 `vertx.router.failure_handler` 5xx 问题。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| EventBus 消费者或 WebClient 调用开启了新的 traceId | 遗漏 `OpenTelemetryOptions` 或 `DeliveryOptions` 未设置 `TracingPolicy.PROPAGATE`。 | 启用 `new OpenTelemetryOptions()`，注册 `OpenTelemetryTracingFactory`，并传入 `deliveryOptionsWithTrace(trace)`。 |
+| 路由 Span 和指标因原始订单 ID 出现基数爆炸 | 遥测记录了 `ctx.request().uri()` 而非匹配的 Router 模板。 | 在 Router 处理器中读取 `ctx.currentRoute().getPath()`，未匹配时回退至 `/unmatched`。 |
+| LogBrew 中看不到事件循环阻塞警告 | 未注册处理器，导致 `BlockedThreadChecker` 仅写入本地 JUL 日志。 | 注册 `blockedThreadChecker().setThreadBlockedHandler(...)` 以发送 OTLP 日志并递增 `vertx.eventloop.blocked_warnings`。 |
+| 预期的 400 或 404 HttpException 生成了问题告警 | 兜底 `Router.failureHandler` 将所有异常都上报给了 `client.issue(...)`。 | 检查 `HttpException.getStatusCode()`，4xx 仅记录 warn 且 0 问题，仅对 5xx 上报问题。 |
+| 请求头、邮箱或 EventBus JSON 载荷发生泄露 | 代码直接记录了请求头、`msg.body()` 或原始异常文本。 | 使用 `sanitizeMetadata` 清洗元数据，跳过原始 `msg.body()`，并使用 `IssueExceptionChainEntry.redactedMessage()`。 |
+| 收到 SIGTERM 时末尾的 Span、指标或问题丢失 | JVM 在 OpenTelemetrySdk 与 LogBrewClient 刷新批次前退出。 | 在停机钩子或 Verticle `stop()` 中先关闭 Vert.x，再调用 `openTelemetry.close()` 与 `client.shutdown()`。 |
+
+相关指南：[Quarkus](/zh-Hans/guides/quarkus)、[Kotlin Ktor](/zh-Hans/guides/ktor)、[Apache Kafka](/zh-Hans/guides/kafka)、[RabbitMQ](/zh-Hans/guides/rabbitmq)、[Java](/zh-Hans/guides/java)、[Micronaut](/zh-Hans/guides/micronaut)、[Logback](/zh-Hans/guides/logback)、[OpenTelemetry (OTLP)](/zh-Hans/guides/opentelemetry)、[安全采集](/zh-Hans/guides/safe-capture)、[验证设置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+</section>
