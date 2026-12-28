@@ -1,0 +1,603 @@
+---
+title: "Python Starlette のログ、トレース、エラー監視"
+sidebarTitle: "Starlette"
+description: "Python Starlette 1.11 ASGI アプリを logbrew-sdk 0.1.38 で監視。純粋 ASGI ミドルウェア、scope route.path 計測、contextvars 伝搬、4xx 警告と 5xx 課題、lifespan フラッシュを解説。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティ基盤で、カード不要の充実した無料枠を備えています。
+
+Python の [Starlette](https://www.starlette.io/) (1.11.2) ASGI アプリケーションは、Uvicorn などの ASGI サーバー上で非同期エンドポイント、ストリーミング応答、`BackgroundTask` コールバックをルーティングします。専用の計装がない場合、スパンには `/api/v1/orders/ord_42` のような高カーディナリティの生パスが記録され、`BaseHTTPMiddleware` は `contextvars` の伝搬を壊して `StreamingResponse` に干渉し、エラー応答では W3C `traceparent` ヘッダーが欠落し、標準のアクセスログはクエリトークンや `Authorization` ヘッダーを露出し、想定内の 4xx `HTTPException` 応答が不要なアラートを鳴らし、未処理の 500 例外が連鎖した原因の認証情報を漏らし、バッファ済みのテレメトリを送信する前にプロセスが終了します。純粋な ASGI ミドルウェア (`LogBrewASGIMiddleware`)、カスタム `HTTPException` ハンドラー、非同期 `lifespan` コンテキストマネージャ、`logbrew-sdk` (0.1.38) を組み合わせることで、低カーディナリティの `scope["route"].path` テンプレート（未一致の 404 パスでは `"/unmatched"` へフォールバック）を出力し、並行子タスク・`BackgroundTask`・`StreamingResponse` ストリーム全体に `contextvars` 経由で W3C `traceparent` を伝搬し、4xx エラーは課題を作らず `warning` で記録し、5xx 障害ではマスク済みの集約課題を 1 件だけ起票し、`/healthz` と `/readyz` を除外して終了時に保留バッチを確実にフラッシュできます。
+
+| Starlette シグナル | 推奨パターン | 送信先 | 捕捉できる内容 |
+| --- | --- | --- | --- |
+| 純粋 ASGI ミドルウェアとルート | `LogBrewASGIMiddleware` で `self.app` を包み `scope["route"].path` を取得（未一致時は `"/unmatched"`） | トレース、メトリクス | `BaseHTTPMiddleware` の負荷や生 ID 急増なしのリクエストスパンと `http.server.duration` ヒストグラム |
+| W3C `traceparent` と `contextvars` | `create_logbrew_trace_context`、`use_logbrew_trace`、`BackgroundTask`、`TraceContextFilter` | トレース、ログ | 応答ヘッダー、子タスク、バックグラウンドタスク、ストリーム、エラーを貫く受信 `traceId` |
+| 4xx 警告と 5xx 課題 | `build_http_exception_handler` と `logbrew_issue_recorded` を使う `LogBrewASGIMiddleware` の `except Exception` | ログ、課題 | 4xx は課題なしの警告ログ、5xx はエラーログと 1 件の集約課題 |
+| PII と機密情報のマスク | `sanitize_text(...)`、`include_exception_text=False`、`message="[redacted]"`、`"/unmatched"` 正規化 | ログ、課題 | `Authorization`、`Bearer`、`api_key`、`password`、メール、未一致生パス、連鎖した機密情報を除去 |
+| ヘルスチェック除外 | トレース開始前の `EXCLUDED_PATHS` と `finally` 内の `EXCLUDED_ROUTES` チェック | トレース、メトリクス、ログ | Kubernetes やロードバランサーの死活監視プローブをノイズゼロで除外 |
+| 安全な `lifespan` フラッシュ | 起動時の `build_lifespan` PID 初期化と `finally` での `asyncio.to_thread(runtime.shutdown)` | ログ、トレース、メトリクス、課題 | ワーカープロセスごとに 1 クライアントを維持し ASGI 終了時に HTTP バッチを排出 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>開始前に</h2>
+
+Python 3.11 以降、`starlette` (1.11.2)、`uvicorn` (0.58.0)、`logbrew-sdk` (0.1.38) を用意します。[LogBrew CLI](/ja/guides/cli) でプロジェクトと `server` 取り込みキーを作成してください。キーのスコープは [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。`LOGBREW_SERVER_API_KEY` はシークレットマネージャまたは所有者のみ読み取り可能な 0600 ファイルに保存し、ソース管理には含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "starlette>=1.11.2" "uvicorn>=0.58.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+`LogBrewClient.create(...)` で `api_key` を省略すると、SDK は環境変数 `LOGBREW_SERVER_API_KEY` を自動的に読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>純粋 ASGI ミドルウェア、例外ハンドラー、スコープ付きログ、lifespan フラッシュを組み込む</h2>
+
+`pyproject.toml`、`app.py`、`observability.py` を保存します。生クエリ文字列がアクセスログに出力されないよう `uvicorn app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log` で起動すると、各ワーカーが `lifespan` で PID スコープの `LogBrewStarletteRuntime` を初期化し、終了時にキュー内のバッチをきれいに排出します。
+
+- **純粋 ASGI ミドルウェアとルートテンプレート (`LogBrewASGIMiddleware`):** `BaseHTTPMiddleware` を継承せず、`Starlette(..., middleware=[...])` の先頭に `Middleware(LogBrewASGIMiddleware, runtime=runtime)` を登録します。純粋 ASGI ミドルウェアは `lifespan` と `websocket` スコープをそのまま通過させ、トレース生成前に `EXCLUDED_PATHS` をスキップし、`await self.app(scope, receive, send_wrapper)` を 1 つの `with use_logbrew_trace(trace):` ブロックで包み、`http.response.start` ヘッダーに `traceparent` を付与し、`scope["route"].path`（マウントされたサブアプリでは `root_path` を結合し、`scope.get("route")` が `None` なら `"/unmatched"`）を読み取り、`finally` で `GET /api/v1/orders/{order_id}` スパンと `http.server.duration` ヒストグラムを送信します。
+- **例外処理 (`HTTPException` と `Exception`):** `HTTPException` に `build_http_exception_handler(runtime)` を登録すると、Starlette の `ExceptionMiddleware` が `exc.detail` を `sanitize_text(...)` で無害化し、未一致 404 パスを `"Route not found"` に正規化して 4xx エラーを課題なしの `warning` (`starlette.http_error`) として記録します。未処理の `Exception` は `LogBrewASGIMiddleware` へ到達し、`scope["state"]["logbrew_issue_recorded"] = True` を設定して `starlette.server_exception` を `error` 記録し、`exceptionChain` 全体に `messageState: "redacted"` を付けた `create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")` で集約課題を 1 件だけ起票し、ヘッダー未送信なら `traceparent` 付き JSON 500 応答を返します。`asyncio.CancelledError` は `BaseException` のサブクラスであるため、`except Exception` がタスクキャンセルを握り潰すことはありません。
+- **スコープ付きロギング、ストリーム、バックグラウンドタスク:** `LogBrewLoggingHandler` はルートロガーや `uvicorn.access` ではなく、アプリ専用ロガー (`orders.api`) にのみ `propagate = False` と `include_exception_text=False` で接続します。`TraceContextFilter` で `traceId` と `spanId` を付与しメッセージを無害化します。Starlette は `StreamingResponse` のチャンク生成と `BackgroundTask` コールバックを `await self.app(...)` 内で実行するため、`asyncio.create_task(...)` と `BackgroundTask(...)` の両方でリクエスト単位の `contextvars` トレースが維持されます。
+- **ヘルスチェックと lifespan フラッシュ:** 死活監視プローブがテレメトリを送らないよう `/healthz` と `/readyz` を `EXCLUDED_PATHS`（およびルート名を `EXCLUDED_ROUTES`）に列挙します。`build_lifespan(runtime)` は `yield` 前に PID スコープの `LogBrewClient` を開始し、`finally` でイベントループを止めずに最終 HTTP バッチを排出するため `await asyncio.to_thread(runtime.shutdown)` を実行します。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.11"
+dependencies = [
+  "starlette>=1.11.2",
+  "uvicorn>=0.58.0",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import AsyncIterator
+
+from logbrew_sdk import set_logbrew_user
+from starlette.applications import Starlette
+from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
+
+from observability import (
+    LogBrewASGIMiddleware,
+    LogBrewStarletteRuntime,
+    build_http_exception_handler,
+    build_lifespan,
+)
+
+logger = logging.getLogger("orders.api")
+
+
+async def _load_order_details(order_id: str) -> dict[str, object]:
+    await asyncio.sleep(0)
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+async def _audit_order_async(order_id: str) -> None:
+    await asyncio.sleep(0.01)
+    logger.info("order.audited", extra={"orderId": order_id})
+
+
+async def healthz(_request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok"})
+
+
+async def readyz(_request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ready"})
+
+
+async def get_order(request: Request) -> JSONResponse:
+    order_id = request.path_params["order_id"]
+    # Bind only an opaque app-owned user ID; never pass an email address or name.
+    set_logbrew_user("acct_opaque_42")
+    if order_id == "bad":
+        raise HTTPException(status_code=400, detail="Invalid order format")
+    if order_id == "missing":
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order_id == "boom":
+        raise RuntimeError("Upstream payment gateway timeout")
+    payload = await asyncio.create_task(_load_order_details(order_id))
+    return JSONResponse(payload, background=BackgroundTask(_audit_order_async, order_id))
+
+
+async def stream_events(request: Request) -> StreamingResponse:
+    order_id = request.path_params["order_id"]
+
+    async def chunks() -> AsyncIterator[bytes]:
+        logger.info("order.stream_chunk", extra={"orderId": order_id})
+        yield b"event: ready\n\n"
+        await asyncio.sleep(0)
+        yield b"event: done\n\n"
+
+    return StreamingResponse(chunks(), media_type="text/event-stream")
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> Starlette:
+    runtime = LogBrewStarletteRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    routes = [
+        Route("/healthz", healthz, methods=["GET"], name="healthz"),
+        Route("/readyz", readyz, methods=["GET"], name="readyz"),
+        Route("/api/v1/orders/{order_id}", get_order, methods=["GET"], name="order_detail"),
+        Route("/api/v1/orders/{order_id}/events", stream_events, methods=["GET"], name="order_stream"),
+    ]
+    return Starlette(
+        debug=False,
+        routes=routes,
+        middleware=[Middleware(LogBrewASGIMiddleware, runtime=runtime)],
+        exception_handlers={HTTPException: build_http_exception_handler(runtime)},
+        lifespan=build_lifespan(runtime),
+    )
+```
+
+```python observability.py
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from starlette.applications import Starlette
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+STARLETTE_VERSION = "1.11.2"
+EXCLUDED_PATHS = frozenset({"/healthz", "/readyz"})
+EXCLUDED_ROUTES = frozenset({"healthz", "readyz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    if not text:
+        return ""
+    line = text.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _route_template(scope: Scope) -> str:
+    route = scope.get("route")
+    path_template = getattr(route, "path", None) if route is not None else None
+    if not path_template:
+        return "/unmatched"
+    root_path = str(scope.get("root_path") or "").rstrip("/")
+    template = str(path_template)
+    if root_path and not template.startswith(root_path):
+        return f"{root_path}{template}"
+    return template
+
+
+def _is_skipped_route(scope: Scope) -> bool:
+    if scope.get("path", "") in EXCLUDED_PATHS:
+        return True
+    route = scope.get("route")
+    if route is not None and getattr(route, "name", None) in EXCLUDED_ROUTES:
+        return True
+    return False
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewStarletteRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "starlette", "version": STARLETTE_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "starlette.log", "framework": "starlette"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+def _record_server_exception(
+    runtime: LogBrewStarletteRuntime,
+    scope: Scope,
+    exc: BaseException,
+    *,
+    status_code: int = 500,
+    mechanism: str = "starlette.asgi_middleware",
+    handled: bool = False,
+) -> None:
+    state = scope.setdefault("state", {})
+    if state.get("logbrew_issue_recorded"):
+        return
+    route = _route_template(scope)
+    method = str(scope.get("method", "GET")).upper()
+    now, ev_id = _utc_now(), uuid.uuid4().hex
+    meta = {
+        "source": mechanism,
+        "framework": "starlette",
+        "httpMethod": method,
+        "routeTemplate": route,
+        "statusCode": status_code,
+        "errorType": type(exc).__name__,
+    }
+    state["logbrew_issue_recorded"] = True
+    runtime.client.log(
+        f"stl_exc_log_{ev_id}",
+        now,
+        {
+            "message": "starlette.server_exception",
+            "level": "error",
+            "logger": mechanism,
+            "metadata": meta,
+        },
+    )
+    runtime.client.issue(
+        f"stl_exc_iss_{ev_id}",
+        now,
+        create_issue_attributes_from_exception(
+            exc,
+            title=f"{type(exc).__name__}: {method} {route}",
+            message=sanitize_text(str(exc)) or "[redacted]",
+            mechanism=mechanism,
+            handled=handled,
+            metadata=meta,
+        ),
+    )
+
+
+def build_http_exception_handler(runtime: LogBrewStarletteRuntime):
+    async def handle_http_exception(request: Request, exc: Exception) -> JSONResponse:
+        assert isinstance(exc, HTTPException)
+        status_code = int(exc.status_code)
+        scope = request.scope
+        state = scope.setdefault("state", {})
+        route = _route_template(scope)
+        method = request.method.upper()
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "starlette.http_exception",
+            "framework": "starlette",
+            "httpMethod": method,
+            "routeTemplate": route,
+            "statusCode": status_code,
+            "errorType": type(exc).__name__,
+        }
+        headers = dict(exc.headers) if exc.headers else {}
+        if 400 <= status_code < 500:
+            state["logbrew_warn_logged"] = True
+            safe_detail = (
+                "Route not found"
+                if route == "/unmatched" and status_code == 404
+                else (sanitize_text(exc.detail) or "Client error")
+            )
+            runtime.client.log(
+                f"stl_http_warn_{ev_id}",
+                now,
+                {
+                    "message": "starlette.http_error",
+                    "level": "warning",
+                    "logger": "starlette.http_exception",
+                    "metadata": {**meta, "reason": safe_detail},
+                },
+            )
+            return JSONResponse({"detail": safe_detail}, status_code=status_code, headers=headers)
+
+        _record_server_exception(
+            runtime,
+            scope,
+            exc,
+            status_code=status_code,
+            mechanism="starlette.http_exception",
+            handled=True,
+        )
+        return JSONResponse({"detail": "Internal Server Error"}, status_code=status_code, headers=headers)
+
+    return handle_http_exception
+
+
+def build_lifespan(runtime: LogBrewStarletteRuntime):
+    @asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        runtime.start()
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(runtime.shutdown)
+
+    return lifespan
+
+
+class LogBrewASGIMiddleware:
+    def __init__(self, app: ASGIApp, *, runtime: LogBrewStarletteRuntime) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("path", "") in EXCLUDED_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        self.runtime.start()
+        state = scope.setdefault("state", {})
+        state["logbrew_warn_logged"] = False
+        state["logbrew_issue_recorded"] = False
+
+        incoming = Headers(scope=scope).get("traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+
+        traceparent_value = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+        start = time.perf_counter()
+        status_code = 500
+        response_started = False
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code, response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = int(message["status"])
+                headers = MutableHeaders(scope=message)
+                headers["traceparent"] = traceparent_value
+            await send(message)
+
+        with use_logbrew_trace(trace):
+            try:
+                await self.app(scope, receive, send_wrapper)
+            except Exception as exc:
+                status_code = 500
+                _record_server_exception(
+                    self.runtime,
+                    scope,
+                    exc,
+                    status_code=500,
+                    mechanism="starlette.asgi_middleware",
+                    handled=False,
+                )
+                if not response_started:
+                    response = JSONResponse(
+                        {"detail": "Internal Server Error"},
+                        status_code=500,
+                        headers={"traceparent": traceparent_value},
+                    )
+                    await response(scope, receive, send)
+            finally:
+                if not _is_skipped_route(scope):
+                    method = str(scope.get("method", "GET")).upper()
+                    route = _route_template(scope)
+                    status_class = f"{status_code // 100}xx"
+                    duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    now, ev_id = _utc_now(), uuid.uuid4().hex
+                    meta = {
+                        "source": "starlette.request",
+                        "framework": "starlette",
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusCode": status_code,
+                        "statusClass": status_class,
+                    }
+                    self.runtime.client.span(
+                        f"stl_span_{ev_id}",
+                        now,
+                        span_attributes_from_trace_context(
+                            trace,
+                            name=f"{method} {route}",
+                            status="error" if status_code >= 500 else "ok",
+                            duration_ms=duration_ms,
+                            metadata=meta,
+                        ),
+                    )
+                    self.runtime.client.metric(
+                        f"stl_dur_{ev_id}",
+                        now,
+                        {
+                            "name": "http.server.duration",
+                            "description": "HTTP server request duration for Starlette routes.",
+                            "kind": "histogram",
+                            "value": duration_ms,
+                            "unit": "ms",
+                            "temporality": "delta",
+                            "metadata": {
+                                "httpMethod": method,
+                                "routeTemplate": route,
+                                "statusClass": status_class,
+                            },
+                        },
+                    )
+                    if 400 <= status_code < 500 and not state.get("logbrew_warn_logged"):
+                        self.runtime.client.log(
+                            f"stl_warn_{ev_id}",
+                            now,
+                            {
+                                "message": "starlette.request.client_error",
+                                "level": "warning",
+                                "logger": "starlette.request",
+                                "metadata": meta,
+                            },
+                        )
+                    elif status_code >= 500 and not state.get("logbrew_issue_recorded"):
+                        _record_server_exception(
+                            self.runtime,
+                            scope,
+                            RuntimeError(f"HTTP {status_code} on {route}"),
+                            status_code=status_code,
+                            mechanism="starlette.request",
+                            handled=False,
+                        )
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>オフラインと CLI・MCP で配信とマスクを検証する</h2>
+
+外部へ一切テレメトリを送らずに検証するため、`pytest`、`lifespan="on"` と `access_log=False` で `127.0.0.1` の空きポートにバインドした `uvicorn.Server`、`httpx.AsyncClient`、ローカルの `http.server.ThreadingHTTPServer` コレクターで `LogBrewASGIMiddleware`・`build_http_exception_handler`・`build_lifespan` をオフラインテストします。`/healthz` と `/readyz`、異なる受信 W3C `traceparent` と `Authorization: Bearer ...` ヘッダーを持つ 2 件の並行 `/api/v1/orders/{order_id}?token=qs_secret_777` リクエスト、`/api/v1/orders/{order_id}/events` の `StreamingResponse`、合成トークンとメールを含む 400 `HTTPException`、合成メールを含む一致 404 `HTTPException`、メールとクエリ `api_key` を含む未一致 404 パス、合成認証情報を含む連鎖 500 例外へリクエストを送信します。`server.should_exit = True` で終了を待ち、`lifespan` が `LogBrewClient` を自動フラッシュすることを確認します。ローカル受信先に `GET /api/v1/orders/{order_id}` と `GET /api/v1/orders/{order_id}/events` のスパンと `http.server.duration` メトリクス、スパン・子タスク・`BackgroundTask`・ストリームログ上の元 `traceId`、400 と 2 種の 404 に対する課題なしの警告ログ（未一致パスは `"/unmatched"` と `"Route not found"` に正規化）、`exceptionChain` 全体で `messageState: "redacted"` となった 1 件の集約 5xx 課題、`/healthz` と `/readyz` のイベント 0 件、合成機密情報 0 件が届くことを検証してください。サーバー側のマスク規則は [安全なキャプチャ](/ja/guides/safe-capture) を参照してください。
+
+`LOGBREW_SERVER_API_KEY` を設定して Starlette (`uvicorn app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log`) を起動したら、[LogBrew CLI](/ja/guides/cli) でセットアップを確認しテレメトリを検索します。
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+[MCP で AI エージェントを接続](/ja/guides/mcp) の手順で任意の AI コーディングエージェントを `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーに接続し、`http.server.duration` スパイク、`starlette.http_error` 警告、`BackgroundTask` ログ、集約 5xx 課題をリクエストの `traceId` に紐づけて調査できます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処法 |
+| --- | --- | --- |
+| `/api/v1/orders/ord_42` のような高カーディナリティのスパン・メトリクス名 | `scope["route"].path` ではなく `scope["path"]` を参照した。 | `LogBrewASGIMiddleware` で `scope["route"].path`（マウント済みアプリでは `root_path` 込み）を読み取り、`scope.get("route")` が `None` なら `"/unmatched"` にフォールバックする。 |
+| `StreamingResponse` が停滞する、または `BackgroundTask` で `traceId` が失われる | 別 AnyIO タスクグループでストリームをバッファリングする `BaseHTTPMiddleware` を継承した。 | `self.app` を包む純粋 ASGI の `LogBrewASGIMiddleware` を使い、ストリームと `BackgroundTask` 全体で `contextvars` を維持する。 |
+| 4xx や 5xx の応答で送信 `traceparent` ヘッダーが消える | `HTTPException` または未処理 `Exception` が応答ヘッダー付与経路を迂回した。 | `send_wrapper` の `http.response.start` で `traceparent` を付与し、フォールバック 500 JSON 応答にも `headers={"traceparent": traceparent_value}` を渡す。 |
+| 未処理の 500 エラー 1 回につき 2 件の LogBrew 課題が作成される | `except Exception` と `finally` の両方が同じリクエストで課題を記録した。 | `_record_server_exception` で `scope["state"]["logbrew_issue_recorded"] = True` を設定し、`finally` でフォールバック起票前に確認する。 |
+| クエリトークン、ヘッダー、例外の機密情報がログや課題に出る | ルートロガーや `uvicorn.access` に `LogBrewLoggingHandler` を接続したか、標準アクセスログが有効のままだった。 | `LogBrewLoggingHandler` は `orders.api` のみに `propagate = False`・`include_exception_text=False` で接続し、`--no-access-log` を指定して `sanitize_text(...)` で無害化する。 |
+| 死活監視プローブがトレースを埋め尽くす、または SIGTERM で最終スパンが欠落する | `/healthz` や `/readyz` が計装されたか、`lifespan` が終了時に保留バッチを排出しなかった。 | `/healthz` と `/readyz` を `EXCLUDED_PATHS`・`EXCLUDED_ROUTES` に追加し、`Starlette(...)` に `lifespan=build_lifespan(runtime)` を渡す。 |
+
+関連ガイド: [aiohttp](/ja/guides/aiohttp)、[Quart](/ja/guides/quart)、[Litestar](/ja/guides/litestar)、[FastAPI](/ja/guides/fastapi)、[Sanic](/ja/guides/sanic)、[Tornado](/ja/guides/tornado)、[Pyramid](/ja/guides/pyramid)、[Bottle](/ja/guides/bottle)、[Falcon](/ja/guides/falcon)、[HTTPX](/ja/guides/httpx)、[Uvicorn](/ja/guides/uvicorn)、[Python ロギング](/ja/guides/python-logging)、[Pytest](/ja/guides/pytest)、[安全なキャプチャ](/ja/guides/safe-capture)、[セットアップを検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+</section>
