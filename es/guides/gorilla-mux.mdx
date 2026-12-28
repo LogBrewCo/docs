@@ -1,0 +1,670 @@
+---
+title: "Go gorilla/mux: logs, trazas, métricas y errores"
+sidebarTitle: "Go gorilla/mux"
+description: "Instrumenta Go gorilla/mux con logbrew: plantillas de ruta, manejadores 404/405, W3C traceparent, avisos 4xx, incidencias 5xx redactadas y cierre limpio."
+---
+
+<section>
+
+LogBrew es una plataforma de observabilidad para desarrolladores y agentes de programación, con un nivel gratuito generoso sin tarjeta.
+
+Un servicio Go [gorilla/mux](https://pkg.go.dev/github.com/gorilla/mux) (`v1.8.1`) enruta peticiones con `mux.NewRouter()`, subrouters y middleware junto con [Go SDK](/es/guides/go), [Go Gin](/es/guides/gin), [Go Echo](/es/guides/echo), [Go Fiber](/es/guides/fiber), [Go Chi](/es/guides/chi), [Go Beego](/es/guides/beego), [Go Iris](/es/guides/iris) y [Go fasthttp](/es/guides/fasthttp). Sin instrumentación dedicada, las rutas sin procesar inflan la cardinalidad con IDs de pedido y escaneos, y `r.Use` omite los manejadores 404 y 405. Mezclar respuestas 4xx con alertas 5xx satura las incidencias agrupadas, y `SIGTERM` termina el proceso antes de vaciar los lotes en cola. Conecta `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) mediante `r.Use(obs.Middleware)` más `NotFoundHandler` y `MethodNotAllowedHandler` envueltos para registrar `mux.CurrentRoute(r).GetPathTemplate()`, mapear tráfico 404 y 405 a `"/unmatched"`, propagar W3C `traceparent`, separar avisos 4xx de incidencias 5xx redactadas, omitir `/healthz` y `/readyz` y vaciar la cola al cerrar.
+
+| Señal de gorilla/mux | Patrón recomendado | Destino | Qué captura |
+| --- | --- | --- | --- |
+| Spans de ruta y métricas de duración | `r.Use(obs.Middleware)` con `GetPathTemplate()` y manejadores 404/405 envueltos | `traces`, `metrics` | Plantillas `http_route` de baja cardinalidad, histogramas `http.server.duration`, contadores `http.server.errors` y W3C `traceparent` |
+| Avisos 4xx frente a incidencias 5xx | Clasificación por estado y `obs.RecordError(r, err)` en `Middleware` | `logs`, `issues` | `gorilla_mux.http.client_error` en `warning` para 400/404/405 sin incidencias; `gorilla_mux.http.server_error` más una incidencia redactada para 5xx |
+| Recuperación de panics y cierre limpio | `recover()` diferido + `srv.Shutdown(ctx)` + `client.Shutdown(nil)` | `issues`, `logs` | Marcos de pila con nombre de archivo en LogBrew mientras devuelve JSON 500 genérico y vacía lotes en `SIGTERM` |
+| Prueba de carreras y cero PII | `go test -race` con colector local `httptest.NewServer` | Prueba local | Demuestra plantillas de subrouter, `"/unmatched"` en 404/405, propagación de trazas y cero secretos o sondas filtrados |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Antes de empezar</h2>
+
+Usa Go `1.26.0` o superior (`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` requiere `go 1.26.0`), `github.com/gorilla/mux` (`v1.8.1`) y una clave de ingesta `server` creada con la [CLI de LogBrew](/es/guides/cli). Consulta [Tipos de clave de proyecto](/es/guides/verify-setup#project-key-kinds) para los alcances. Guarda `LOGBREW_SERVER_API_KEY` en un gestor de secretos o en un archivo `0600` solo para el propietario, nunca en control de versiones.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/gorilla/mux@v1.8.1
+```
+
+Cuando `logbrew.Config.APIKey` está vacío, `NewAutomaticClient` lee `LOGBREW_SERVER_API_KEY` automáticamente.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Conecta middleware de router, manejadores 404/405, recuperación y cierre</h2>
+
+En `gorilla/mux`, `r.Use(obs.Middleware)` se ejecuta para rutas coincidentes en el router raíz y subrouters, donde `mux.CurrentRoute(r).GetPathTemplate()` devuelve plantillas como `"/api/v1/orders/{orderID}"`. Como `r.Use` omite peticiones sin coincidencia, asigna `r.NotFoundHandler = obs.NotFoundHandler()` y `r.MethodNotAllowedHandler = obs.MethodNotAllowedHandler()` para que las respuestas 404 y 405 pasen por el mismo middleware y colapsen en `"/unmatched"`.
+
+Guarda un `errorSlot` atómico en `r.Context()` para que los manejadores llamen a `obs.RecordError(r, err)` antes de devolver JSON 5xx sin filtrar errores en bruto. Envuelve `http.ResponseWriter` con un `responseRecorder` que implemente `Unwrap()` para mantener compatibilidad con `http.ResponseController` y registrar si las cabeceras ya se escribieron al recuperar un panic.
+
+<Steps>
+  <Step title="Añade el observador gorilla/mux y el punto de entrada del servidor">
+    Guarda `mux_observer.go` y `cmd/server/main.go`. `Middleware` omite `/healthz` y `/readyz`, propaga el encabezado W3C `Traceparent` entrante hacia `r.Context()` y el encabezado de respuesta `traceparent`, recupera panics sin filtrar valores y emite un span, un histograma de duración, un log estructurado y como máximo una incidencia redactada por petición.
+
+    <CodeGroup>
+
+    ```go mux_observer.go
+    package muxobs
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"net/http"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/gorilla/mux"
+    )
+
+    type errSlotKey struct{}
+    type errorSlot struct{ err atomic.Pointer[error] }
+
+    var errServerFailure = errors.New("gorilla/mux server error")
+
+    type responseRecorder struct {
+    	http.ResponseWriter
+    	status      int
+    	wroteHeader bool
+    }
+
+    func (r *responseRecorder) WriteHeader(code int) {
+    	if !r.wroteHeader {
+    		r.status, r.wroteHeader = code, true
+    	}
+    	r.ResponseWriter.WriteHeader(code)
+    }
+
+    func (r *responseRecorder) Write(p []byte) (int, error) {
+    	if !r.wroteHeader {
+    		r.WriteHeader(http.StatusOK)
+    	}
+    	return r.ResponseWriter.Write(p)
+    }
+
+    func (r *responseRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+    type Observer struct {
+    	client    *logbrew.Client
+    	skipPaths map[string]struct{}
+    	seq       atomic.Uint64
+    }
+
+    func NewObserver(client *logbrew.Client, skipPaths ...string) *Observer {
+    	skipped := map[string]struct{}{"/healthz": {}, "/readyz": {}}
+    	for _, p := range skipPaths {
+    		if p != "" {
+    			skipped[p] = struct{}{}
+    		}
+    	}
+    	return &Observer{client: client, skipPaths: skipped}
+    }
+
+    func (o *Observer) nextID(prefix string) string { return fmt.Sprintf("%s_%d", prefix, o.seq.Add(1)) }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func routeTemplate(r *http.Request) string {
+    	if route := mux.CurrentRoute(r); route != nil {
+    		if tpl, err := route.GetPathTemplate(); err == nil && strings.HasPrefix(tpl, "/") {
+    			return tpl
+    		}
+    	}
+    	return "/unmatched"
+    }
+
+    func incomingTrace(r *http.Request) (context.Context, logbrew.TraceContext) {
+    	var parent string
+    	if vals := r.Header.Values("Traceparent"); len(vals) == 1 {
+    		parent = vals[0]
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{Traceparent: parent})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(r.Context(), trace), trace
+    }
+
+    func formatTraceparent(trace logbrew.TraceContext) string {
+    	if trace.TraceID == "" || trace.SpanID == "" {
+    		return ""
+    	}
+    	flags := trace.TraceFlags
+    	if flags == "" {
+    		flags = "01"
+    	}
+    	return fmt.Sprintf("00-%s-%s-%s", trace.TraceID, trace.SpanID, flags)
+    }
+
+    func (o *Observer) RecordError(r *http.Request, err error) {
+    	if r != nil && err != nil {
+    		if slot, ok := r.Context().Value(errSlotKey{}).(*errorSlot); ok && slot != nil {
+    			slot.err.Store(&err)
+    		}
+    	}
+    }
+
+    func (o *Observer) Middleware(next http.Handler) http.Handler {
+    	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    		if _, skip := o.skipPaths[r.URL.Path]; skip {
+    			next.ServeHTTP(w, r)
+    			return
+    		}
+    		tracedCtx, trace := incomingTrace(r)
+    		slot := &errorSlot{}
+    		tracedCtx = context.WithValue(tracedCtx, errSlotKey{}, slot)
+    		if tp := formatTraceparent(trace); tp != "" {
+    			w.Header().Set("traceparent", tp)
+    		}
+    		rec := &responseRecorder{ResponseWriter: w}
+    		started, method := time.Now(), r.Method
+    		requestID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+    		if !isSafeIdent(requestID, 64) {
+    			requestID = ""
+    		}
+    		defer func() {
+    			recovered := recover()
+    			var panicFrames []logbrew.IssueStackFrame
+    			if recovered != nil {
+    				if recovered == http.ErrAbortHandler {
+    					panic(recovered)
+    				}
+    				panicFrames = logbrew.CaptureIssueStackFrames()
+    				if !rec.wroteHeader {
+    					WriteJSON(rec, http.StatusInternalServerError, `{"error":"internal server error"}`)
+    				}
+    			}
+    			status := rec.status
+    			if status == 0 {
+    				status = http.StatusOK
+    			}
+    			if recovered != nil && status < http.StatusInternalServerError {
+    				status = http.StatusInternalServerError
+    			}
+    			var handlerErr error
+    			if p := slot.err.Load(); p != nil {
+    				handlerErr = *p
+    			}
+    			o.recordRequest(tracedCtx, trace, method, routeTemplate(r), requestID, status, time.Since(started), recovered, panicFrames, handlerErr)
+    		}()
+    		next.ServeHTTP(rec, r.WithContext(tracedCtx))
+    	})
+    }
+
+    func (o *Observer) statusHandler(code int, body string) http.Handler {
+    	return o.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { WriteJSON(w, code, body) }))
+    }
+
+    func (o *Observer) NotFoundHandler() http.Handler         { return o.statusHandler(http.StatusNotFound, `{"error":"not found"}`) }
+    func (o *Observer) MethodNotAllowedHandler() http.Handler { return o.statusHandler(http.StatusMethodNotAllowed, `{"error":"method not allowed"}`) }
+
+    func (o *Observer) emitLog(ctx context.Context, now, msg, level string, meta map[string]any) {
+    	_ = o.client.LogContext(ctx, o.nextID("mux_log"), now, logbrew.LogAttributes{
+    		Message: msg, Level: level, Logger: "gorilla_mux", Metadata: meta,
+    	})
+    }
+
+    func (o *Observer) recordRequest(
+    	ctx context.Context, trace logbrew.TraceContext, method, route, requestID string,
+    	status int, elapsed time.Duration, recovered any, panicFrames []logbrew.IssueStackFrame, handlerErr error,
+    ) {
+    	if o.client == nil {
+    		return
+    	}
+    	now, durMs, spanStatus := time.Now().UTC().Format(time.RFC3339Nano), float64(elapsed.Microseconds())/1000.0, "ok"
+    	if recovered != nil || status >= http.StatusInternalServerError {
+    		spanStatus = "error"
+    	}
+    	meta := map[string]any{
+    		"http_framework": "gorilla_mux", "http_method": method,
+    		"http_route": route, "http_status_code": status,
+    	}
+    	if requestID != "" {
+    		meta["request_id"] = requestID
+    	}
+    	if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    		Trace: trace, Name: "http.server " + method + " " + route,
+    		Status: spanStatus, DurationMs: &durMs, Metadata: meta,
+    	}); err == nil {
+    		_ = o.client.Span(o.nextID("mux_span"), now, spanAttrs)
+    	}
+    	_ = o.client.MetricContext(ctx, o.nextID("mux_dur"), now, logbrew.MetricAttributes{
+    		Name: "http.server.duration", Kind: "histogram", Value: durMs,
+    		Unit: "ms", Temporality: "delta", Metadata: meta,
+    	})
+    	if status >= http.StatusBadRequest {
+    		_ = o.client.MetricContext(ctx, o.nextID("mux_err"), now, logbrew.MetricAttributes{
+    			Name: "http.server.errors", Kind: "counter", Value: 1,
+    			Unit: "1", Temporality: "delta", Metadata: meta,
+    		})
+    	}
+    	switch {
+    	case recovered != nil:
+    		o.emitLog(ctx, now, "gorilla_mux.http.panic", "error", meta)
+    		if attrs, err := logbrew.IssueAttributesFromPanic(
+    			recovered, "gorilla/mux panic in "+method+" "+route, "gorilla_mux.panic", false, panicFrames,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("mux_iss"), now, attrs)
+    		}
+    	case status >= http.StatusInternalServerError:
+    		o.emitLog(ctx, now, "gorilla_mux.http.server_error", "error", meta)
+    		cause := handlerErr
+    		if cause == nil {
+    			cause = errServerFailure
+    		}
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			cause, fmt.Sprintf("gorilla/mux %s %s failed (%d)", method, route, status), "gorilla_mux.http", true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("mux_iss"), now, attrs)
+    		}
+    	case status >= http.StatusBadRequest:
+    		o.emitLog(ctx, now, "gorilla_mux.http.client_error", "warning", meta)
+    	default:
+    		o.emitLog(ctx, now, "gorilla_mux.http.request", "info", meta)
+    	}
+    }
+
+    func WriteJSON(w http.ResponseWriter, code int, body string) {
+    	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+    	w.WriteHeader(code)
+    	_, _ = w.Write([]byte(body))
+    }
+    ```
+
+    ```go cmd/server/main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"net/http"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/muxobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/gorilla/mux"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-api", Version: "1.4.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-api@1.4.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := muxobs.NewObserver(client)
+    	r := mux.NewRouter()
+    	r.Use(obs.Middleware)
+    	r.NotFoundHandler = obs.NotFoundHandler()
+    	r.MethodNotAllowedHandler = obs.MethodNotAllowedHandler()
+    	for _, p := range []string{"/healthz", "/readyz"} {
+    		r.HandleFunc(p, func(w http.ResponseWriter, _ *http.Request) {
+    			w.WriteHeader(http.StatusOK)
+    			_, _ = w.Write([]byte("ok"))
+    		}).Methods(http.MethodGet)
+    	}
+    	api := r.PathPrefix("/api/v1").Subrouter()
+    	api.HandleFunc("/orders/{orderID}", func(w http.ResponseWriter, req *http.Request) {
+    		if mux.Vars(req)["orderID"] == "missing" {
+    			muxobs.WriteJSON(w, http.StatusNotFound, `{"error":"order not found"}`)
+    			return
+    		}
+    		_ = client.LogContext(req.Context(), "order_processed", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+    			Message: "order.processed", Level: "info", Logger: "orders-api",
+    		})
+    		muxobs.WriteJSON(w, http.StatusOK, `{"status":"processing"}`)
+    	}).Methods(http.MethodPost)
+
+    	srv := &http.Server{
+    		Addr: "127.0.0.1:8080", Handler: r, ReadHeaderTimeout: 5 * time.Second,
+    		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
+    	}
+    	serveErrCh := make(chan error, 1)
+    	go func() {
+    		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+    			serveErrCh <- err
+    			return
+    		}
+    		serveErrCh <- nil
+    	}()
+
+    	var serveErr error
+    	select {
+    	case <-ctx.Done():
+    		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    		defer cancel()
+    		serveErr = srv.Shutdown(shutdownCtx)
+    	case serveErr = <-serveErrCh:
+    	}
+    	_, flushErr := client.Shutdown(nil)
+    	must(errors.Join(serveErr, flushErr))
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    Pasa `req.Context()` a [Go slog](/es/guides/slog), [Go pgx](/es/guides/pgx) y [Go GORM](/es/guides/gorm) dentro de los manejadores de gorilla/mux para que los spans de base de datos y logs hereden el `traceId` activo.
+
+    **Punto de control:** ejecuta `go run ./cmd/server` y envía `POST /api/v1/orders/ord_42` con cabecera `Traceparent`. La respuesta incluye una cabecera `traceparent` con el mismo `traceId`, y LogBrew recibe un span `http.server POST /api/v1/orders/{orderID}`, un histograma `http.server.duration` y dos logs `info` correlacionados.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica concurrencia, captura y redacción con go test</h2>
+
+Ejecuta una prueba con colector local usando `go test -race -v ./...` para verificar propagación concurrente de W3C `traceparent`, plantillas de subrouter, normalización de 404 y 405 a `"/unmatched"`, avisos 4xx frente a incidencias 5xx redactadas, exclusión de `/healthz` y `/readyz` y vaciado al cerrar.
+
+```go mux_observer_test.go
+package muxobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/gorilla/mux"
+)
+
+type ingestBatch struct {
+	Events []struct {
+		Type       string `json:"type"`
+		Attributes struct {
+			Message        string         `json:"message"`
+			Level          string         `json:"level"`
+			Metadata       map[string]any `json:"metadata"`
+			Context        *struct{ Trace *struct{ TraceID string `json:"traceId"` } `json:"trace"` } `json:"context"`
+			ExceptionChain *struct{ Entries []struct{ MessageState string `json:"messageState"` } `json:"entries"` } `json:"exceptionChain"`
+		} `json:"attributes"`
+	} `json:"events"`
+}
+
+func TestGorillaMuxObserverEndToEndCollector(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		rawPayloads []string
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawPayloads = append(rawPayloads, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer collector.Close()
+
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{
+		Endpoint: collector.URL + "/v1/ingest", Client: collector.Client(),
+	})
+	must(err)
+	client, err := logbrew.NewAutomaticClient(logbrew.Config{APIKey: "lbw_ingest_example_mux"}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+	must(err)
+
+	obs := NewObserver(client)
+	r := mux.NewRouter()
+	r.Use(obs.Middleware)
+	r.NotFoundHandler = obs.NotFoundHandler()
+	r.MethodNotAllowedHandler = obs.MethodNotAllowedHandler()
+	for _, p := range []string{"/healthz", "/readyz"} {
+		r.HandleFunc(p, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}).Methods(http.MethodGet)
+	}
+
+	api := r.PathPrefix("/api/v1").Subrouter()
+	api.HandleFunc("/orders/{orderID}", func(w http.ResponseWriter, req *http.Request) {
+		switch mux.Vars(req)["orderID"] {
+		case "bad":
+			WriteJSON(w, http.StatusBadRequest, `{"error":"bad request"}`)
+		case "fail":
+			obs.RecordError(req, errors.New("db timeout for SYNTHETIC_DB_ERR_PII"))
+			WriteJSON(w, http.StatusInternalServerError, `{"error":"internal server error"}`)
+		case "panic":
+			panic("SYNTHETIC_PANIC_SECRET")
+		default:
+			trace, _ := logbrew.LogBrewTraceFromContext(req.Context())
+			_ = client.LogContext(req.Context(), obs.nextID("order_ok"), time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+				Message: "order.processed", Level: "info", Logger: "orders-api",
+			})
+			WriteJSON(w, http.StatusOK, `{"trace_id":"`+trace.TraceID+`"}`)
+		}
+	}).Methods(http.MethodPost)
+
+	srv := &http.Server{Handler: r}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	go func() { _ = srv.Serve(ln) }()
+
+	const wantTraceID, wantParentSpanID = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	baseURL := "http://" + ln.Addr().String()
+	send := func(method, target, body, reqID string) (*http.Response, string) {
+		req, _ := http.NewRequest(method, baseURL+target, strings.NewReader(body))
+		for k, v := range map[string]string{
+			"Traceparent": "00-" + wantTraceID + "-" + wantParentSpanID + "-01",
+			"Authorization": "Bearer SYNTHETIC_BEARER_TOKEN", "Cookie": "session=SYNTHETIC_COOKIE_VAL",
+			"X-Api-Key": "SYNTHETIC_API_KEY", "X-Request-Id": reqID,
+		} {
+			req.Header.Set(k, v)
+		}
+		resp, err := httpClient.Do(req)
+		must(err)
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	_, _ = send(http.MethodGet, "/healthz", "", "req_healthz")
+	_, _ = send(http.MethodGet, "/readyz", "", "req_readyz")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, body := send(http.MethodPost, fmt.Sprintf("/api/v1/orders/ord_%d?token=SYNTHETIC_QUERY_TOKEN", idx),
+				`{"email":"SYNTHETIC_BODY_EMAIL@example.com"}`, fmt.Sprintf("req_mux_%d", idx))
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, wantTraceID) || !strings.Contains(resp.Header.Get("traceparent"), wantTraceID) {
+				t.Errorf("unexpected ok response %d: %d %s", idx, resp.StatusCode, body)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	_, _ = send(http.MethodPost, "/api/v1/orders/bad?email=SYNTHETIC_QUERY_EMAIL", `{"card":"SYNTHETIC_BODY_CARD"}`, "req_bad")
+	resp404, _ := send(http.MethodGet, "/scanner/SYNTHETIC_SCANNER_PATH", "", "req_scan")
+	resp405, _ := send(http.MethodDelete, "/api/v1/orders/ord_9", "", "req_405")
+	if resp404.StatusCode != http.StatusNotFound || resp405.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("unexpected 404/405 codes: %d / %d", resp404.StatusCode, resp405.StatusCode)
+	}
+	_, _ = send(http.MethodPost, "/api/v1/orders/fail", `{"secret":"SYNTHETIC_FAIL_BODY"}`, "req_fail")
+	panicResp, panicBody := send(http.MethodPost, "/api/v1/orders/panic", `{"secret":"SYNTHETIC_PANIC_BODY"}`, "req_panic")
+	if panicResp.StatusCode != http.StatusInternalServerError || strings.Contains(panicBody, "SYNTHETIC_PANIC_SECRET") {
+		t.Fatalf("unexpected panic response: %d %s", panicResp.StatusCode, panicBody)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(srv.Shutdown(shutdownCtx))
+	_, err = client.Shutdown(nil)
+	must(err)
+
+	mu.Lock()
+	allPayload := strings.Join(rawPayloads, "\n")
+	mu.Unlock()
+	for _, secret := range []string{
+		"SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_COOKIE_VAL", "SYNTHETIC_API_KEY",
+		"SYNTHETIC_QUERY_TOKEN", "SYNTHETIC_QUERY_EMAIL", "SYNTHETIC_BODY_EMAIL@example.com",
+		"SYNTHETIC_BODY_CARD", "SYNTHETIC_FAIL_BODY", "SYNTHETIC_PANIC_BODY",
+		"SYNTHETIC_DB_ERR_PII", "SYNTHETIC_PANIC_SECRET", "SYNTHETIC_SCANNER_PATH", "/healthz", "/readyz",
+	} {
+		if strings.Contains(allPayload, secret) {
+			t.Fatalf("sensitive value %q leaked into collector payload", secret)
+		}
+	}
+
+	var spans, issues, warnLogs, errLogs, handlerLogs int
+	var sawMatched, sawUnmatched404, sawUnmatched405, sawRedacted bool
+	for _, raw := range rawPayloads {
+		var batch ingestBatch
+		_ = json.Unmarshal([]byte(raw), &batch)
+		for _, ev := range batch.Events {
+			switch ev.Type {
+			case "span":
+				spans++
+				route := ev.Attributes.Metadata["http_route"]
+				code, _ := ev.Attributes.Metadata["http_status_code"].(float64)
+				sawMatched = sawMatched || route == "/api/v1/orders/{orderID}"
+				sawUnmatched404 = sawUnmatched404 || (route == "/unmatched" && int(code) == http.StatusNotFound)
+				sawUnmatched405 = sawUnmatched405 || (route == "/unmatched" && int(code) == http.StatusMethodNotAllowed)
+			case "log":
+				if ev.Attributes.Level == "warning" {
+					warnLogs++
+				} else if ev.Attributes.Level == "error" {
+					errLogs++
+				}
+				if ev.Attributes.Message == "order.processed" && ev.Attributes.Context != nil && ev.Attributes.Context.Trace != nil && ev.Attributes.Context.Trace.TraceID == wantTraceID {
+					handlerLogs++
+				}
+			case "issue":
+				issues++
+				if ev.Attributes.ExceptionChain != nil && len(ev.Attributes.ExceptionChain.Entries) > 0 && ev.Attributes.ExceptionChain.Entries[0].MessageState == "redacted" {
+					sawRedacted = true
+				}
+			}
+		}
+	}
+	if spans != 13 || issues != 2 || warnLogs != 3 || errLogs != 2 || handlerLogs != 8 || !sawMatched || !sawUnmatched404 || !sawUnmatched405 || !sawRedacted {
+		t.Fatalf("unexpected counts: spans=%d issues=%d warn=%d err=%d handlerLogs=%d", spans, issues, warnLogs, errLogs, handlerLogs)
+	}
+}
+```
+
+LogBrew también limpia en el servidor las claves de metadatos `authorization`, `cookie`, `password`, `secret`, `api_key` y `*token`. Consulta [Captura segura](/es/guides/safe-capture) y [Logs estructurados](/es/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifica la entrega con CLI, live tail y MCP</h2>
+
+<Steps>
+  <Step title="Comprueba el proyecto con logbrew doctor">
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Punto de control:** `logbrew doctor` indica que `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` y `logs` pasaron.
+  </Step>
+
+  <Step title="Lee logs, métricas, trazas e incidencias de gorilla/mux">
+    Consulta logs `gorilla_mux.http.*`, revisa histogramas `http.server.duration` o sigue errores en directo con [Live tail](/es/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "gorilla_mux.http" --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Punto de control:** `logbrew read logs` muestra `gorilla_mux.http.request`, `gorilla_mux.http.client_error`, `gorilla_mux.http.server_error` y `gorilla_mux.http.panic` con `http_route` y `http_status_code`, y `logbrew read issues` lista solo fallos 5xx y panics.
+  </Step>
+
+  <Step title="Diagnostica rutas lentas e incidencias 5xx con MCP alojado">
+    Conecta cualquier agente de programación con IA al servidor MCP alojado de LogBrew en `https://logbrew.co/mcp` para inspeccionar trazas, logs, métricas e incidencias agrupadas:
+
+    ```text
+    In my orders-api LogBrew project, group gorilla_mux.http.client_error, gorilla_mux.http.server_error, and gorilla_mux.http.panic logs from the last 24 hours by http_method, http_route, and http_status_code, compare http.server.duration spikes across releases, and inspect linked traces for 5xx issues. Do not change code yet.
+    ```
+
+    Consulta [Conecta un agente de IA con MCP](/es/guides/mcp) para configurar OAuth y URLs de solo lectura.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Solución de problemas</h2>
+
+| Síntoma | Causa | Solución |
+| --- | --- | --- |
+| Las peticiones 404 o 405 no generan telemetría | `r.Use(...)` en `gorilla/mux` solo se ejecuta en rutas coincidentes. | Configura `r.NotFoundHandler = obs.NotFoundHandler()` y `r.MethodNotAllowedHandler = obs.MethodNotAllowedHandler()` en el router raíz. |
+| Todas las rutas reportan `"/unmatched"` | El middleware corrió fuera de `mux.Router`, donde `mux.CurrentRoute(r)` es `nil`. | Registra `obs.Middleware` con `r.Use(obs.Middleware)` para que `mux.CurrentRoute(r).GetPathTemplate()` lea la plantilla. |
+| Los panics cortan conexiones o filtran valores | El manejador entró en panic sin recuperación diferida en `obs.Middleware`. | Mantén `r.Use(obs.Middleware)` como el middleware más externo para que `recover()` devuelva JSON 500 genérico si no se enviaron cabeceras. |
+| Los spans hijos pierden `traceId` | El manejador usó `context.Background()` en lugar de `req.Context()`. | Pasa `req.Context()` a `client.LogContext`, `slog`, `pgx` y `gorm`. |
+| Se pierden los últimos lotes al desplegar | El proceso salió en `SIGTERM` antes de vaciar `http.Server` y la cola del SDK. | Captura `SIGTERM` con `signal.NotifyContext`, llama a `srv.Shutdown(shutdownCtx)` y luego a `client.Shutdown(nil)`. |
+
+Documentación relacionada: [Go SDK](/es/guides/go), [Go Gin](/es/guides/gin), [Go Echo](/es/guides/echo), [Go Fiber](/es/guides/fiber), [Go Chi](/es/guides/chi), [Go Beego](/es/guides/beego), [Go Iris](/es/guides/iris), [Go fasthttp](/es/guides/fasthttp), [Go pgx](/es/guides/pgx), [Go GORM](/es/guides/gorm), [Go slog](/es/guides/slog), [OpenTelemetry (OTLP)](/es/guides/opentelemetry), [Captura segura](/es/guides/safe-capture), [Logs estructurados](/es/concepts/structured-logging), [Alertas](/es/guides/alerting), [Live tail](/es/guides/live-tail), [Integración de SDK](/es/guides/sdk-ingestion), [Verifica tu configuración](/es/guides/verify-setup), [Usa la CLI](/es/guides/cli) y [Conecta un agente de IA con MCP](/es/guides/mcp).
+
+Más en logbrew.co: [Ejemplos de formato de log estructurado](https://logbrew.co/en/guides/log-format), [Guía de propagación de Trace ID](https://logbrew.co/en/guides/trace-id), [Gestión de logs en LogBrew](https://logbrew.co/en/logs) y [Precios de LogBrew](https://logbrew.co/en/pricing).
+
+</section>
