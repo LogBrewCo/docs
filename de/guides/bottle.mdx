@@ -1,0 +1,639 @@
+---
+title: "Python Bottle Logging, Traces und Fehler"
+sidebarTitle: "Bottle"
+description: "Python Bottle 0.13 WSGI mit Waitress und logbrew-sdk 0.1.38 überwachen. request.route.rule, 4xx HTTPError, bereinigte 5xx-Issues und atexit-Flush."
+---
+
+<section>
+
+LogBrew ist eine Observability-Plattform für Entwickler und Coding-Agents, mit einem großzügigen kostenlosen Tarif ohne Kreditkarte.
+
+Das einzeilige Python-WSGI-Mikroframework [Bottle](https://bottlepy.org/) (0.13.5) verarbeitet Anfragen synchron hinter [Waitress](https://docs.pylonsproject.org/projects/waitress/) (3.0.2) oder [Gunicorn](https://gunicorn.org/) (27.0.1). Ohne gezielte Instrumentierung erfassen Spans rohe Pfade mit hoher Kardinalität wie `/api/v1/orders/ord_42`, Fehlerantworten verlieren den ausgehenden W3C-Header `traceparent`, die Standard-WSGI-Fehlerbehandlung schreibt rohe Ausnahmen mit Zugangsdaten nach `wsgi.errors`, erwartete 4xx-`bottle.HTTPError`-Antworten lösen unnötige Alarme aus, unbehandelte 500-Ausnahmen legen Geheimnisse aus verketteten Ursachen offen und Worker-Prozesse beenden sich, bevor gepufferte Telemetrie gesendet wurde. Kombinieren Sie ein Bottle-Plugin (`LogBrewBottlePlugin`), `app.default_error_handler` und eine WSGI-Middleware (`LogBrewBottleMiddleware`) mit `logbrew-sdk` (0.1.38), um `request.route.rule`-Routenvorlagen mit niedriger Kardinalität auszugeben (Fallback `"/unmatched"` bei nicht passenden 404-Pfaden), W3C `traceparent` über `contextvars` an `ThreadPoolExecutor`-Worker weiterzugeben, 4xx-Fehler als `warning` ohne Issues zu protokollieren, bei 5xx-Fehlern ein bereinigtes gruppiertes Issue anzulegen, `/healthz` und `skip_logbrew=True`-Routen auszuschließen und HTTP-Batches über `atexit` oder Worker-Shutdown-Hooks zu leeren.
+
+| Bottle-Signal | Empfohlenes Muster | Ziel | Was erfasst wird |
+| --- | --- | --- | --- |
+| Routenvorlagen und Spans | `request.route.rule` (Fallback `"/unmatched"`) in `LogBrewBottleMiddleware` lesen | Traces, Metriken | Request-Spans und `http.server.duration`-Histogramme ohne ID-Kardinalitätsspitzen |
+| W3C `traceparent` und `contextvars` | `create_logbrew_trace_context`, `use_logbrew_trace`, `submit_with_trace` und `TraceContextFilter` | Traces, Logs | Eingehende `traceId` über Antwort-Header, Worker-Threads und Fehler verknüpft |
+| 4xx-Warnungen vs. 5xx-Issues | `LogBrewBottlePlugin` und `app.default_error_handler` mit `logbrew.issue_recorded` | Logs, Issues | Warn-Logs ohne Issues bei 4xx; Fehler-Log plus ein gruppiertes Issue bei 5xx |
+| PII- und Geheimnis-Bereinigung | `sanitize_text(...)`, `include_exception_text=False`, `message="[redacted]"` und `"/unmatched"`-Normalisierung | Logs, Issues | Entfernt `Authorization`, `Bearer`, `api_key`, `password`, E-Mails, unpassende Pfade und verkettete Geheimnisse |
+| Health-Check-Ausschluss | `EXCLUDED_PATHS` in der WSGI-Middleware und `skip_logbrew=True` in der Routenkonfiguration | Traces, Metriken, Logs | Verwirft Kubernetes- und Load-Balancer-Probes ohne Telemetrie-Rauschen |
+| Geordneter Shutdown-Flush | PID-gebundener `LogBrewClient`, `atexit.register(self.shutdown)` und Gunicorn `worker_exit` | Logs, Traces, Metriken, Issues | Ein Client pro Worker-Prozess und geleerte HTTP-Batches beim Beenden |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Voraussetzungen</h2>
+
+Verwenden Sie Python 3.10 oder neuer, `bottle` (0.13.5), `waitress` (3.0.2) und `logbrew-sdk` (0.1.38). Erstellen Sie mit der [LogBrew CLI](/de/guides/cli) ein Projekt und einen `server`-Ingest-Schlüssel. Schlüsselberechtigungen stehen unter [Projektschlüsseltypen](/de/guides/verify-setup#project-key-kinds). Speichern Sie `LOGBREW_SERVER_API_KEY` in Ihrem Secret-Manager oder einer nur für den Eigentümer lesbaren 0600-Datei außerhalb der Versionsverwaltung.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "bottle>=0.13.5" "waitress>=3.0.2" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+Wenn Sie `api_key` in `LogBrewClient.create(...)` weglassen, liest das SDK `LOGBREW_SERVER_API_KEY` automatisch aus der Umgebung.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Bottle-Plugin, Fehlerhandler, WSGI-Middleware und Shutdown-Flush verbinden</h2>
+
+Speichern Sie `pyproject.toml`, `app.py` und `observability.py`. Starten Sie den WSGI-Server mit `waitress-serve --listen=127.0.0.1:8000 --call app:create_app` (oder `gunicorn -b 127.0.0.1:8000 --workers 2 --threads 4 'app:create_app()'`), ohne rohe Query-Strings zu protokollieren, sodass jeder Worker eine PID-gebundene `LogBrewBottleRuntime` startet und gepufferte Batches beim Beenden leert.
+
+- **WSGI-Middleware und Routenvorlagen (`LogBrewBottleMiddleware`):** Prüft `EXCLUDED_PATHS` vor jeder Verarbeitung, parst eingehendes `HTTP_TRACEPARENT` und betritt `use_logbrew_trace(trace)` für den gesamten WSGI-Aufruf samt Antwort-Iterator. Da Bottle `after_request` ausführt, bevor unbehandelte Ausnahmen in `HTTPError(500)` umgewandelt werden, erfasst das Umschließen von `start_response` und Antwort-Iterator den echten finalen HTTP-Statuscode, fügt ausgehendes `traceparent` jeder nicht übersprungenen Antwort hinzu, erzeugt `GET /api/v1/orders/<order_id>`-Spans aus `request.route.rule` (Fallback `"/unmatched"`) und verlässt `use_logbrew_trace` in `finally`.
+- **Plugin und Fehlerhandler (`LogBrewBottlePlugin` und `app.default_error_handler`):** `LogBrewBottlePlugin` fängt unbehandelte Routen-Ausnahmen ab, bevor Bottle rohe Tracebacks in `wsgi.errors` schreibt, setzt `environ["logbrew.issue_recorded"] = True`, protokolliert `bottle.server_exception` als `error`, eröffnet ein gruppiertes Issue über `create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")` mit `messageState: "redacted"` in der gesamten `exceptionChain` und löst `bottle.HTTPError(500, "Internal Server Error")` aus. `app.default_error_handler` protokolliert 4xx-`HTTPError`-Antworten als `warning` (`bottle.http_error`) ohne Issues, normalisiert unpassende 404-Routen zu `"Route not found"`, bereinigt Texte mit `sanitize_text(...)` und liefert JSON statt der Bottle-HTML-Fehlerseite.
+- **Begrenztes Logging und Worker-Thread-Weitergabe:** Hängen Sie `LogBrewLoggingHandler` nur an Ihren Anwendungs-Logger (`orders.api`) mit `propagate = False` und `include_exception_text=False`, niemals an den Root-Logger oder `waitress`. Nutzen Sie `TraceContextFilter` für `traceId`, `spanId` und Textbereinigung und starten Sie `ThreadPoolExecutor`-Aufgaben über `submit_with_trace(...)` (`contextvars.copy_context().run(...)`), damit Hintergrund-Threads den Trace- und Benutzerkontext behalten.
+- **Health-Checks und Shutdown-Flush:** Führen Sie `/healthz` in `EXCLUDED_PATHS` auf und übergeben Sie `skip_logbrew=True` an Probe-Routen wie `/readyz`, damit Liveness- und Readiness-Prüfungen keine Telemetrie senden. `LogBrewBottleRuntime` initialisiert je Worker einen PID-gebundenen `LogBrewClient` und registriert `atexit.register(self.shutdown)` zum Trennen des Handlers und Leeren der letzten HTTP-Batches; bei Gunicorn-Prefork-Workern können Sie zusätzlich `wsgi_app.runtime.shutdown()` im `worker_exit`-Hook aufrufen.
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "bottle>=0.13.5",
+  "waitress>=3.0.2",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import bottle
+from logbrew_sdk import set_logbrew_user
+
+from observability import (
+    LogBrewBottleMiddleware,
+    LogBrewBottleRuntime,
+    attach_logbrew,
+    submit_with_trace,
+)
+
+logger = logging.getLogger("orders.api")
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="orders-worker")
+
+
+def _load_order_details(order_id: str) -> dict[str, object]:
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+def _audit_order_worker(order_id: str) -> None:
+    time.sleep(0.01)
+    logger.info("order.audited", extra={"orderId": order_id})
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+    register_atexit: bool = True,
+) -> LogBrewBottleMiddleware:
+    app = bottle.Bottle()
+    runtime = LogBrewBottleRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+        register_atexit=register_atexit,
+    )
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz", skip_logbrew=True)
+    def readyz() -> dict[str, str]:
+        return {"status": "ready"}
+
+    @app.get("/api/v1/orders/<order_id>")
+    def get_order(order_id: str) -> dict[str, object]:
+        # Bind only an opaque app-owned user ID; never pass an email address or name.
+        set_logbrew_user("acct_opaque_42")
+        if order_id == "bad":
+            bottle.abort(400, "Invalid order format")
+        if order_id == "missing":
+            bottle.abort(404, "Order not found")
+        if order_id == "boom":
+            raise RuntimeError("Upstream payment gateway timeout")
+        payload = _load_order_details(order_id)
+        submit_with_trace(_executor, _audit_order_worker, order_id).result(timeout=5)
+        return payload
+
+    return attach_logbrew(app, runtime)
+```
+
+```python observability.py
+from __future__ import annotations
+
+import atexit
+import contextvars
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable
+
+import bottle
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+BOTTLE_VERSION = "0.13.5"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    if not text:
+        return ""
+    line = text.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _status_code(status: Any) -> int:
+    if isinstance(status, int):
+        return status
+    try:
+        return int(str(status).split()[0])
+    except (ValueError, IndexError):
+        return 500
+
+
+def _route_template(environ: dict[str, Any] | None = None) -> str:
+    if environ is not None:
+        route = environ.get("bottle.route")
+        if route is not None and getattr(route, "rule", None):
+            return str(route.rule)
+    try:
+        rule = bottle.request.route.rule
+        if rule:
+            return str(rule)
+    except RuntimeError:
+        pass
+    return "/unmatched"
+
+
+def _is_route_skipped(environ: dict[str, Any] | None = None) -> bool:
+    route = environ.get("bottle.route") if environ is not None else None
+    if route is None:
+        try:
+            route = bottle.request.route
+        except RuntimeError:
+            route = None
+    return bool(route is not None and route.config.get("skip_logbrew", False))
+
+
+def submit_with_trace(
+    executor: ThreadPoolExecutor,
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Future[Any]:
+    ctx = contextvars.copy_context()
+    return executor.submit(ctx.run, fn, *args, **kwargs)
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewBottleRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+        register_atexit: bool = True,
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+        if register_atexit:
+            atexit.register(self.shutdown)
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "bottle", "version": BOTTLE_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "bottle.log", "framework": "bottle"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+def _record_server_exception(
+    runtime: LogBrewBottleRuntime,
+    environ: dict[str, Any],
+    exc: BaseException,
+    *,
+    status_code: int = 500,
+    mechanism: str = "bottle.error_handler",
+    handled: bool = False,
+) -> None:
+    if environ.get("logbrew.skip") or environ.get("logbrew.issue_recorded"):
+        return
+    route = _route_template(environ)
+    method = str(environ.get("REQUEST_METHOD", "GET")).upper()
+    now, ev_id = _utc_now(), uuid.uuid4().hex
+    meta = {
+        "source": mechanism,
+        "framework": "bottle",
+        "httpMethod": method,
+        "routeTemplate": route,
+        "statusCode": status_code,
+        "errorType": type(exc).__name__,
+    }
+    environ["logbrew.issue_recorded"] = True
+    runtime.client.log(
+        f"btl_exc_log_{ev_id}",
+        now,
+        {
+            "message": "bottle.server_exception",
+            "level": "error",
+            "logger": mechanism,
+            "metadata": meta,
+        },
+    )
+    runtime.client.issue(
+        f"btl_exc_iss_{ev_id}",
+        now,
+        create_issue_attributes_from_exception(
+            exc,
+            title=f"{type(exc).__name__}: {method} {route}",
+            message=sanitize_text(str(exc)) or "[redacted]",
+            mechanism=mechanism,
+            handled=handled,
+            metadata=meta,
+        ),
+    )
+
+
+class LogBrewBottlePlugin:
+    name = "logbrew"
+    api = 2
+
+    def __init__(self, runtime: LogBrewBottleRuntime) -> None:
+        self.runtime = runtime
+
+    def apply(self, callback: Callable[..., Any], route: bottle.Route) -> Callable[..., Any]:
+        skip_route = bool(route.config.get("skip_logbrew", False))
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            environ = bottle.request.environ
+            if skip_route:
+                environ["logbrew.skip"] = True
+                return callback(*args, **kwargs)
+            try:
+                return callback(*args, **kwargs)
+            except bottle.HTTPResponse:
+                raise
+            except (KeyboardInterrupt, SystemExit, MemoryError):
+                raise
+            except Exception as exc:
+                _record_server_exception(
+                    self.runtime,
+                    environ,
+                    exc,
+                    status_code=500,
+                    mechanism="bottle.plugin",
+                    handled=False,
+                )
+                raise bottle.HTTPError(500, "Internal Server Error") from None
+
+        return wrapper
+
+
+class LogBrewBottleMiddleware:
+    def __init__(self, app: bottle.Bottle, runtime: LogBrewBottleRuntime) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    def __call__(
+        self,
+        environ: dict[str, Any],
+        start_response: Callable[..., Any],
+    ) -> Iterable[bytes]:
+        path = environ.get("PATH_INFO", "/")
+        if path in EXCLUDED_PATHS:
+            environ["logbrew.skip"] = True
+            return self.app(environ, start_response)
+
+        self.runtime.start()
+        environ["logbrew.skip"] = False
+        environ["logbrew.warn_logged"] = False
+        environ["logbrew.issue_recorded"] = False
+
+        incoming = environ.get("HTTP_TRACEPARENT")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+
+        start = time.perf_counter()
+        captured_status = [200]
+        traceparent_value = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+
+        def _start_response(
+            status: str,
+            headers: list[tuple[str, str]],
+            exc_info: Any = None,
+        ) -> Any:
+            captured_status[0] = _status_code(status)
+            skipped = bool(environ.get("logbrew.skip")) or _is_route_skipped(environ)
+            if not skipped:
+                filtered = [(k, v) for k, v in headers if k.lower() != "traceparent"]
+                filtered.append(("traceparent", traceparent_value))
+                headers = filtered
+            return start_response(status, headers, exc_info)
+
+        def _emit_telemetry() -> None:
+            if environ.get("logbrew.skip") or _is_route_skipped(environ):
+                return
+            method = str(environ.get("REQUEST_METHOD", "GET")).upper()
+            route = _route_template(environ)
+            status_code = captured_status[0]
+            status_class = f"{status_code // 100}xx"
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta: dict[str, Any] = {
+                "source": "bottle.request",
+                "framework": "bottle",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status_code,
+                "statusClass": status_class,
+            }
+            self.runtime.client.span(
+                f"btl_span_{ev_id}",
+                now,
+                span_attributes_from_trace_context(
+                    trace,
+                    name=f"{method} {route}",
+                    status="error" if status_code >= 500 else "ok",
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                ),
+            )
+            self.runtime.client.metric(
+                f"btl_dur_{ev_id}",
+                now,
+                {
+                    "name": "http.server.duration",
+                    "description": "HTTP server request duration for Bottle routes.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusClass": status_class,
+                    },
+                },
+            )
+            if 400 <= status_code < 500 and not environ.get("logbrew.warn_logged"):
+                self.runtime.client.log(
+                    f"btl_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "bottle.request.client_error",
+                        "level": "warning",
+                        "logger": "bottle.request",
+                        "metadata": meta,
+                    },
+                )
+            elif status_code >= 500 and not environ.get("logbrew.issue_recorded"):
+                err = RuntimeError(f"HTTP {status_code} on {route}")
+                _record_server_exception(
+                    self.runtime,
+                    environ,
+                    err,
+                    status_code=status_code,
+                    mechanism="bottle.request",
+                    handled=False,
+                )
+
+        trace_cm = use_logbrew_trace(trace)
+        trace_cm.__enter__()
+        try:
+            body_iter = self.app(environ, _start_response)
+        except Exception:
+            _emit_telemetry()
+            trace_cm.__exit__(None, None, None)
+            raise
+
+        def _wrapped_iter() -> Iterable[bytes]:
+            try:
+                for chunk in body_iter:
+                    yield chunk
+            finally:
+                close_fn = getattr(body_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                _emit_telemetry()
+                trace_cm.__exit__(None, None, None)
+
+        return _wrapped_iter()
+
+
+def attach_logbrew(app: bottle.Bottle, runtime: LogBrewBottleRuntime) -> LogBrewBottleMiddleware:
+    app.install(LogBrewBottlePlugin(runtime))
+
+    def _logbrew_error_handler(err: bottle.HTTPError) -> str:
+        environ = bottle.request.environ
+        status = _status_code(err.status_code)
+        route = _route_template(environ)
+        method = str(environ.get("REQUEST_METHOD", "GET")).upper()
+        bottle.response.content_type = "application/json"
+
+        if not (environ.get("logbrew.skip") or _is_route_skipped(environ)):
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "bottle.error_handler",
+                "framework": "bottle",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status,
+                "errorType": type(err.exception or err).__name__,
+            }
+            if 400 <= status < 500:
+                environ["logbrew.warn_logged"] = True
+                safe_reason = (
+                    "Route not found"
+                    if route == "/unmatched" and status == 404
+                    else (sanitize_text(err.body) or "Client error")
+                )
+                runtime.client.log(
+                    f"btl_http_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "bottle.http_error",
+                        "level": "warning",
+                        "logger": "bottle.error_handler",
+                        "metadata": {**meta, "reason": safe_reason},
+                    },
+                )
+                return json.dumps({"detail": safe_reason})
+
+            exc = err.exception if isinstance(err.exception, BaseException) else err
+            _record_server_exception(
+                runtime,
+                environ,
+                exc,
+                status_code=status,
+                mechanism="bottle.error_handler",
+                handled=err.exception is None,
+            )
+
+        detail = "Route not found" if route == "/unmatched" and status == 404 else "Internal Server Error"
+        return json.dumps({"detail": detail})
+
+    app.default_error_handler = _logbrew_error_handler
+    return LogBrewBottleMiddleware(app, runtime)
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Versand und Bereinigung offline sowie per CLI oder MCP prüfen</h2>
+
+Testen Sie `attach_logbrew` und `LogBrewBottleRuntime` offline mit `pytest`, einem lokalen `wsgiref`-`ThreadingWSGIServer` auf `127.0.0.1` mit freiem Port und einem lokalen `http.server.ThreadingHTTPServer`-Collector, sodass keine Telemetrie Ihren Rechner verlässt. Senden Sie Anfragen an `/healthz`, eine übersprungene `/readyz`-Route mit `skip_logbrew=True`, `/api/v1/orders/ord_42?token=qs_secret_777` mit eingehendem W3C-`traceparent`- und `Authorization: Bearer ...`-Header, ein 400-`bottle.abort` mit synthetischem Bearer-Token und E-Mail, ein passendes 404-`bottle.abort` mit synthetischer E-Mail, einen unpassenden 404-Pfad mit E-Mail und `api_key`-Parameter sowie eine verkettete 500-Ausnahme mit synthetischen Zugangsdaten. Führen Sie zwei parallele Anfragen mit unterschiedlichen `traceparent`-Headern aus, um die `contextvars`-Isolation über `ThreadPoolExecutor`-Worker-Threads zu prüfen, und testen Sie, dass `atexit` gepufferte Ereignisse beim Beenden automatisch sendet. Prüfen Sie, dass der lokale Collector `GET /api/v1/orders/<order_id>`-Spans und `http.server.duration`-Metriken, die ursprüngliche `traceId` in Spans und Worker-Logs, Warn-Logs (`bottle.http_error`) ohne Issues für 400 und beide 404-Anfragen (unpassende Pfade normalisiert zu `"/unmatched"` mit `"Route not found"`), genau ein gruppiertes 5xx-Issue mit `messageState: "redacted"` in `exceptionChain`, null Ereignisse für `/healthz` oder `/readyz` und null synthetische Geheimnisse empfängt. Serverseitige Bereinigungsregeln stehen unter [Sichere Erfassung](/de/guides/safe-capture).
+
+Nach dem Start von Bottle mit Waitress (`waitress-serve --listen=127.0.0.1:8000 --call app:create_app`) und gesetztem `LOGBREW_SERVER_API_KEY` prüfen Sie die Einrichtung und fragen Telemetrie mit der [LogBrew CLI](/de/guides/cli) ab:
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+Verbinden Sie einen beliebigen Coding-Agent über [KI-Agent mit MCP verbinden](/de/guides/mcp) mit dem gehosteten LogBrew-MCP-Server unter `https://logbrew.co/mcp`, um `http.server.duration`-Spitzen, `bottle.http_error`-Warnungen, Worker-Thread-Logs und gruppierte 5xx-Issues über die Request-`traceId` zu korrelieren.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Fehlerbehebung</h2>
+
+| Symptom | Ursache | Lösung |
+| --- | --- | --- |
+| Hohe Kardinalität bei Span- und Metriknamen wie `/api/v1/orders/ord_42` | Telemetrie hat `PATH_INFO` oder `request.path` statt `request.route.rule` gelesen. | Lesen Sie `request.route.rule` (gespeichert in `environ["bottle.route"].rule`) in `LogBrewBottleMiddleware` mit Fallback `"/unmatched"`. |
+| Ausgehender `traceparent`-Header fehlt bei 4xx- oder 5xx-Antworten | `after_request` lief vor dem Rendern der `HTTPError`-Antwort in `app.default_error_handler`. | Fügen Sie `traceparent` im umschlossenen `start_response`-Callback von `LogBrewBottleMiddleware` hinzu, damit jede nicht übersprungene Antwort ihn enthält. |
+| Jeder unbehandelte 500-Fehler öffnet zwei LogBrew-Issues oder schreibt Tracebacks in `wsgi.errors` | Bottle fing die Ausnahme nach `after_request` ab, sodass Fehlerhandler und Middleware beide protokollierten. | Fangen Sie unbehandelte Ausnahmen in `LogBrewBottlePlugin` ab, setzen Sie `environ["logbrew.issue_recorded"] = True` und werfen Sie `bottle.HTTPError(500, "Internal Server Error")`. |
+| Query-Tokens, Header oder Ausnahmedaten erscheinen in Logs oder Issues | `LogBrewLoggingHandler` war am Root-Logger oder `waitress` befestigt oder roher `HTTPError.body`-Text wurde gesendet. | Befestigen Sie `LogBrewLoggingHandler` nur an `orders.api` mit `propagate = False` und `include_exception_text=False`, und bereinigen Sie Texte mit `sanitize_text(...)`. |
+| Worker-Threads verlieren `traceId` oder Trace-Kontext wandert zwischen gepoolten Threads | Hintergrundaufgaben liefen im `ThreadPoolExecutor` ohne `contextvars`-Kopie oder `use_logbrew_trace` wurde nicht verlassen. | Starten Sie Aufgaben mit `submit_with_trace(...)` und verlassen Sie `use_logbrew_trace` im `finally`-Block des Antwort-Iterators. |
+| Liveness-Probes fluten Traces oder letzte Spans fehlen beim Beenden | `/healthz` oder `/readyz` wurde instrumentiert oder der Prozess beendete sich ohne Flush. | Nehmen Sie `/healthz` in `EXCLUDED_PATHS` auf, setzen Sie `skip_logbrew=True` auf `/readyz` und behalten Sie `atexit.register(self.shutdown)` bei (zusätzlich Gunicorn `worker_exit` bei Prefork-Workern). |
+
+Verwandte Anleitungen: [Falcon](/de/guides/falcon), [Flask](/de/guides/flask), [Quart](/de/guides/quart), [Tornado](/de/guides/tornado), [Litestar](/de/guides/litestar), [Sanic](/de/guides/sanic), [FastAPI](/de/guides/fastapi), [Django](/de/guides/django), [Dramatiq](/de/guides/dramatiq), [Arq](/de/guides/arq), [RQ](/de/guides/rq), [Gunicorn](/de/guides/gunicorn), [Uvicorn](/de/guides/uvicorn), [Python-Logging](/de/guides/python-logging), [Pytest](/de/guides/pytest), [SQLAlchemy](/de/guides/sqlalchemy), [Sichere Erfassung](/de/guides/safe-capture), [Einrichtung prüfen](/de/guides/verify-setup), [CLI verwenden](/de/guides/cli) und [KI-Agent mit MCP verbinden](/de/guides/mcp).
+
+</section>
