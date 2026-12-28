@@ -1,0 +1,573 @@
+---
+title: "Python aiohttp 日志、链路追踪与错误监控"
+sidebarTitle: "aiohttp"
+description: "使用 logbrew-sdk 0.1.38 观测 Python aiohttp 3.14 异步 Web 应用。通过中间件采集 route.resource.canonical 路由模板、contextvars 后台任务链路、4xx 警告、脱敏 5xx 聚合问题与优雅停机刷新。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供慷慨的免费套餐，无需绑定银行卡。
+
+Python [aiohttp](https://docs.aiohttp.org/) (3.14.5) 异步 Web 服务器运行在 `asyncio` 之上，通过 `aiohttp.web.Application` 处理 HTTP 路由和中间件。若缺少专门埋点，Span 会记录类似 `/api/v1/orders/ord_42` 的高基数原始路径，错误响应会丢失出站 W3C `traceparent` 请求头，默认访问日志会泄露查询令牌或 `Authorization` 头，预期的 4xx `web.HTTPException` 响应会触发嘈杂告警，未捕获的 500 异常会从链式异常中暴露凭据，且进程关闭时可能在后台任务完成或缓冲遥测刷新前直接退出。将 aiohttp 中间件（`logbrew_middleware`）与带类型的 `web.AppKey` 和 `web.RequestKey` 存储、`on_startup` 和 `on_cleanup` 钩子以及 `logbrew-sdk` (0.1.38) 组合使用，可输出低基数的 `route.resource.canonical` 路由模板（未匹配 404 或 405 路径回退为 `"/unmatched"`），通过 `contextvars` 将 W3C `traceparent` 传播到子协程与后台 `asyncio.Task`，将 4xx 错误记为 `warning` 日志且零问题，为 5xx 故障创建单条脱敏聚合问题，跳过 `/healthz` 和排除的探针路由，并在停机时干净排空待处理任务与 HTTP 批次。
+
+| aiohttp 信号 | 推荐模式 | 去向 | 捕获内容 |
+| --- | --- | --- | --- |
+| 路由模板与 Span | 在 `logbrew_middleware` 中读取 `request.match_info.route.resource.canonical`（回退 `"/unmatched"`） | 追踪、指标 | 请求 Span 与 `http.server.duration` 直方图，避免原始 ID 引起基数膨胀 |
+| W3C `traceparent` 与 `contextvars` | `create_logbrew_trace_context`、`use_logbrew_trace`、`spawn_background_task` 与 `TraceContextFilter` | 追踪、日志 | 将入站 `traceId` 关联到响应头、子协程、后台任务与错误中 |
+| 4xx 警告与 5xx 问题区分 | 在 `logbrew_middleware` 中结合 `ISSUE_RECORDED_KEY` 捕获 `web.HTTPException` 与 `Exception` | 日志、问题 | 4xx 仅记录警告日志且零问题；5xx 记录错误日志并创建单条聚合问题 |
+| PII 与凭据脱敏 | `sanitize_text(...)`、`include_exception_text=False`、`message="[redacted]"` 与 `"/unmatched"` 规范化 | 日志、问题 | 过滤 `Authorization`、`Bearer`、`api_key`、`password`、邮箱、未匹配原始路径及链式凭据 |
+| 健康检查排除 | 在中间件开始追踪前检查 `EXCLUDED_PATHS` 与 `EXCLUDED_ROUTES` | 追踪、指标、日志 | 丢弃 Kubernetes 与负载均衡探针，保持零遥测噪音 |
+| 优雅停机刷新 | `app.on_startup` 按 PID 初始化，`app.on_cleanup` 等待已追踪任务后执行 `asyncio.to_thread(runtime.shutdown)` | 日志、追踪、指标、问题 | 每个工作进程独立客户端，退出前完整排空后台任务与 HTTP 批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请准备 Python 3.10 或更高版本、`aiohttp` (3.14.5) 与 `logbrew-sdk` (0.1.38)。使用 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目与 `server` 上报密钥，密钥范围见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。将 `LOGBREW_SERVER_API_KEY` 保存在密钥管理器或仅属主可读的 0600 文件中，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "aiohttp>=3.14.5" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+当 `LogBrewClient.create(...)` 省略 `api_key` 时，SDK 会自动从环境变量读取 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 aiohttp 中间件、类型键、作用域日志与停机刷新</h2>
+
+保存 `pyproject.toml`、`app.py` 与 `observability.py`。使用 `python3 app.py` 启动服务（内部调用 `web.run_app(..., access_log=None)`，避免访问日志泄露原始查询字符串），使每个工作进程在 `app.on_startup` 初始化 PID 作用域的 `LogBrewAiohttpRuntime`，并在 `app.on_cleanup` 刷新缓冲遥测。
+
+- **中间件与路由模板（`logbrew_middleware`）：** 将 `logbrew_middleware` 插入 `app.middlewares` 的索引 `0`，在一个 `with use_logbrew_trace(trace):` 代码块内包裹所有请求处理器与 `SystemRoute` 错误。它在处理前跳过 `EXCLUDED_PATHS` 和 `EXCLUDED_ROUTES`，解析入站 `traceparent`，为每个 2xx、4xx 和 5xx 响应附加出站 `traceparent`，读取 `request.match_info.route.resource.canonical`（存在 `match_info.http_exception` 时返回 `"/unmatched"`），并在 `finally` 中上报 `GET /api/v1/orders/{order_id}` Span 与 `http.server.duration` 直方图。
+- **异常处理（`web.HTTPException` 与 `Exception`）：** 在 `aiohttp` 中，`web.HTTPException` 同时继承自 `web.StreamResponse` 和 `Exception`，且未匹配的 404 或 405 路径会由 `SystemRoute` 抛出该异常。先捕获 `web.HTTPException`，将 4xx 响应以 `warning`（`aiohttp.http_error`）记录且不创建问题，将未匹配 404 规范化为 `"Route not found"`，并用 `sanitize_text(...)` 清洗 `exc.text` 或 `exc.reason`。对 5xx `HTTPException` 和未捕获 `Exception`，设置 `request[ISSUE_RECORDED_KEY] = True`，以 `error` 记录 `aiohttp.server_exception`，通过 `create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")` 创建单条聚合问题并确保 `exceptionChain` 每项标记为 `messageState: "redacted"`，然后返回带 `traceparent` 的 JSON 500 响应。由于 `asyncio.CancelledError` 继承自 `BaseException`，`except Exception` 不会吞掉任务取消信号。
+- **作用域日志与异步任务传播：** 仅将 `LogBrewLoggingHandler` 挂载到应用日志器（`orders.api`），设置 `propagate = False` 与 `include_exception_text=False`，切勿挂载到根日志器、`aiohttp.access` 或 `aiohttp.server`。使用 `TraceContextFilter` 写入 `traceId`、`spanId` 并脱敏消息。由于 Python 会把 `contextvars` 复制到子任务，`asyncio.create_task(...)` 与 `spawn_background_task(app, ...)` 均会自动继承请求链路，而 `web.AppKey` 和 `web.RequestKey` 可消除 `NotAppKeyWarning`。
+- **健康检查与停机刷新：** 将 `/healthz` 加入 `EXCLUDED_PATHS`，将 `"readyz"` 等探针路由名加入 `EXCLUDED_ROUTES`，避免探针产生任何遥测。`app.on_startup` 启动按 PID 隔离的 `LogBrewClient`，`app.on_cleanup` 先等待 `app[BG_TASKS_KEY]` 中的待完成任务（限时 5 秒），再执行 `await asyncio.to_thread(runtime.shutdown)`，在不阻塞事件循环的情况下刷新最后一批 HTTP 数据。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "aiohttp>=3.14.5",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from aiohttp import web
+from logbrew_sdk import set_logbrew_user
+
+from observability import (
+    LogBrewAiohttpRuntime,
+    attach_logbrew,
+    spawn_background_task,
+)
+
+logger = logging.getLogger("orders.api")
+
+
+async def _load_order_details(order_id: str) -> dict[str, object]:
+    await asyncio.sleep(0)
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+async def _audit_order_async(order_id: str) -> None:
+    await asyncio.sleep(0.01)
+    logger.info("order.audited", extra={"orderId": order_id})
+
+
+async def healthz_handler(_request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok"})
+
+
+async def readyz_handler(_request: web.Request) -> web.Response:
+    return web.json_response({"status": "ready"})
+
+
+async def get_order_handler(request: web.Request) -> web.Response:
+    order_id = request.match_info["order_id"]
+    # Bind only an opaque app-owned user ID; never pass an email address or name.
+    set_logbrew_user("acct_opaque_42")
+    if order_id == "bad":
+        raise web.HTTPBadRequest(text="Invalid order format")
+    if order_id == "missing":
+        raise web.HTTPNotFound(text="Order not found")
+    if order_id == "boom":
+        raise RuntimeError("Upstream payment gateway timeout")
+    payload = await asyncio.create_task(_load_order_details(order_id))
+    spawn_background_task(request.app, _audit_order_async(order_id))
+    return web.json_response(payload)
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> web.Application:
+    app = web.Application()
+    runtime = LogBrewAiohttpRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    attach_logbrew(app, runtime)
+    app.router.add_get("/healthz", healthz_handler, name="healthz")
+    app.router.add_get("/readyz", readyz_handler, name="readyz")
+    app.router.add_get("/api/v1/orders/{order_id}", get_order_handler, name="order_detail")
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(create_app(), host="127.0.0.1", port=8000, access_log=None)
+```
+
+```python observability.py
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
+
+from aiohttp import web
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+AIOHTTP_VERSION = "3.14.5"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+EXCLUDED_ROUTES = frozenset({"readyz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+RUNTIME_KEY: web.AppKey[LogBrewAiohttpRuntime] = web.AppKey("logbrew_runtime", object)
+BG_TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("logbrew_bg_tasks", set)
+WARN_LOGGED_KEY: web.RequestKey[bool] = web.RequestKey("logbrew_warn_logged", bool)
+ISSUE_RECORDED_KEY: web.RequestKey[bool] = web.RequestKey("logbrew_issue_recorded", bool)
+
+
+def sanitize_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    if not text:
+        return ""
+    line = text.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _route_template(request: web.Request) -> str:
+    match_info = request.match_info
+    if getattr(match_info, "http_exception", None) is not None:
+        return "/unmatched"
+    route = getattr(match_info, "route", None)
+    resource = getattr(route, "resource", None) if route is not None else None
+    canonical = getattr(resource, "canonical", None) if resource is not None else None
+    if canonical:
+        return str(canonical)
+    return "/unmatched"
+
+
+def _is_skipped(request: web.Request) -> bool:
+    if request.path in EXCLUDED_PATHS:
+        return True
+    route = getattr(request.match_info, "route", None)
+    if route is not None and getattr(route, "name", None) in EXCLUDED_ROUTES:
+        return True
+    return False
+
+
+def spawn_background_task(app: web.Application, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+    task: asyncio.Task[Any] = asyncio.create_task(coro)
+    tasks = app[BG_TASKS_KEY]
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return task
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewAiohttpRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "aiohttp", "version": AIOHTTP_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "aiohttp.log", "framework": "aiohttp"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+def _record_server_exception(
+    runtime: LogBrewAiohttpRuntime,
+    request: web.Request,
+    exc: BaseException,
+    *,
+    status_code: int = 500,
+    mechanism: str = "aiohttp.middleware",
+    handled: bool = False,
+) -> None:
+    if request.get(ISSUE_RECORDED_KEY):
+        return
+    route = _route_template(request)
+    method = request.method.upper()
+    now, ev_id = _utc_now(), uuid.uuid4().hex
+    meta = {
+        "source": mechanism,
+        "framework": "aiohttp",
+        "httpMethod": method,
+        "routeTemplate": route,
+        "statusCode": status_code,
+        "errorType": type(exc).__name__,
+    }
+    request[ISSUE_RECORDED_KEY] = True
+    runtime.client.log(
+        f"aio_exc_log_{ev_id}",
+        now,
+        {
+            "message": "aiohttp.server_exception",
+            "level": "error",
+            "logger": mechanism,
+            "metadata": meta,
+        },
+    )
+    runtime.client.issue(
+        f"aio_exc_iss_{ev_id}",
+        now,
+        create_issue_attributes_from_exception(
+            exc,
+            title=f"{type(exc).__name__}: {method} {route}",
+            message=sanitize_text(str(exc)) or "[redacted]",
+            mechanism=mechanism,
+            handled=handled,
+            metadata=meta,
+        ),
+    )
+
+
+@web.middleware
+async def logbrew_middleware(
+    request: web.Request,
+    handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+) -> web.StreamResponse:
+    if _is_skipped(request):
+        return await handler(request)
+
+    runtime = request.app[RUNTIME_KEY]
+    runtime.start()
+    request[WARN_LOGGED_KEY] = False
+    request[ISSUE_RECORDED_KEY] = False
+
+    incoming = request.headers.get("traceparent")
+    try:
+        trace = create_logbrew_trace_context(incoming)
+    except Exception:
+        trace = create_logbrew_trace_context()
+
+    traceparent_value = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+    start = time.perf_counter()
+    status_code = 500
+
+    with use_logbrew_trace(trace):
+        try:
+            response = await handler(request)
+            status_code = int(response.status)
+            response.headers["traceparent"] = traceparent_value
+            return response
+        except web.HTTPException as exc:
+            status_code = int(exc.status)
+            route = _route_template(request)
+            method = request.method.upper()
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "aiohttp.http_exception",
+                "framework": "aiohttp",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status_code,
+                "errorType": type(exc).__name__,
+            }
+            if 400 <= status_code < 500:
+                request[WARN_LOGGED_KEY] = True
+                safe_reason = (
+                    "Route not found"
+                    if route == "/unmatched" and status_code == 404
+                    else (sanitize_text(exc.text or exc.reason) or "Client error")
+                )
+                runtime.client.log(
+                    f"aio_http_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "aiohttp.http_error",
+                        "level": "warning",
+                        "logger": "aiohttp.http_exception",
+                        "metadata": {**meta, "reason": safe_reason},
+                    },
+                )
+                resp = web.json_response({"detail": safe_reason}, status=status_code)
+                resp.headers["traceparent"] = traceparent_value
+                return resp
+
+            _record_server_exception(
+                runtime,
+                request,
+                exc,
+                status_code=status_code,
+                mechanism="aiohttp.http_exception",
+                handled=True,
+            )
+            resp = web.json_response({"detail": "Internal Server Error"}, status=status_code)
+            resp.headers["traceparent"] = traceparent_value
+            return resp
+        except Exception as exc:
+            status_code = 500
+            _record_server_exception(
+                runtime,
+                request,
+                exc,
+                status_code=500,
+                mechanism="aiohttp.middleware",
+                handled=False,
+            )
+            resp = web.json_response({"detail": "Internal Server Error"}, status=500)
+            resp.headers["traceparent"] = traceparent_value
+            return resp
+        finally:
+            method = request.method.upper()
+            route = _route_template(request)
+            status_class = f"{status_code // 100}xx"
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "aiohttp.request",
+                "framework": "aiohttp",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status_code,
+                "statusClass": status_class,
+            }
+            runtime.client.span(
+                f"aio_span_{ev_id}",
+                now,
+                span_attributes_from_trace_context(
+                    trace,
+                    name=f"{method} {route}",
+                    status="error" if status_code >= 500 else "ok",
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                ),
+            )
+            runtime.client.metric(
+                f"aio_dur_{ev_id}",
+                now,
+                {
+                    "name": "http.server.duration",
+                    "description": "HTTP server request duration for aiohttp routes.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusClass": status_class,
+                    },
+                },
+            )
+            if 400 <= status_code < 500 and not request.get(WARN_LOGGED_KEY):
+                runtime.client.log(
+                    f"aio_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "aiohttp.request.client_error",
+                        "level": "warning",
+                        "logger": "aiohttp.request",
+                        "metadata": meta,
+                    },
+                )
+            elif status_code >= 500 and not request.get(ISSUE_RECORDED_KEY):
+                _record_server_exception(
+                    runtime,
+                    request,
+                    RuntimeError(f"HTTP {status_code} on {route}"),
+                    status_code=status_code,
+                    mechanism="aiohttp.request",
+                    handled=False,
+                )
+
+
+def attach_logbrew(app: web.Application, runtime: LogBrewAiohttpRuntime) -> None:
+    app[RUNTIME_KEY] = runtime
+    app[BG_TASKS_KEY] = set()
+    app.middlewares.insert(0, logbrew_middleware)
+
+    async def _on_startup(_app: web.Application) -> None:
+        runtime.start()
+
+    async def _on_cleanup(_app: web.Application) -> None:
+        pending = list(_app[BG_TASKS_KEY])
+        if pending:
+            await asyncio.wait(pending, timeout=5.0)
+        await asyncio.to_thread(runtime.shutdown)
+
+    app.on_startup.append(_on_startup)
+    app.on_cleanup.append(_on_cleanup)
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线及通过 CLI 或 MCP 验证上报与脱敏</h2>
+
+使用 `pytest`、绑定在 `127.0.0.1` 临时端口的 `aiohttp.web.AppRunner` 与 `TCPSite`，以及本地 `http.server.ThreadingHTTPServer` 收集器对 `attach_logbrew` 与 `LogBrewAiohttpRuntime` 进行离线测试，确保没有任何遥测离开本机。依次向 `/healthz`、排除路由 `/readyz`、两个携带不同入站 W3C `traceparent` 与 `Authorization: Bearer ...` 请求头的并发 `/api/v1/orders/{order_id}?token=qs_secret_777` 请求、包含测试令牌和邮箱的 400 `web.HTTPBadRequest`、包含测试邮箱的已匹配 404 `web.HTTPNotFound`、包含邮箱与 `api_key` 参数的未匹配 404 路径，以及包含测试凭据的 500 链式异常发送请求。调用 `await runner.cleanup()` 触发 `app.on_cleanup` 排空 `BG_TASKS_KEY` 任务并自动刷新 `LogBrewClient`。断言本地收集器收到 `GET /api/v1/orders/{order_id}` Span 与 `http.server.duration` 指标、Span 以及子任务和后台任务日志均保留原始 `traceId`、400 与两个 404 请求仅生成警告日志（`aiohttp.http_error`）且零问题（未匹配路径规范化为 `"/unmatched"` 与 `"Route not found"`）、仅生成一条 `exceptionChain` 全部为 `messageState: "redacted"` 的聚合 5xx 问题、`/healthz` 与 `/readyz` 零事件、零 `NotAppKeyWarning` 警告、零测试凭据泄露。服务端脱敏规则参见 [安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 并启动 aiohttp（`python3 app.py`）后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 检查配置并查询遥测：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+按照 [通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp) 将任意 AI 编程智能体连接到位于 `https://logbrew.co/mcp` 的托管 LogBrew MCP 服务器，即可按请求 `traceId` 关联 `http.server.duration` 抖动、`aiohttp.http_error` 警告、后台任务日志与聚合 5xx 问题。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| Span 与指标名出现 `/api/v1/orders/ord_42` 等高基数路径 | 埋点读取了 `request.path` 而非 `request.match_info.route.resource.canonical`。 | 在 `logbrew_middleware` 中读取 `route.resource.canonical`，并在存在 `match_info.http_exception` 时回退到 `"/unmatched"`。 |
+| 4xx 或 5xx 响应缺少出站 `traceparent` 头 | `web.HTTPException` 或 `Exception` 绕过了设置 `traceparent` 的响应路径。 | 在 `logbrew_middleware` 中同时捕获 `web.HTTPException` 与 `Exception`，并为每个返回的 JSON 响应设置 `resp.headers["traceparent"]`。 |
+| 每次未捕获的 500 错误在 LogBrew 生成两条问题 | `except` 块与 `finally` 块对同一请求重复上报了问题。 | 在 `_record_server_exception` 中设置 `request[ISSUE_RECORDED_KEY] = True`，并在 `finally` 创建兜底问题前先检查该标志。 |
+| 查询令牌、请求头或异常凭据出现在日志或问题中 | `LogBrewLoggingHandler` 挂载到了根日志器或 `aiohttp.access`，或 `web.run_app` 保留了默认访问日志。 | 仅将 `LogBrewLoggingHandler` 挂载到 `orders.api` 并启用 `propagate = False` 与 `include_exception_text=False`，传入 `access_log=None`，并用 `sanitize_text(...)` 脱敏文本。 |
+| 退出时出现 `NotAppKeyWarning` 或后台任务遥测丢失 | 在 `app[...]` 或 `request[...]` 中使用了普通字符串键，或在 `runtime.shutdown()` 前未等待后台任务。 | 改用 `web.AppKey` 与 `web.RequestKey`，用 `spawn_background_task(...)` 追踪任务，并在 `app.on_cleanup` 中先等待 `app[BG_TASKS_KEY]` 再调用 `await asyncio.to_thread(runtime.shutdown)`。 |
+| 健康探针淹没链路追踪，或收到 SIGTERM 时丢失尾部 Span | 对 `/healthz` 或 `/readyz` 进行了埋点，或 `on_cleanup` 未刷新缓冲批次。 | 将 `/healthz` 加入 `EXCLUDED_PATHS`、将 `"readyz"` 加入 `EXCLUDED_ROUTES`，并保持通过 `attach_logbrew` 注册 `app.on_cleanup`。 |
+
+相关指南：[Quart](/zh-Hans/guides/quart)、[Tornado](/zh-Hans/guides/tornado)、[Sanic](/zh-Hans/guides/sanic)、[Pyramid](/zh-Hans/guides/pyramid)、[Bottle](/zh-Hans/guides/bottle)、[Falcon](/zh-Hans/guides/falcon)、[Flask](/zh-Hans/guides/flask)、[Litestar](/zh-Hans/guides/litestar)、[FastAPI](/zh-Hans/guides/fastapi)、[Django](/zh-Hans/guides/django)、[HTTPX](/zh-Hans/guides/httpx)、[Dramatiq](/zh-Hans/guides/dramatiq)、[Arq](/zh-Hans/guides/arq)、[RQ](/zh-Hans/guides/rq)、[Uvicorn](/zh-Hans/guides/uvicorn)、[Gunicorn](/zh-Hans/guides/gunicorn)、[Python 日志](/zh-Hans/guides/python-logging)、[Pytest](/zh-Hans/guides/pytest)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[安全采集](/zh-Hans/guides/safe-capture)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+</section>
