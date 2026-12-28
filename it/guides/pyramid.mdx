@@ -1,0 +1,596 @@
+---
+title: "Logging, tracce ed errori in Python Pyramid"
+sidebarTitle: "Pyramid"
+description: "Osserva app Python Pyramid 2.1 WSGI con Waitress e logbrew-sdk 0.1.38. Traccia matched_route.pattern, avvisi 4xx, problemi 5xx oscurati e atexit."
+---
+
+<section>
+
+LogBrew è una piattaforma di osservabilità per sviluppatori e agenti di programmazione, con un piano gratuito generoso senza carta.
+
+Il framework web WSGI Python [Pyramid](https://trypyramid.com/) (2.1) instrada le richieste in modo sincrono dietro [Waitress](https://docs.pylonsproject.org/projects/waitress/) (3.0.2) o [Gunicorn](https://gunicorn.org/) (27.0.1). Senza strumentazione dedicata, gli span registrano percorsi grezzi ad alta cardinalità come `/api/v1/orders/ord_42`, le risposte di errore perdono l'intestazione in uscita W3C `traceparent`, la gestione errori WSGI predefinita scrive traceback grezzi con credenziali su `wsgi.errors`, le risposte 4xx attese `pyramid.httpexceptions.HTTPException` generano avvisi rumorosi, le eccezioni 500 non gestite espongono segreti da cause concatenate e i processi worker terminano prima di svuotare la telemetria in buffer. Abbina un tween Pyramid (`logbrew_tween_factory`, registrato con `over=EXCVIEW`), viste eccezione JSON (`context=HTTPException` e `context=Exception`) e `logbrew-sdk` (0.1.38) per emettere template di rotta `request.matched_route.pattern` a bassa cardinalità (fallback `"/unmatched"` sui percorsi 404 non abbinati), propagare W3C `traceparent` tramite `contextvars` ai thread `ThreadPoolExecutor`, registrare errori 4xx come `warning` con zero problemi, aprire un singolo problema 5xx raggruppato e oscurato, saltare `/healthz` e le rotte sonda escluse e svuotare i batch HTTP in coda tramite `atexit` o hook di chiusura dei worker.
+
+| Segnale Pyramid | Pattern consigliato | Destinazione | Cosa cattura |
+| --- | --- | --- | --- |
+| Template di rotta e span | Leggi `request.matched_route.pattern` (fallback `"/unmatched"`) in `logbrew_tween_factory` | Tracce, metriche | Span di richiesta e istogrammi `http.server.duration` senza picchi di cardinalità da ID grezzi |
+| W3C `traceparent` e `contextvars` | `create_logbrew_trace_context`, `use_logbrew_trace`, `submit_with_trace` e `TraceContextFilter` | Tracce, log | `traceId` in ingresso collegato a intestazioni di risposta, thread worker ed errori |
+| Avvisi 4xx vs problemi 5xx | Viste eccezione per `HTTPException` ed `Exception` con `logbrew.issue_recorded` | Log, problemi | Log di avviso con zero problemi per 4xx; log di errore più un problema raggruppato per 5xx |
+| Pulizia PII e segreti | `sanitize_text(...)`, `include_exception_text=False`, `message="[redacted]"` e normalizzazione `"/unmatched"` | Log, problemi | Rimuove `Authorization`, `Bearer`, `api_key`, `password`, email, percorsi non abbinati e segreti concatenati |
+| Esclusione health check | `EXCLUDED_PATHS` ed `EXCLUDED_ROUTES` verificati in `logbrew_tween_factory` e viste eccezione | Tracce, metriche, log | Scarta le sonde Kubernetes e load balancer con zero rumore di telemetria |
+| Flush pulito alla chiusura | `LogBrewClient` per PID, `atexit.register(self.shutdown)` e `worker_exit` Gunicorn | Log, tracce, metriche, problemi | Un client per processo worker e batch HTTP finali svuotati in uscita |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Prima di iniziare</h2>
+
+Usa Python 3.10 o successivo, `pyramid` (2.1), `waitress` (3.0.2) e `logbrew-sdk` (0.1.38). Crea un progetto e una chiave di ingestione `server` con la [LogBrew CLI](/it/guides/cli). Consulta [Tipi di chiave di progetto](/it/guides/verify-setup#project-key-kinds) per gli ambiti. Conserva `LOGBREW_SERVER_API_KEY` nel secret manager o in un file 0600 leggibile solo dal proprietario, fuori dal controllo versione.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "pyramid>=2.1" "waitress>=3.0.2" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+Quando ometti `api_key` in `LogBrewClient.create(...)`, l'SDK legge automaticamente `LOGBREW_SERVER_API_KEY` dall'ambiente.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Collegare tween Pyramid, viste eccezione, logging mirato e flush finale</h2>
+
+Salva `pyproject.toml`, `app.py` e `observability.py`. Avvia il server WSGI con `waitress-serve --listen=127.0.0.1:8000 --call app:create_app` (o `gunicorn -b 127.0.0.1:8000 --workers 2 --threads 4 'app:create_app()'`) senza registrare query string grezze, così ogni worker inizializza un `LogBrewPyramidRuntime` per PID e svuota i batch in buffer all'uscita.
+
+- **Tween Pyramid e template di rotta (`logbrew_tween_factory`):** Registra `logbrew_tween_factory` con `over=EXCVIEW` per racchiudere il dispatch URL, l'esecuzione della vista e le viste eccezione in un unico blocco `with use_logbrew_trace(trace):`. Controlla `EXCLUDED_PATHS` prima di operare, analizza il `traceparent` in ingresso, aggiunge `traceparent` in uscita a ogni risposta non esclusa (incluse le risposte 4xx e 5xx restituite da `EXCVIEW`), legge `request.matched_route.pattern` (fallback `"/unmatched"` se nessuna rotta corrisponde) ed emette span `GET /api/v1/orders/{order_id}` e istogrammi `http.server.duration` in `finally`.
+- **Viste eccezione (`_http_exception_view` e `_unhandled_exception_view`):** Registra viste eccezione JSON per `context=HTTPException` e `context=Exception` dentro `attach_logbrew(config, runtime)`. `_http_exception_view` registra le risposte 4xx `HTTPException` a livello `warning` (`pyramid.http_error`) con zero problemi, normalizza le rotte 404 non abbinate a `"Route not found"` e pulisce `exc.detail` con `sanitize_text(...)`. `_unhandled_exception_view` imposta `request.environ["logbrew.issue_recorded"] = True`, registra `pyramid.server_exception` a livello `error`, apre un problema raggruppato tramite `create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")` con `messageState: "redacted"` lungo `exceptionChain` e restituisce JSON 500 senza esporre traceback su `wsgi.errors`.
+- **Logging mirato e propagazione ai thread worker:** Collega `LogBrewLoggingHandler` solo al logger dell'applicazione (`orders.api`) con `propagate = False` e `include_exception_text=False`, mai al logger radice né a `waitress`. Usa `TraceContextFilter` per allegare `traceId` e `spanId` e ripulire i messaggi, e invia i job `ThreadPoolExecutor` tramite `submit_with_trace(...)` (`contextvars.copy_context().run(...)`) affinché i thread in background mantengano il contesto di traccia e utente.
+- **Health check e flush finale:** Elenca `/healthz` in `EXCLUDED_PATHS` e i nomi di rotta sonda come `"readyz"` in `EXCLUDED_ROUTES` per non emettere telemetria dalle sonde di salute. `LogBrewPyramidRuntime` inizializza un `LogBrewClient` per PID in modo differito per ciascun worker e registra `atexit.register(self.shutdown)` per scollegare il gestore e svuotare i batch HTTP finali; con worker prefork Gunicorn puoi anche chiamare `wsgi_app.runtime.shutdown()` in un hook `worker_exit`.
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "pyramid>=2.1",
+  "waitress>=3.0.2",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from logbrew_sdk import set_logbrew_user
+from pyramid.config import Configurator
+from pyramid.httpexceptions import HTTPBadRequest, HTTPNotFound
+from pyramid.request import Request
+
+from observability import (
+    LogBrewPyramidRuntime,
+    attach_logbrew,
+    submit_with_trace,
+)
+
+logger = logging.getLogger("orders.api")
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="orders-worker")
+
+
+def _load_order_details(order_id: str) -> dict[str, object]:
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+def _audit_order_worker(order_id: str) -> None:
+    time.sleep(0.01)
+    logger.info("order.audited", extra={"orderId": order_id})
+
+
+def healthz_view(request: Request) -> dict[str, str]:
+    return {"status": "ok"}
+
+
+def readyz_view(request: Request) -> dict[str, str]:
+    return {"status": "ready"}
+
+
+def get_order_view(request: Request) -> dict[str, object]:
+    order_id = request.matchdict["order_id"]
+    # Bind only an opaque app-owned user ID; never pass an email address or name.
+    set_logbrew_user("acct_opaque_42")
+    if order_id == "bad":
+        raise HTTPBadRequest(detail="Invalid order format")
+    if order_id == "missing":
+        raise HTTPNotFound(detail="Order not found")
+    if order_id == "boom":
+        raise RuntimeError("Upstream payment gateway timeout")
+    payload = _load_order_details(order_id)
+    submit_with_trace(_executor, _audit_order_worker, order_id).result(timeout=5)
+    return payload
+
+
+def create_app(
+    global_config: dict[str, Any] | None = None,
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+    register_atexit: bool = True,
+) -> Any:
+    runtime = LogBrewPyramidRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+        register_atexit=register_atexit,
+    )
+    with Configurator() as config:
+        attach_logbrew(config, runtime)
+        config.add_route("healthz", "/healthz")
+        config.add_view(healthz_view, route_name="healthz", request_method="GET", renderer="json")
+        config.add_route("readyz", "/readyz")
+        config.add_view(readyz_view, route_name="readyz", request_method="GET", renderer="json")
+        config.add_route("order_detail", "/api/v1/orders/{order_id}")
+        config.add_view(get_order_view, route_name="order_detail", request_method="GET", renderer="json")
+        wsgi_app = config.make_wsgi_app()
+    wsgi_app.runtime = runtime
+    return wsgi_app
+```
+
+```python observability.py
+from __future__ import annotations
+
+import atexit
+import contextvars
+import logging
+import os
+import re
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from pyramid.config import Configurator
+from pyramid.httpexceptions import HTTPException
+from pyramid.request import Request
+from pyramid.response import Response
+from pyramid.tweens import EXCVIEW
+
+PYRAMID_VERSION = "2.1"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+EXCLUDED_ROUTES = frozenset({"readyz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    if not text:
+        return ""
+    line = text.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _route_template(request: Request) -> str:
+    matched = getattr(request, "matched_route", None)
+    pattern = getattr(matched, "pattern", None)
+    if pattern:
+        return str(pattern)
+    return "/unmatched"
+
+
+def _is_skipped(request: Request) -> bool:
+    if request.environ.get("logbrew.skip"):
+        return True
+    if request.path in EXCLUDED_PATHS:
+        return True
+    matched = getattr(request, "matched_route", None)
+    return bool(matched is not None and getattr(matched, "name", None) in EXCLUDED_ROUTES)
+
+
+def submit_with_trace(
+    executor: ThreadPoolExecutor,
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Future[Any]:
+    ctx = contextvars.copy_context()
+    return executor.submit(ctx.run, fn, *args, **kwargs)
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewPyramidRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+        register_atexit: bool = True,
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+        if register_atexit:
+            atexit.register(self.shutdown)
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "pyramid", "version": PYRAMID_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "pyramid.log", "framework": "pyramid"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+def _record_server_exception(
+    runtime: LogBrewPyramidRuntime,
+    request: Request,
+    exc: BaseException,
+    *,
+    status_code: int = 500,
+    mechanism: str = "pyramid.exception_view",
+    handled: bool = False,
+) -> None:
+    if _is_skipped(request) or request.environ.get("logbrew.issue_recorded"):
+        return
+    route = _route_template(request)
+    method = request.method.upper()
+    now, ev_id = _utc_now(), uuid.uuid4().hex
+    meta = {
+        "source": mechanism,
+        "framework": "pyramid",
+        "httpMethod": method,
+        "routeTemplate": route,
+        "statusCode": status_code,
+        "errorType": type(exc).__name__,
+    }
+    request.environ["logbrew.issue_recorded"] = True
+    runtime.client.log(
+        f"pyr_exc_log_{ev_id}",
+        now,
+        {
+            "message": "pyramid.server_exception",
+            "level": "error",
+            "logger": mechanism,
+            "metadata": meta,
+        },
+    )
+    runtime.client.issue(
+        f"pyr_exc_iss_{ev_id}",
+        now,
+        create_issue_attributes_from_exception(
+            exc,
+            title=f"{type(exc).__name__}: {method} {route}",
+            message=sanitize_text(str(exc)) or "[redacted]",
+            mechanism=mechanism,
+            handled=handled,
+            metadata=meta,
+        ),
+    )
+
+
+def logbrew_tween_factory(
+    handler: Callable[[Request], Response],
+    registry: Any,
+) -> Callable[[Request], Response]:
+    runtime: LogBrewPyramidRuntime = registry.settings["logbrew.runtime"]
+
+    def logbrew_tween(request: Request) -> Response:
+        if request.path in EXCLUDED_PATHS:
+            request.environ["logbrew.skip"] = True
+            return handler(request)
+
+        runtime.start()
+        request.environ["logbrew.skip"] = False
+        request.environ["logbrew.warn_logged"] = False
+        request.environ["logbrew.issue_recorded"] = False
+
+        incoming = request.headers.get("traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+
+        traceparent_value = create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id)
+        start = time.perf_counter()
+        status_code = 500
+
+        with use_logbrew_trace(trace):
+            try:
+                response = handler(request)
+                status_code = int(getattr(response, "status_int", 200))
+                if not _is_skipped(request):
+                    response.headers["traceparent"] = traceparent_value
+                return response
+            except Exception as exc:
+                status_code = 500
+                _record_server_exception(
+                    runtime,
+                    request,
+                    exc,
+                    status_code=500,
+                    mechanism="pyramid.tween",
+                    handled=False,
+                )
+                raise
+            finally:
+                if not _is_skipped(request):
+                    method = request.method.upper()
+                    route = _route_template(request)
+                    status_class = f"{status_code // 100}xx"
+                    duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    now, ev_id = _utc_now(), uuid.uuid4().hex
+                    meta: dict[str, Any] = {
+                        "source": "pyramid.request",
+                        "framework": "pyramid",
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusCode": status_code,
+                        "statusClass": status_class,
+                    }
+                    runtime.client.span(
+                        f"pyr_span_{ev_id}",
+                        now,
+                        span_attributes_from_trace_context(
+                            trace,
+                            name=f"{method} {route}",
+                            status="error" if status_code >= 500 else "ok",
+                            duration_ms=duration_ms,
+                            metadata=meta,
+                        ),
+                    )
+                    runtime.client.metric(
+                        f"pyr_dur_{ev_id}",
+                        now,
+                        {
+                            "name": "http.server.duration",
+                            "description": "HTTP server request duration for Pyramid routes.",
+                            "kind": "histogram",
+                            "value": duration_ms,
+                            "unit": "ms",
+                            "temporality": "delta",
+                            "metadata": {
+                                "httpMethod": method,
+                                "routeTemplate": route,
+                                "statusClass": status_class,
+                            },
+                        },
+                    )
+                    if 400 <= status_code < 500 and not request.environ.get("logbrew.warn_logged"):
+                        runtime.client.log(
+                            f"pyr_warn_{ev_id}",
+                            now,
+                            {
+                                "message": "pyramid.request.client_error",
+                                "level": "warning",
+                                "logger": "pyramid.request",
+                                "metadata": meta,
+                            },
+                        )
+                    elif status_code >= 500 and not request.environ.get("logbrew.issue_recorded"):
+                        _record_server_exception(
+                            runtime,
+                            request,
+                            RuntimeError(f"HTTP {status_code} on {route}"),
+                            status_code=status_code,
+                            mechanism="pyramid.request",
+                            handled=False,
+                        )
+
+    return logbrew_tween
+
+
+def _http_exception_view(exc: HTTPException, request: Request) -> dict[str, str]:
+    runtime: LogBrewPyramidRuntime = request.registry.settings["logbrew.runtime"]
+    status = int(getattr(exc, "status_int", 500))
+    route = _route_template(request)
+    method = request.method.upper()
+    request.response.status_int = status
+
+    if not _is_skipped(request):
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "pyramid.http_exception",
+            "framework": "pyramid",
+            "httpMethod": method,
+            "routeTemplate": route,
+            "statusCode": status,
+            "errorType": type(exc).__name__,
+        }
+        if 400 <= status < 500:
+            request.environ["logbrew.warn_logged"] = True
+            safe_reason = (
+                "Route not found"
+                if route == "/unmatched" and status == 404
+                else (sanitize_text(exc.detail) or "Client error")
+            )
+            runtime.client.log(
+                f"pyr_http_warn_{ev_id}",
+                now,
+                {
+                    "message": "pyramid.http_error",
+                    "level": "warning",
+                    "logger": "pyramid.http_exception",
+                    "metadata": {**meta, "reason": safe_reason},
+                },
+            )
+            return {"detail": safe_reason}
+
+        _record_server_exception(
+            runtime,
+            request,
+            exc,
+            status_code=status,
+            mechanism="pyramid.http_exception",
+            handled=True,
+        )
+
+    detail = "Route not found" if route == "/unmatched" and status == 404 else "Internal Server Error"
+    return {"detail": detail}
+
+
+def _unhandled_exception_view(exc: Exception, request: Request) -> dict[str, str]:
+    runtime: LogBrewPyramidRuntime = request.registry.settings["logbrew.runtime"]
+    request.response.status_int = 500
+    _record_server_exception(
+        runtime,
+        request,
+        exc,
+        status_code=500,
+        mechanism="pyramid.exception_view",
+        handled=False,
+    )
+    return {"detail": "Internal Server Error"}
+
+
+def attach_logbrew(config: Configurator, runtime: LogBrewPyramidRuntime) -> None:
+    config.registry.settings["logbrew.runtime"] = runtime
+    config.add_tween("observability.logbrew_tween_factory", over=EXCVIEW)
+    config.add_view(_http_exception_view, context=HTTPException, renderer="json")
+    config.add_view(_unhandled_exception_view, context=Exception, renderer="json")
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verificare invio e oscuramento offline e con CLI o MCP</h2>
+
+Testa `attach_logbrew` e `LogBrewPyramidRuntime` offline con `pytest`, Waitress (`waitress.server.create_server`) su `127.0.0.1` su porta effimera e un collettore locale `http.server.ThreadingHTTPServer` così nessuna telemetria esce dalla macchina. Invia richieste a `/healthz`, la rotta esclusa `/readyz`, `/api/v1/orders/ord_42?token=qs_secret_777` con intestazioni W3C `traceparent` e `Authorization: Bearer ...`, un `HTTPBadRequest` 400 con token bearer ed email sintetici, un `HTTPNotFound` 404 abbinato con email sintetica, un percorso 404 non abbinato con email e query `api_key`, e un'eccezione 500 concatenata con credenziali sintetiche. Esegui anche due richieste concorrenti con intestazioni `traceparent` distinte per verificare l'isolamento `contextvars` tra thread `ThreadPoolExecutor` e verifica che `atexit` svuoti automaticamente gli eventi in buffer all'uscita del processo. Controlla che il collettore locale riceva span `GET /api/v1/orders/{order_id}` e metriche `http.server.duration`, il `traceId` originario negli span e nei log dei thread worker, log di avviso (`pyramid.http_error`) con zero problemi per 400 ed entrambi i 404 (normalizzando i percorsi non abbinati in `"/unmatched"` con `"Route not found"`), un solo problema 5xx raggruppato con `messageState: "redacted"` in `exceptionChain`, zero eventi per `/healthz` o `/readyz` e zero segreti sintetici. Vedi [Acquisizione sicura](/it/guides/safe-capture) per le regole di oscuramento lato server.
+
+Dopo aver avviato Pyramid con Waitress (`waitress-serve --listen=127.0.0.1:8000 --call app:create_app`) e impostato `LOGBREW_SERVER_API_KEY`, verifica la configurazione e interroga la telemetria con la [LogBrew CLI](/it/guides/cli):
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+Collega qualsiasi agente di programmazione al server MCP ospitato di LogBrew su `https://logbrew.co/mcp` tramite [Collega un agente IA con MCP](/it/guides/mcp) per correlare picchi `http.server.duration`, avvisi `pyramid.http_error`, log dei thread worker e problemi 5xx raggruppati al `traceId` della richiesta.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Risoluzione dei problemi</h2>
+
+| Sintomo | Causa | Soluzione |
+| --- | --- | --- |
+| Nomi di span e metriche ad alta cardinalità come `/api/v1/orders/ord_42` | La telemetria leggeva `request.path` o `PATH_INFO` invece di `request.matched_route.pattern`. | Leggi `request.matched_route.pattern` in `logbrew_tween_factory` con fallback `"/unmatched"` quando `matched_route` è `None`. |
+| L'intestazione `traceparent` in uscita scompare nelle risposte 4xx o 5xx | Il tween era registrato con `under=EXCVIEW` e le viste eccezione rispondevano fuori dal tween. | Registra `logbrew_tween_factory` con `over=EXCVIEW` affinché imposti `response.headers["traceparent"]` su ogni risposta 2xx, 4xx e 5xx non esclusa. |
+| Ogni errore 500 non gestito apre due problemi LogBrew o scrive traceback su `wsgi.errors` | Sia la vista eccezione sia il tween registravano lo stesso errore, oppure nessuna vista `context=Exception` lo intercettava. | Registra `_unhandled_exception_view` per `context=Exception` e imposta `request.environ["logbrew.issue_recorded"] = True` prima di restituire JSON 500. |
+| Token di query, intestazioni o segreti di eccezione compaiono in log o problemi | `LogBrewLoggingHandler` era collegato al logger radice o a `waitress`, oppure veniva inviato `exc.detail` grezzo. | Collega `LogBrewLoggingHandler` solo a `orders.api` con `propagate = False` e `include_exception_text=False`, e pulisci il testo con `sanitize_text(...)`. |
+| I thread worker perdono `traceId` o il contesto di traccia trapela tra thread del pool | I job in background giravano su `ThreadPoolExecutor` senza copiare `contextvars`, oppure `use_logbrew_trace` non avvolgeva la richiesta. | Avvia i job con `submit_with_trace(...)` e racchiudi `handler(request)` in `with use_logbrew_trace(trace):` dentro `logbrew_tween_factory`. |
+| Le sonde di salute intasano le tracce o gli span finali spariscono in uscita | `/healthz` o `/readyz` era strumentato, oppure il processo terminava senza svuotare i batch in coda. | Inserisci `/healthz` in `EXCLUDED_PATHS`, `"readyz"` in `EXCLUDED_ROUTES`, e mantieni `atexit.register(self.shutdown)` (oltre a `worker_exit` Gunicorn con worker prefork). |
+
+Guide correlate: [Bottle](/it/guides/bottle), [Falcon](/it/guides/falcon), [Flask](/it/guides/flask), [Quart](/it/guides/quart), [Tornado](/it/guides/tornado), [Litestar](/it/guides/litestar), [Sanic](/it/guides/sanic), [FastAPI](/it/guides/fastapi), [Django](/it/guides/django), [Dramatiq](/it/guides/dramatiq), [Arq](/it/guides/arq), [RQ](/it/guides/rq), [Gunicorn](/it/guides/gunicorn), [Uvicorn](/it/guides/uvicorn), [Logging in Python](/it/guides/python-logging), [Pytest](/it/guides/pytest), [SQLAlchemy](/it/guides/sqlalchemy), [Acquisizione sicura](/it/guides/safe-capture), [Verifica la configurazione](/it/guides/verify-setup), [Usa la CLI](/it/guides/cli) e [Collega un agente IA con MCP](/it/guides/mcp).
+
+</section>
