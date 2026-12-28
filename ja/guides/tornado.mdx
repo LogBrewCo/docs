@@ -1,0 +1,564 @@
+---
+title: "Python Tornado のログ、トレース、エラー監視"
+sidebarTitle: "Tornado"
+description: "Python Tornado 6.6 非同期アプリを logbrew-sdk 0.1.38 で監視します。RequestHandler ルート、W3C traceparent と contextvars コルーチン伝播、HTTPError 5xx、安全な終了処理を解説します。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティ基盤で、カード不要の充実した無料枠を備えています。
+
+Python [Tornado](https://www.tornadoweb.org/) (6.6.2) 非同期 Web サーバーは、`asyncio` イベントループ上の `RequestHandler` フック（`prepare`、`log_exception`、`write_error`、`on_finish`）で並列 HTTP リクエストを処理します。専用の計装を行わないと、スパンに `/api/v1/orders/ord_42` のような生の高カーディナリティパスが記録され、`send_error()` が `self.clear()` を呼んでエラー応答から送信 W3C `traceparent` ヘッダーを削除し、Tornado 標準の `log_exception` がクエリトークンやヘッダーを含む `repr(self.request)` を `tornado.application` へ出力し、想定内の 4xx `HTTPError` が不要なアラートを鳴らし、未処理の 500 エラーが連鎖例外の機密情報を漏えいさせ、サーバー停止時にバッファ済みバッチが失われます。`RequestHandler` を継承した `LogBrewRequestHandler` と `default_handler_class` に登録する `LogBrewNotFoundHandler` を `logbrew-sdk` (0.1.38) と組み合わせ、低カーディナリティのルートテンプレート出力、`contextvars` 子コルーチン（`asyncio.create_task`）への W3C `traceparent` 伝播、課題ゼロでの 4xx `warning` ログ、5xx 時のマスク済みグループ化課題 1 件の起票、`/healthz` 除外、停止時のキュー送信完了を実装します。
+
+| Tornado シグナル | 推奨パターン | 送信先 | 捕捉対象 |
+| --- | --- | --- | --- |
+| ルートテンプレートとスパン | `on_finish` で `route_template`（フォールバック `ROUTE_TEMPLATE`、次に `"/unmatched"`）を読む `LogBrewRequestHandler` | トレース、メトリクス | 生 ID によるカーディナリティ急増を防いだリクエストスパンと `http.server.duration` ヒストグラム |
+| W3C `traceparent` と `contextvars` | `create_logbrew_trace_context`、`use_logbrew_trace`、`TraceContextFilter`、`write_error` でのヘッダー再設定 | トレース、ログ | 応答ヘッダー、`asyncio.create_task` コルーチン、エラー応答を貫く受信 `traceId` 相関 |
+| 4xx 警告と 5xx 課題 | `HTTPError` ステータスと `_logbrew_issue_recorded` ガードを確認する `log_exception` オーバーライド | ログ、課題 | 4xx は課題ゼロの警告ログ、5xx はエラーログと 1 件のグループ化課題 |
+| PII と機密情報のマスク | `sanitize_text(...)`、`include_exception_text=False`、`message="[redacted]"`、`LogBrewNotFoundHandler` | ログ、課題 | `Authorization`、`Bearer`、`api_key`、`password`、メールアドレス、未一致の生パス、連鎖例外の機密を除去 |
+| ヘルスチェック除外 | `HealthHandler` の `EXCLUDED_PATHS` と `SKIP_LOGBREW = True` | トレース、メトリクス、ログ | Kubernetes やロードバランサーの死活監視プローブをテレメトリノイズなしで除外 |
+| 安全なシャットダウン送信 | `server.stop()`、`close_all_connections()`、`runtime.shutdown()` を呼ぶシグナルハンドラー | ログ、トレース、メトリクス、課題 | PID 単位の `LogBrewClient` とプロセス終了前の最終 HTTP バッチ送信完了 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+Python 3.10 以降、`tornado` (6.6.2)、`logbrew-sdk` (0.1.38) を使用します。[LogBrew CLI](/ja/guides/cli) でプロジェクトと `server` 取り込みキーを作成してください。キーのスコープは [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。`LOGBREW_SERVER_API_KEY` はシークレットマネージャーまたは所有者のみ読み取れる 0600 ファイルに保存し、ソース管理には含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "tornado>=6.6.2" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+`LogBrewClient.create(...)` で `api_key` を省略すると、SDK は環境変数 `LOGBREW_SERVER_API_KEY` を自動で読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Tornado RequestHandler、エラーフック、終了ライフサイクルを組み込む</h2>
+
+`pyproject.toml`、`app.py`、`observability.py` を保存します。`python3 app.py` でサーバーを起動する（複数 Tornado プロセスを使う場合は fork 後に各ワーカープロセスで独自の `LogBrewTornadoRuntime` を生成する）ことで、各プロセスが専用の `LogBrewClient` と送信スレッドを保持します。
+
+- **基底 `LogBrewRequestHandler` ライフサイクル（`prepare` と `on_finish`）:** `initialize` は明示的な低カーディナリティの `route_template`（`/api/v1/orders/{order_id}` など）を保持し、`SKIP_LOGBREW` と `EXCLUDED_PATHS` を判定します。`prepare` は受信 W3C `traceparent` を解析し、リクエストの `asyncio` タスクの `contextvars` 上で `use_logbrew_trace(trace)` を開始し、送信 `traceparent` ヘッダーを設定します。Python の `contextvars` は子タスクへ自動コピーされるため、`async def get` 内で起動する `asyncio.create_task(...)` コルーチンは同じ `trace_id` と `span_id` を引き継ぎます。`on_finish` はリクエストスパンと `http.server.duration` ヒストグラムを記録し、`finally` で `use_logbrew_trace` を終了します。
+- **エラーフック（`log_exception` と `write_error`）:** Tornado は `send_error` の前に `log_exception` を呼び、`send_error` は `write_error` の前に `self.clear()` を呼びます。`write_error` をオーバーライドして `traceparent` ヘッダーを再設定し、マスク済み JSON を返します。`log_exception` をオーバーライドし、4xx `HTTPError` では `_logbrew_warn_logged = True` を設定して課題ゼロで `warning`（`tornado.http_exception`）を記録し、未一致 404 の理由は `"Route not found"` に置換します。未処理例外と 5xx `HTTPError` では `_logbrew_issue_recorded = True` を設定し、`error`（`tornado.server_exception`）を記録して `create_issue_attributes_from_exception(..., message=sanitize_text(str(value)) or "[redacted]")` で 1 件のグループ化課題を作成し、`exceptionChain` の全項目を `messageState: "redacted"` とします。
+- **スコープ限定ロギングと未一致 404 ルート:** `LogBrewLoggingHandler` はルートロガーや `tornado.application`、`tornado.general`、`tornado.access` には付けず、アプリ専用ロガー（`orders.api`）にのみ `propagate = False` と `include_exception_text=False` で接続します。`Application(...)` に `default_handler_class=LogBrewNotFoundHandler` と `log_function=lambda _handler: None` を渡し、未一致パスを生 URL やクエリ引数なしで `"/unmatched"` に正規化します。
+- **ヘルスチェックと安全な停止:** `HealthHandler` は `SKIP_LOGBREW = True` を設定し（`EXCLUDED_PATHS` でも `/healthz` を対象）、プローブのテレメトリをゼロにします。SIGINT と SIGTERM のシグナルハンドラーは新規ソケット受付を停止し、`server.close_all_connections()` を待機した後、`runtime.shutdown()` でログハンドラーを外してキュー内の HTTP バッチを終了前に送信します。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "tornado>=6.6.2",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+
+from logbrew_sdk import set_logbrew_user
+from tornado.httpserver import HTTPServer
+from tornado.web import Application, HTTPError, url
+
+from observability import LogBrewNotFoundHandler, LogBrewRequestHandler, LogBrewTornadoRuntime
+
+logger = logging.getLogger("orders.api")
+
+
+async def _load_order_details(order_id: str) -> dict[str, object]:
+    await asyncio.sleep(0)
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+class HealthHandler(LogBrewRequestHandler):
+    ROUTE_TEMPLATE = "/healthz"
+    SKIP_LOGBREW = True
+
+    def get(self) -> None:
+        self.write({"status": "ok"})
+
+
+class OrderHandler(LogBrewRequestHandler):
+    ROUTE_TEMPLATE = "/api/v1/orders/{order_id}"
+
+    async def get(self, order_id: str) -> None:
+        # Bind only an opaque app-owned user ID; never pass an email address or name.
+        set_logbrew_user("acct_opaque_42")
+        if order_id == "bad":
+            raise HTTPError(400, log_message="Invalid order format")
+        if order_id == "missing":
+            raise HTTPError(404, log_message="Order not found")
+        if order_id == "boom":
+            raise RuntimeError("Upstream payment gateway timeout")
+        payload = await asyncio.create_task(_load_order_details(order_id))
+        self.write(payload)
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> tuple[Application, LogBrewTornadoRuntime]:
+    runtime = LogBrewTornadoRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    runtime.start()
+    app = Application(
+        [
+            url(r"/healthz", HealthHandler, {"runtime": runtime}),
+            url(
+                r"/api/v1/orders/(?P<order_id>[^/]+)",
+                OrderHandler,
+                {"runtime": runtime, "route_template": "/api/v1/orders/{order_id}"},
+            ),
+        ],
+        default_handler_class=LogBrewNotFoundHandler,
+        default_handler_args={"runtime": runtime},
+        log_function=lambda _handler: None,
+    )
+    return app, runtime
+
+
+async def serve(port: int = 8888) -> None:
+    app, runtime = create_app()
+    server = HTTPServer(app)
+    server.listen(port)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop_event.set)
+    try:
+        await stop_event.wait()
+    finally:
+        server.stop()
+        await server.close_all_connections()
+        runtime.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(serve())
+```
+
+```python observability.py
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from types import TracebackType
+from typing import Any
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from tornado.web import HTTPError, RequestHandler
+
+TORNADO_VERSION = "6.6.2"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewTornadoRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "tornado", "version": TORNADO_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "tornado.log", "framework": "tornado"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+class LogBrewRequestHandler(RequestHandler):
+    ROUTE_TEMPLATE = "/unmatched"
+    SKIP_LOGBREW = False
+
+    def initialize(
+        self,
+        *,
+        runtime: LogBrewTornadoRuntime,
+        route_template: str | None = None,
+    ) -> None:
+        self.runtime = runtime
+        self._logbrew_route = route_template or self.ROUTE_TEMPLATE
+        self._logbrew_skip = self.SKIP_LOGBREW or (self.request.path in EXCLUDED_PATHS)
+        self._logbrew_trace: Any = None
+        self._logbrew_trace_cm: Any = None
+        self._logbrew_start = time.perf_counter()
+        self._logbrew_warn_logged = False
+        self._logbrew_issue_recorded = False
+
+    def _ensure_trace(self) -> Any:
+        if self._logbrew_trace is None:
+            incoming = self.request.headers.get("traceparent")
+            try:
+                self._logbrew_trace = create_logbrew_trace_context(incoming)
+            except Exception:
+                self._logbrew_trace = create_logbrew_trace_context()
+        if self._logbrew_trace_cm is None:
+            cm = use_logbrew_trace(self._logbrew_trace)
+            cm.__enter__()
+            self._logbrew_trace_cm = cm
+        return self._logbrew_trace
+
+    def _set_traceparent_header(self) -> None:
+        if self._logbrew_skip:
+            return
+        trace = self._ensure_trace()
+        self.set_header(
+            "traceparent",
+            create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id),
+        )
+
+    def prepare(self) -> None:
+        if self._logbrew_skip:
+            return
+        self._logbrew_start = time.perf_counter()
+        self._set_traceparent_header()
+
+    def log_exception(
+        self,
+        typ: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._logbrew_skip or value is None:
+            return
+        self._ensure_trace()
+        status = value.status_code if isinstance(value, HTTPError) else 500
+        method = self.request.method.upper()
+        route = self._logbrew_route
+        now, ev_id = _utc_now(), uuid.uuid4().hex
+        meta = {
+            "source": "tornado.error_handler",
+            "framework": "tornado",
+            "httpMethod": method,
+            "routeTemplate": route,
+            "statusCode": status,
+            "errorType": type(value).__name__,
+        }
+
+        if isinstance(value, HTTPError) and 400 <= status < 500:
+            self._logbrew_warn_logged = True
+            raw_reason = value.log_message or value.reason or ""
+            safe_reason = (
+                "Route not found"
+                if route == "/unmatched"
+                else (sanitize_text(raw_reason) or "Client error")
+            )
+            self.runtime.client.log(
+                f"tn_http_warn_{ev_id}",
+                now,
+                {
+                    "message": "tornado.http_exception",
+                    "level": "warning",
+                    "logger": "tornado.error_handler",
+                    "metadata": {**meta, "reason": safe_reason},
+                },
+            )
+            return
+
+        self._logbrew_issue_recorded = True
+        self.runtime.client.log(
+            f"tn_exc_log_{ev_id}",
+            now,
+            {
+                "message": "tornado.server_exception",
+                "level": "error",
+                "logger": "tornado.error_handler",
+                "metadata": meta,
+            },
+        )
+        self.runtime.client.issue(
+            f"tn_exc_iss_{ev_id}",
+            now,
+            create_issue_attributes_from_exception(
+                value,
+                title=f"{type(value).__name__}: {method} {route}",
+                message=sanitize_text(str(value)) or "[redacted]",
+                mechanism="tornado.error_handler",
+                handled=isinstance(value, HTTPError),
+                metadata=meta,
+            ),
+        )
+
+    def write_error(self, status_code: int, **kwargs: Any) -> None:
+        self._set_traceparent_header()
+        self.set_header("Content-Type", "application/json; charset=UTF-8")
+        if 400 <= status_code < 500:
+            exc_info = kwargs.get("exc_info")
+            exc = exc_info[1] if exc_info else None
+            if self._logbrew_route == "/unmatched":
+                detail = "Route not found"
+            elif isinstance(exc, HTTPError):
+                detail = sanitize_text(exc.log_message or exc.reason) or "Client error"
+            else:
+                detail = "Client error"
+            self.finish({"detail": detail})
+            return
+        self.finish({"detail": "Internal Server Error"})
+
+    def on_finish(self) -> None:
+        if self._logbrew_skip:
+            return
+        try:
+            trace = self._ensure_trace()
+            method = self.request.method.upper()
+            route = self._logbrew_route
+            status_code = self.get_status()
+            status_class = f"{status_code // 100}xx"
+            duration_ms = round((time.perf_counter() - self._logbrew_start) * 1000.0, 2)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta: dict[str, Any] = {
+                "source": "tornado.handler",
+                "framework": "tornado",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status_code,
+                "statusClass": status_class,
+            }
+            self.runtime.client.span(
+                f"tn_span_{ev_id}",
+                now,
+                span_attributes_from_trace_context(
+                    trace,
+                    name=f"{method} {route}",
+                    status="error" if status_code >= 500 else "ok",
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                ),
+            )
+            self.runtime.client.metric(
+                f"tn_dur_{ev_id}",
+                now,
+                {
+                    "name": "http.server.duration",
+                    "description": "HTTP server request duration for Tornado routes.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusClass": status_class,
+                    },
+                },
+            )
+            if 400 <= status_code < 500 and not self._logbrew_warn_logged:
+                self.runtime.client.log(
+                    f"tn_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "tornado.request.client_error",
+                        "level": "warning",
+                        "logger": "tornado.handler",
+                        "metadata": meta,
+                    },
+                )
+            elif status_code >= 500 and not self._logbrew_issue_recorded:
+                err = RuntimeError(f"HTTP {status_code} on {route}")
+                self.runtime.client.log(
+                    f"tn_err_{ev_id}",
+                    now,
+                    {
+                        "message": "tornado.request.server_error",
+                        "level": "error",
+                        "logger": "tornado.handler",
+                        "metadata": {**meta, "errorType": type(err).__name__},
+                    },
+                )
+                self.runtime.client.issue(
+                    f"tn_iss_{ev_id}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        err,
+                        title=f"{type(err).__name__}: {method} {route}",
+                        message=sanitize_text(str(err)) or "[redacted]",
+                        mechanism="tornado.handler",
+                        handled=False,
+                        metadata=meta,
+                    ),
+                )
+                self._logbrew_issue_recorded = True
+        finally:
+            if self._logbrew_trace_cm is not None:
+                self._logbrew_trace_cm.__exit__(None, None, None)
+                self._logbrew_trace_cm = None
+
+
+class LogBrewNotFoundHandler(LogBrewRequestHandler):
+    ROUTE_TEMPLATE = "/unmatched"
+
+    def prepare(self) -> None:
+        super().prepare()
+        raise HTTPError(404, log_message="Route not found")
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>オフラインおよび CLI / MCP で送信とマスクを検証する</h2>
+
+`LogBrewRequestHandler` と `LogBrewNotFoundHandler` を `pytest`、`127.0.0.1:0` にバインドした `tornado.httpserver.HTTPServer`、`tornado.httpclient.AsyncHTTPClient` でオフライン検証します。`events_endpoint` を `127.0.0.1:0` 上のローカル `http.server.ThreadingHTTPServer` に向けることで、外部へ一切テレメトリを送信せずに確認できます。6 件のリクエストを送ります：`/healthz`、受信 W3C `traceparent` と `Authorization: Bearer ...` ヘッダー付きの `/api/v1/orders/ord_42?token=qs_secret_777`、ダミーの Bearer トークンとメールを含む 400 `HTTPError`、ダミーメールを含む 404 `HTTPError`、クエリ機密付きの未一致 404 パス、ダミー認証情報を含む 500 連鎖例外です。さらに `asyncio.gather` で異なる `traceparent` ヘッダーを持つ 2 件の同時リクエストを実行し、子 `asyncio.create_task` コルーチン間の `contextvars` 分離を確認します。サーバー停止後に `runtime.shutdown()` を呼んで最終バッチを送信します。ローカル受信側で `GET /api/v1/orders/{order_id}` スパンと `http.server.duration` メトリクス、スパンおよび子コルーチンログ上の元 `traceId`、400 と両 404 の課題ゼロ警告ログ（未一致パスは `"Route not found"` で `"/unmatched"` に正規化）、`exceptionChain` 全体が `messageState: "redacted"` の 5xx グループ化課題 1 件、`/healthz` のイベントゼロ、ダミー機密情報の漏えいゼロを検証します。サーバー側のマスク規則は [安全なキャプチャ](/ja/guides/safe-capture) を参照してください。
+
+`LOGBREW_SERVER_API_KEY` を設定して Tornado（`python3 app.py`）を起動した後、[LogBrew CLI](/ja/guides/cli) で設定確認とテレメトリ照会を行います。
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+[MCP で AI エージェントを接続](/ja/guides/mcp) に従って任意のコーディングエージェントをホスト型 LogBrew MCP サーバー（`https://logbrew.co/mcp`）に接続し、`http.server.duration` の急上昇、`tornado.http_exception` 警告、グループ化された 5xx 課題をリクエストの `traceId` に紐付けて調査します。
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| `/api/v1/orders/ord_42` のような高カーディナリティのスパン名やメトリクス名が出る | 明示的なルートテンプレートではなく `self.request.path` を読んでいる。 | `url(...)` で `route_template` を渡すか各ハンドラークラスに `ROUTE_TEMPLATE` を定義し、`LogBrewNotFoundHandler` には `"/unmatched"` を使う。 |
+| 4xx や 5xx 応答で送信 `traceparent` ヘッダーが消える | Tornado の `send_error()` が `self.clear()` を呼び、`prepare()` で設定したヘッダーを消去する。 | `prepare()` だけでなく `write_error()` 内でも `self._set_traceparent_header()` を呼ぶ。 |
+| 未処理の 500 エラー 1 回につき LogBrew 課題が 2 件作成される | 同一リクエストに対して `log_exception` と `on_finish` の両方が `client.issue(...)` を呼んでいる。 | `log_exception` で `self._logbrew_issue_recorded = True` を設定し、`on_finish` で確認する。 |
+| クエリトークン、ヘッダー、例外機密がログや課題に出力される | 標準の `log_exception` が `repr(self.request)` を `tornado.application` へ出力したか、`LogBrewLoggingHandler` がルートロガーに接続された。 | `log_exception` をオーバーライドし、`log_function=lambda _handler: None` を渡し、`message=sanitize_text(str(value)) or "[redacted]"` を設定し、`LogBrewLoggingHandler` はアプリロガーのみに接続する。 |
+| アクティブなトレースが別リクエストへ漏れる、または `prepare` スキップ時に失敗する | `on_finish` で `use_logbrew_trace(trace)` を終了していないか、`prepare` 前に 400 または 405 エラーが発生した。 | `_ensure_trace()` でトレース状態を遅延開始し、`on_finish` の `finally` で必ず `self._logbrew_trace_cm` を終了する。 |
+| 死活監視プローブがトレースを埋め尽くす、または SIGTERM で最終スパンが欠落する | `/healthz` が計装されたか、`runtime.shutdown()` を呼ばずにプロセスが終了した。 | `HealthHandler` で `SKIP_LOGBREW = True` を設定し、SIGINT と SIGTERM で `server.stop()`、`await server.close_all_connections()`、`runtime.shutdown()` を呼ぶ。 |
+
+関連ガイド: [Sanic](/ja/guides/sanic)、[Litestar](/ja/guides/litestar)、[FastAPI](/ja/guides/fastapi)、[Flask](/ja/guides/flask)、[Django](/ja/guides/django)、[Dramatiq](/ja/guides/dramatiq)、[Arq](/ja/guides/arq)、[RQ](/ja/guides/rq)、[Uvicorn](/ja/guides/uvicorn)、[Gunicorn](/ja/guides/gunicorn)、[Python ロギング](/ja/guides/python-logging)、[Pytest](/ja/guides/pytest)、[SQLAlchemy](/ja/guides/sqlalchemy)、[安全なキャプチャ](/ja/guides/safe-capture)、[セットアップを検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+</section>
