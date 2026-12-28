@@ -1,0 +1,714 @@
+---
+title: "Go Iris v12 のログ・トレース・メトリクス・エラー監視"
+sidebarTitle: "Go Iris"
+description: "Go Iris v12 に logbrew を組み込み、一致ルートテンプレート、W3C traceparent 伝播、4xx 警告、マスク済み 5xx 回復課題、PII マスキング、ヘルスチェック除外、安全なシャットダウンフラッシュを実装し、CLI と MCP で検証するガイドです。"
+---
+
+<section>
+
+LogBrew は、開発者とコーディングエージェント向けのオブザーバビリティプラットフォームです。クレジットカード不要の充実した無料枠を提供しています。
+
+Go の [Iris v12](https://pkg.go.dev/github.com/kataras/iris/v12) (`v12.2.12`) Web サービスは、[Go SDK](/ja/guides/go)、[Go Gin](/ja/guides/gin)、[Go Echo](/ja/guides/echo)、[Go Fiber](/ja/guides/fiber)、[Go Chi](/ja/guides/chi)、[Go Beego](/ja/guides/beego) と並び、`iris.New()`、ルーターミドルウェア (`app.UseRouter`)、型付きパスマクロでリクエストを処理します。専用計装を行わないと、生の `ctx.Request().URL.Path` が注文 ID や 404 スキャナーパスでルートカーディナリティを急増させます。`iris.Default()` を使うと、生 URL、クエリ文字列、パニック値を stdout や stderr へ出力する組み込みロガーとリカバリーミドルウェアが追加されます。4xx クライアント応答を 5xx アラートへ混ぜると課題が過多になり、`SIGTERM` ではキュー内のバッチ送信前にプロセスが終了します。`github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) でルーターミドルウェアを組み込み、`ctx.GetCurrentRoute().Path()` から一致ルートテンプレートを記録し、W3C `traceparent` 伝播、4xx 警告とマスク済み 5xx 回復課題の分離、`/healthz` 除外、終了時の確実なフラッシュを実現します。
+
+| Iris v12 シグナル | 推奨パターン | 送信先 | 捕捉する内容 |
+| --- | --- | --- | --- |
+| ルートスパンと所要時間メトリクス | `ctx.GetCurrentRoute().Path()` を読む `app.UseRouter(obs.Middleware())` (未一致は `"/unmatched"`) | `traces`, `metrics` | 低カーディナリティな `http_route` テンプレート、`http.server.duration` ヒストグラム、`http.server.errors` カウンター、W3C `traceparent` |
+| 4xx 警告と 5xx 課題の分離 | `Middleware()` 内のステータス、`obs.RecordError(ctx, err)`、`ctx.GetErr()` による分類 | `logs`, `issues` | 4xx は課題を作らず `warning` の `iris.http.client_error`、5xx は `iris.http.server_error` とマスク済み課題 1 件 |
+| パニック回復と安全な終了 | `obs.Middleware()` 内の遅延 `recover()` + `http.Server.Shutdown` + `client.Shutdown(nil)` | `issues`, `logs` | 呼び出し元へ汎用 500 JSON を返しつつ LogBrew へファイル名のみのスタックフレームを送信し、`SIGTERM` 時に HTTP バッチをフラッシュ |
+| エンドツーエンドのゼロ PII テスト | ループバック `httptest.NewServer` コレクターと `logbrew.NewHTTPTransport` による `go test -race` | ローカルテスト | ヘッダー、クエリ文字列、本文、スキャナーパス、エラー文、パニック秘密値、`/healthz` が送信バッチへ漏れないことを実証 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>はじめる前に</h2>
+
+Go `1.26.0` 以降 (`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` は `go 1.26.0` が必要)、`github.com/kataras/iris/v12` (`v12.2.12`)、および [LogBrew CLI](/ja/guides/cli) で作成した `server` 取り込みキーを用意します。キーの種別は [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。`LOGBREW_SERVER_API_KEY` はシークレットマネージャーまたは所有者専用の `0600` ファイルに保存し、ソース管理へ含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/kataras/iris/v12@v12.2.12
+```
+
+`logbrew.Config.APIKey` が空の場合、`NewAutomaticClient` は自動的に `LOGBREW_SERVER_API_KEY` を読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>ルーターミドルウェア、回復処理、グレースフルシャットダウンを接続する</h2>
+
+未一致の 404 パスを含む全リクエストを包むため、`app.UseRouter(...)` で `obs.Middleware()` を登録します。ルーターミドルウェアはルート選択の前に走るため、`ctx.Next()` 完了後の遅延ブロック内で `ctx.GetCurrentRoute()` を読み取ります。一致ルートが `/api/v1/orders/{id:string}` のようなテンプレートを報告し、未一致の 404 探索が `"/unmatched"` へ正規化されるよう `route.StatusErrorCode() == 0` を確認してください。
+
+既定のリクエストロガーや stderr パニックダンプが付かないよう `iris.Default()` ではなく `iris.New()` を使い、`app.Logger().SetLevel("error")` を設定します。標準の `context.Context` へ W3C トレースを伝播するため `ctx.ResetRequest(ctx.Request().WithContext(tracedCtx))` を呼び、`app` を `http.Server` へ渡す前に `app.Build()` を 1 回実行してください。
+
+<Steps>
+  <Step title="Iris オブザーバーとサーバーエントリポイントを追加する">
+    `iris_observer.go` と `cmd/server/main.go` を保存します。`Middleware()` は `/healthz` と `/readyz` を除外し、受信した W3C `Traceparent` を `ctx.Request().Context()` とレスポンスの `traceparent` ヘッダーへ伝播し、値を漏らさずパニックを回復して、リクエストごとに 1 件のスパン、1 件の所要時間ヒストグラム、1 件の構造化ログ、最大 1 件のマスク済み課題を送信します。
+
+    <CodeGroup>
+
+    ```go iris_observer.go
+    package irisobs
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"net/http"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/kataras/iris/v12"
+    )
+
+    const handlerErrKey = "logbrew.handler_error"
+
+    var errServerFailure = errors.New("iris server error")
+
+    type Observer struct {
+    	client    *logbrew.Client
+    	skipPaths map[string]struct{}
+    	seq       atomic.Uint64
+    }
+
+    func NewObserver(client *logbrew.Client, skipPaths ...string) *Observer {
+    	skipped := map[string]struct{}{
+    		"/healthz": {},
+    		"/readyz":  {},
+    	}
+    	for _, path := range skipPaths {
+    		if path != "" {
+    			skipped[path] = struct{}{}
+    		}
+    	}
+    	return &Observer{client: client, skipPaths: skipped}
+    }
+
+    func (o *Observer) nextID(prefix string) string {
+    	return fmt.Sprintf("%s_%d", prefix, o.seq.Add(1))
+    }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    		if !ok {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func safeRequestID(req *http.Request) string {
+    	if candidate := strings.TrimSpace(req.Header.Get("X-Request-Id")); isSafeIdent(candidate, 64) {
+    		return candidate
+    	}
+    	return ""
+    }
+
+    func routeTemplate(ctx iris.Context) string {
+    	if route := ctx.GetCurrentRoute(); route != nil && route.StatusErrorCode() == 0 {
+    		if path := route.Path(); strings.HasPrefix(path, "/") {
+    			return path
+    		}
+    	}
+    	return "/unmatched"
+    }
+
+    func incomingTrace(req *http.Request) (context.Context, logbrew.TraceContext) {
+    	var parent string
+    	if values := req.Header.Values("Traceparent"); len(values) == 1 {
+    		parent = values[0]
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{
+    		Traceparent: parent,
+    	})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(req.Context(), trace), trace
+    }
+
+    func formatTraceparent(trace logbrew.TraceContext) string {
+    	if trace.TraceID == "" || trace.SpanID == "" {
+    		return ""
+    	}
+    	flags := trace.TraceFlags
+    	if flags == "" {
+    		flags = "01"
+    	}
+    	return fmt.Sprintf("00-%s-%s-%s", trace.TraceID, trace.SpanID, flags)
+    }
+
+    func (o *Observer) RecordError(ctx iris.Context, err error) {
+    	if ctx != nil && err != nil {
+    		ctx.Values().Set(handlerErrKey, err)
+    	}
+    }
+
+    func (o *Observer) Middleware() iris.Handler {
+    	return func(ctx iris.Context) {
+    		if _, skip := o.skipPaths[ctx.Request().URL.Path]; skip {
+    			ctx.Next()
+    			return
+    		}
+
+    		tracedCtx, trace := incomingTrace(ctx.Request())
+    		ctx.ResetRequest(ctx.Request().WithContext(tracedCtx))
+    		if tp := formatTraceparent(trace); tp != "" {
+    			ctx.Header("traceparent", tp)
+    		}
+
+    		started := time.Now()
+    		method := ctx.Method()
+    		requestID := safeRequestID(ctx.Request())
+
+    		defer func() {
+    			recovered := recover()
+    			var panicFrames []logbrew.IssueStackFrame
+    			if recovered != nil {
+    				if recovered == http.ErrAbortHandler {
+    					panic(recovered)
+    				}
+    				panicFrames = logbrew.CaptureIssueStackFrames()
+    				if ctx.ResponseWriter().Written() <= 0 {
+    					ctx.StatusCode(http.StatusInternalServerError)
+    					ctx.Header("Content-Type", "application/json; charset=utf-8")
+    					_, _ = ctx.WriteString(`{"error":"internal server error"}`)
+    				}
+    				ctx.StopExecution()
+    			}
+
+    			route := routeTemplate(ctx)
+    			status := ctx.GetStatusCode()
+    			if status == 0 {
+    				status = http.StatusOK
+    			}
+    			if recovered != nil && status < http.StatusInternalServerError {
+    				status = http.StatusInternalServerError
+    			}
+
+    			var handlerErr error
+    			if rawErr, ok := ctx.Values().Get(handlerErrKey).(error); ok {
+    				handlerErr = rawErr
+    			} else if ctxErr := ctx.GetErr(); ctxErr != nil {
+    				handlerErr = ctxErr
+    			}
+
+    			o.recordRequest(tracedCtx, trace, method, route, requestID, status, time.Since(started), recovered, panicFrames, handlerErr)
+    		}()
+
+    		ctx.Next()
+    	}
+    }
+
+    func (o *Observer) recordRequest(
+    	ctx context.Context,
+    	trace logbrew.TraceContext,
+    	method, route, requestID string,
+    	status int,
+    	elapsed time.Duration,
+    	recovered any,
+    	panicFrames []logbrew.IssueStackFrame,
+    	handlerErr error,
+    ) {
+    	if o.client == nil {
+    		return
+    	}
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	durMs := float64(elapsed.Microseconds()) / 1000.0
+    	spanStatus := "ok"
+    	if recovered != nil || status >= http.StatusInternalServerError {
+    		spanStatus = "error"
+    	}
+
+    	meta := map[string]any{
+    		"http_framework":   "iris",
+    		"http_method":      method,
+    		"http_route":       route,
+    		"http_status_code": status,
+    	}
+    	if requestID != "" {
+    		meta["request_id"] = requestID
+    	}
+
+    	if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    		Trace:      trace,
+    		Name:       "http.server " + method + " " + route,
+    		Status:     spanStatus,
+    		DurationMs: &durMs,
+    		Metadata:   meta,
+    	}); err == nil {
+    		_ = o.client.Span(o.nextID("iris_span"), now, spanAttrs)
+    	}
+
+    	_ = o.client.MetricContext(ctx, o.nextID("iris_dur"), now, logbrew.MetricAttributes{
+    		Name:        "http.server.duration",
+    		Kind:        "histogram",
+    		Value:       durMs,
+    		Unit:        "ms",
+    		Temporality: "delta",
+    		Metadata:    meta,
+    	})
+
+    	if status >= http.StatusBadRequest {
+    		_ = o.client.MetricContext(ctx, o.nextID("iris_err"), now, logbrew.MetricAttributes{
+    			Name:        "http.server.errors",
+    			Kind:        "counter",
+    			Value:       1,
+    			Unit:        "1",
+    			Temporality: "delta",
+    			Metadata:    meta,
+    		})
+    	}
+
+    	switch {
+    	case recovered != nil:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.panic",
+    			Level:    "error",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromPanic(
+    			recovered,
+    			"Iris panic in "+method+" "+route,
+    			"iris.panic",
+    			false,
+    			panicFrames,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("iris_iss"), now, attrs)
+    		}
+    	case status >= http.StatusInternalServerError:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.server_error",
+    			Level:    "error",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    		cause := handlerErr
+    		if cause == nil {
+    			cause = errServerFailure
+    		}
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			cause,
+    			fmt.Sprintf("Iris %s %s failed (%d)", method, route, status),
+    			"iris.http",
+    			true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("iris_iss"), now, attrs)
+    		}
+    	case status >= http.StatusBadRequest:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.client_error",
+    			Level:    "warning",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    	default:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.request",
+    			Level:    "info",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    	}
+    }
+    ```
+
+    ```go cmd/server/main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"net/http"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/irisobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/kataras/iris/v12"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-api", Version: "1.4.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-api@1.4.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := irisobs.NewObserver(client)
+    	app := iris.New()
+    	app.Logger().SetLevel("error")
+    	app.UseRouter(obs.Middleware())
+
+    	app.Get("/healthz", func(c iris.Context) {
+    		c.StatusCode(http.StatusOK)
+    		_, _ = c.WriteString("ok")
+    	})
+    	app.Post("/api/v1/orders/{id:string}", func(c iris.Context) {
+    		if c.Params().Get("id") == "missing" {
+    			c.StatusCode(http.StatusNotFound)
+    			_ = c.JSON(iris.Map{"error": "order not found"})
+    			return
+    		}
+    		_ = client.LogContext(c.Request().Context(), "order_processed", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+    			Message: "order.processed",
+    			Level:   "info",
+    			Logger:  "orders-api",
+    		})
+    		c.StatusCode(http.StatusOK)
+    		_ = c.JSON(iris.Map{"status": "processing"})
+    	})
+    	must(app.Build())
+
+    	srv := &http.Server{
+    		Addr:              "127.0.0.1:8080",
+    		Handler:           app,
+    		ReadHeaderTimeout: 5 * time.Second,
+    	}
+    	serveErrCh := make(chan error, 1)
+    	go func() {
+    		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+    			serveErrCh <- err
+    			return
+    		}
+    		serveErrCh <- nil
+    	}()
+
+    	var serveErr error
+    	select {
+    	case <-ctx.Done():
+    		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    		defer cancel()
+    		serveErr = srv.Shutdown(shutdownCtx)
+    	case serveErr = <-serveErrCh:
+    	}
+
+    	_, flushErr := client.Shutdown(nil)
+    	must(errors.Join(serveErr, flushErr))
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    Iris ハンドラーから [Go slog](/ja/guides/slog)、[Go pgx](/ja/guides/pgx)、[Go GORM](/ja/guides/gorm) を呼ぶ際は `c.Request().Context()` を渡し、子データベーススパンとアプリログが同じ `traceId` を引き継ぐようにします。
+
+    **チェックポイント:** `go run ./cmd/server` を起動し、`Traceparent` ヘッダー付きで `POST /api/v1/orders/ord_42` を送信します。レスポンスに同じ `traceId` の `traceparent` ヘッダーが返り、LogBrew に `http.server POST /api/v1/orders/{id:string}` スパン 1 件、`http.server.duration` ヒストグラム 1 件、関連する `info` ログ 2 件が届きます。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>go test でエンドツーエンドの収集とマスキングを検証する</h2>
+
+`go test -race -v ./...` でループバックコレクターテストを実行し、HTTP バッチ送信、W3C `traceparent` 相関、一致ルートテンプレート、`"/unmatched"` への 404 正規化、4xx 警告とマスク済み 5xx 課題の分離、`/healthz` 除外、シャットダウン時のフラッシュを検証します。
+
+```go iris_observer_test.go
+package irisobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/kataras/iris/v12"
+)
+
+type ingestBatch struct {
+	Events []struct {
+		Type       string `json:"type"`
+		Attributes struct {
+			Message      string         `json:"message"`
+			Level        string         `json:"level"`
+			Name         string         `json:"name"`
+			Status       string         `json:"status"`
+			TraceID      string         `json:"traceId"`
+			ParentSpanID string         `json:"parentSpanId"`
+			Title        string         `json:"title"`
+			Metadata     map[string]any `json:"metadata"`
+			Context      *struct {
+				Trace *struct {
+					TraceID string `json:"traceId"`
+				} `json:"trace"`
+			} `json:"context"`
+			ExceptionChain *struct {
+				Entries []struct {
+					MessageState string `json:"messageState"`
+				} `json:"entries"`
+			} `json:"exceptionChain"`
+		} `json:"attributes"`
+	} `json:"events"`
+}
+
+func TestIrisObserverEndToEndCollector(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		rawPayloads []string
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawPayloads = append(rawPayloads, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer collector.Close()
+
+	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{
+		Endpoint: collector.URL + "/v1/ingest",
+		Client:   collector.Client(),
+	})
+	if err != nil {
+		t.Fatalf("new transport: %v", err)
+	}
+	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+		APIKey: "lbw_ingest_example_iris",
+	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+
+	obs := NewObserver(client)
+	app := iris.New()
+	app.Logger().SetLevel("error")
+	app.UseRouter(obs.Middleware())
+	app.Get("/healthz", func(ctx iris.Context) {
+		ctx.StatusCode(http.StatusOK)
+		_, _ = ctx.WriteString("ok")
+	})
+	app.Post("/api/v1/orders/{id:string}", func(ctx iris.Context) {
+		switch ctx.Params().Get("id") {
+		case "bad":
+			ctx.StatusCode(http.StatusBadRequest)
+			_ = ctx.JSON(iris.Map{"error": "bad request"})
+		case "fail":
+			obs.RecordError(ctx, errors.New("db timeout for SYNTHETIC_DB_ERR_PII"))
+			ctx.StatusCode(http.StatusInternalServerError)
+			_ = ctx.JSON(iris.Map{"error": "internal server error"})
+		case "panic":
+			panic("SYNTHETIC_PANIC_SECRET")
+		default:
+			trace, _ := logbrew.LogBrewTraceFromContext(ctx.Request().Context())
+			_ = client.LogContext(ctx.Request().Context(), "handler_order_ok", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+				Message: "order.processed",
+				Level:   "info",
+				Logger:  "orders-api",
+			})
+			ctx.StatusCode(http.StatusOK)
+			_ = ctx.JSON(iris.Map{"trace_id": trace.TraceID})
+		}
+	})
+	if err := app.Build(); err != nil {
+		t.Fatalf("build app: %v", err)
+	}
+
+	const wantTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const wantParentSpanID = "00f067aa0ba902b7"
+
+	appSrv := httptest.NewServer(app)
+	send := func(method, target, body string) (*http.Response, string) {
+		req, _ := http.NewRequest(method, appSrv.URL+target, strings.NewReader(body))
+		req.Header.Set("Traceparent", "00-"+wantTraceID+"-"+wantParentSpanID+"-01")
+		req.Header.Set("Authorization", "Bearer SYNTHETIC_BEARER_TOKEN")
+		req.Header.Set("Cookie", "session=SYNTHETIC_COOKIE_VAL")
+		req.Header.Set("X-Api-Key", "SYNTHETIC_API_KEY")
+		req.Header.Set("X-Request-Id", "req_iris_42")
+		resp, err := appSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	_, _ = send(http.MethodGet, "/healthz", "")
+	okResp, okBody := send(http.MethodPost, "/api/v1/orders/ord_42?token=SYNTHETIC_QUERY_TOKEN", `{"email":"SYNTHETIC_BODY_EMAIL@example.com"}`)
+	if okResp.StatusCode != http.StatusOK || !strings.Contains(okBody, wantTraceID) {
+		t.Fatalf("unexpected ok response: %d %s", okResp.StatusCode, okBody)
+	}
+	if gotTP := okResp.Header.Get("traceparent"); !strings.Contains(gotTP, wantTraceID) {
+		t.Fatalf("missing outbound traceparent header: %q", gotTP)
+	}
+	_, _ = send(http.MethodPost, "/api/v1/orders/bad?email=SYNTHETIC_QUERY_EMAIL", `{"card":"SYNTHETIC_BODY_CARD"}`)
+	_, _ = send(http.MethodGet, "/scanner/SYNTHETIC_SCANNER_PATH", "")
+	_, _ = send(http.MethodPost, "/api/v1/orders/fail", `{"secret":"SYNTHETIC_FAIL_BODY"}`)
+	panicResp, panicBody := send(http.MethodPost, "/api/v1/orders/panic", `{"secret":"SYNTHETIC_PANIC_BODY"}`)
+	if panicResp.StatusCode != http.StatusInternalServerError || strings.Contains(panicBody, "SYNTHETIC_PANIC_SECRET") {
+		t.Fatalf("unexpected panic response: %d %s", panicResp.StatusCode, panicBody)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = appSrv.Config.Shutdown(shutdownCtx)
+	appSrv.Close()
+	if _, err := client.Shutdown(nil); err != nil {
+		t.Fatalf("client shutdown: %v", err)
+	}
+
+	mu.Lock()
+	allPayload := strings.Join(rawPayloads, "\n")
+	mu.Unlock()
+	for _, secret := range []string{
+		"SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_COOKIE_VAL", "SYNTHETIC_API_KEY",
+		"SYNTHETIC_QUERY_TOKEN", "SYNTHETIC_QUERY_EMAIL",
+		"SYNTHETIC_BODY_EMAIL@example.com", "SYNTHETIC_BODY_CARD",
+		"SYNTHETIC_FAIL_BODY", "SYNTHETIC_PANIC_BODY",
+		"SYNTHETIC_DB_ERR_PII", "SYNTHETIC_PANIC_SECRET",
+		"SYNTHETIC_SCANNER_PATH", "/healthz",
+	} {
+		if strings.Contains(allPayload, secret) {
+			t.Fatalf("sensitive value %q leaked into collector payload", secret)
+		}
+	}
+
+	var spans, issues, warnLogs, errLogs int
+	var sawMatched, sawUnmatched, sawHandlerLog, sawRedacted bool
+	for _, raw := range rawPayloads {
+		var batch ingestBatch
+		_ = json.Unmarshal([]byte(raw), &batch)
+		for _, ev := range batch.Events {
+			switch ev.Type {
+			case "span":
+				spans++
+				if ev.Attributes.Metadata["http_route"] == "/api/v1/orders/{id:string}" {
+					sawMatched = true
+				}
+				if ev.Attributes.Metadata["http_route"] == "/unmatched" {
+					sawUnmatched = true
+				}
+			case "log":
+				if ev.Attributes.Level == "warning" {
+					warnLogs++
+				}
+				if ev.Attributes.Level == "error" {
+					errLogs++
+				}
+				if ev.Attributes.Message == "order.processed" && ev.Attributes.Context != nil && ev.Attributes.Context.Trace != nil && ev.Attributes.Context.Trace.TraceID == wantTraceID {
+					sawHandlerLog = true
+				}
+			case "issue":
+				issues++
+				if ev.Attributes.ExceptionChain != nil && len(ev.Attributes.ExceptionChain.Entries) > 0 && ev.Attributes.ExceptionChain.Entries[0].MessageState == "redacted" {
+					sawRedacted = true
+				}
+			}
+		}
+	}
+	if spans != 5 || issues != 2 || warnLogs != 2 || errLogs != 2 || !sawMatched || !sawUnmatched || !sawHandlerLog || !sawRedacted {
+		t.Fatalf("unexpected counts: spans=%d issues=%d warn=%d err=%d matched=%v unmatched=%v handlerLog=%v redacted=%v",
+			spans, issues, warnLogs, errLogs, sawMatched, sawUnmatched, sawHandlerLog, sawRedacted)
+	}
+}
+```
+
+LogBrew はサーバー側でも `authorization`、`cookie`、`password`、`secret`、`api_key`、`*token` メタデータキーを自動マスクします。[安全な収集](/ja/guides/safe-capture) と [構造化ログ](/ja/concepts/structured-logging) を参照してください。
+
+</section>
+
+<section>
+
+<h2 noAnchor>CLI、ライブテール、MCP で送信結果を確認する</h2>
+
+<Steps>
+  <Step title="logbrew doctor でプロジェクト状態を確認する">
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **チェックポイント:** `logbrew doctor` が `api`、`auth`、`project`、`ingest_key`、`setup`、`telemetry`、`logs` の全項目で成功を報告します。
+  </Step>
+
+  <Step title="Iris のログ・メトリクス・トレース・課題を取得する">
+    `iris.http.*` ログの検索、`http.server.duration` ヒストグラムの確認、[ライブテール](/ja/guides/live-tail) でのエラー監視を行います。
+
+    ```bash
+    logbrew read logs --service orders-api --search "iris.http" --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **チェックポイント:** `logbrew read logs` に `http_route` と `http_status_code` が付いた `iris.http.request`、`iris.http.client_error`、`iris.http.server_error`、`iris.http.panic` が表示され、`logbrew read issues` には 5xx 障害とパニックのみが記録されます。
+  </Step>
+
+  <Step title="ホスト型 MCP で遅延ルートと 5xx 課題を調査する">
+    任意の AI コーディングエージェントを `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーへ接続し、トレース、ログ、メトリクス、グループ化された課題を調査します。
+
+    ```text
+    In my orders-api LogBrew project, group iris.http.client_error, iris.http.server_error, and iris.http.panic logs from the last 24 hours by http_method, http_route, and http_status_code, compare http.server.duration spikes across releases, and inspect linked traces for 5xx issues. Do not change code yet.
+    ```
+
+    OAuth 設定と読み取り専用 URL スコープについては [MCP で AI エージェントを接続](/ja/guides/mcp) を参照してください。
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| すべてのルートが `"/unmatched"` になる | `ctx.Next()` がルートを一致させる前に `routeTemplate(ctx)` を呼んでいる。 | `ctx.Next()` が戻った後の遅延ブロック内で `ctx.GetCurrentRoute()` を読み取る。 |
+| 404 応答でスパンと警告ログが欠ける | ミドルウェアを `app.UseRouter(...)` ではなく `app.Use(...)` で登録している。 | 未一致リクエストもラップされるよう `app.UseRouter(...)` で `obs.Middleware()` を登録する。 |
+| パニック時に生 URL やクエリが stderr に出る | `iris.Default()` が既定のロガーとリカバリーミドルウェアを追加している。 | `iris.New()` でサーバーを構築し、`app.Logger().SetLevel("error")` を設定して `obs.Middleware()` 内でパニックを処理する。 |
+| `http.Server` が全ルートで 404 を返す | `app` を `http.Server.Handler` へ渡す前に `app.Build()` を呼んでいない。 | すべてのミドルウェアとルート登録後に `app.Build()` を 1 回呼ぶ。 |
+| 後続のデータベーススパンで `traceId` が切れる | ハンドラーが `c.Request().Context()` ではなく `context.Background()` を使っているか、`ctx.ResetRequest` を省いている。 | ミドルウェアで `ctx.ResetRequest(ctx.Request().WithContext(tracedCtx))` を呼び、`slog`、`pgx`、`gorm` へ `c.Request().Context()` を渡す。 |
+| デプロイ時に末尾のテレメトリバッチが欠落する | `http.Server` と SDK キューの排出前に `SIGTERM` で終了している。 | `signal.NotifyContext` で `SIGTERM` を捕捉し、`srv.Shutdown(shutdownCtx)` 後に `client.Shutdown(nil)` を呼ぶ。 |
+
+関連ドキュメント: [Go SDK](/ja/guides/go)、[Go Gin](/ja/guides/gin)、[Go Echo](/ja/guides/echo)、[Go Fiber](/ja/guides/fiber)、[Go Chi](/ja/guides/chi)、[Go Beego](/ja/guides/beego)、[Go pgx](/ja/guides/pgx)、[Go GORM](/ja/guides/gorm)、[Go slog](/ja/guides/slog)、[OpenTelemetry (OTLP)](/ja/guides/opentelemetry)、[安全な収集](/ja/guides/safe-capture)、[構造化ログ](/ja/concepts/structured-logging)、[アラート](/ja/guides/alerting)、[ライブテール](/ja/guides/live-tail)、[SDK 連携](/ja/guides/sdk-ingestion)、[セットアップを検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+logbrew.co でさらに詳しく: [構造化ログ形式の例](https://logbrew.co/en/guides/log-format)、[Trace ID 伝播ガイド](https://logbrew.co/en/guides/trace-id)、[LogBrew のログ管理](https://logbrew.co/en/logs)、[LogBrew の料金プラン](https://logbrew.co/en/pricing)。
+
+</section>

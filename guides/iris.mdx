@@ -1,0 +1,714 @@
+---
+title: "Go Iris v12 logging, traces, metrics, and errors"
+sidebarTitle: "Go Iris"
+description: "Instrument Go Iris v12 with logbrew: route templates, W3C traceparent, 4xx warnings, redacted 5xx recovery issues, PII redaction, and clean flush."
+---
+
+<section>
+
+LogBrew is an observability platform for developers and coding agents, with a generous free tier, no card needed.
+
+A Go [Iris v12](https://pkg.go.dev/github.com/kataras/iris/v12) (`v12.2.12`) web service routes requests through `iris.New()`, router-level middleware (`app.UseRouter`), and typed path macros alongside [Go SDK](/guides/go), [Go Gin](/guides/gin), [Go Echo](/guides/echo), [Go Fiber](/guides/fiber), [Go Chi](/guides/chi), and [Go Beego](/guides/beego). Without dedicated instrumentation, raw `ctx.Request().URL.Path` values inflate route cardinality with order IDs and scanner 404 paths. Calling `iris.Default()` attaches built-in request logger and recover middleware that print raw URLs, query strings, and panic values to stdout and stderr. Mixing 4xx client responses into 5xx alerts floods grouped issues, and `SIGTERM` exits before queued batches flush. Wire router middleware with `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) to record matched route templates from `ctx.GetCurrentRoute().Path()`, propagate W3C `traceparent`, split 4xx warnings from redacted 5xx recovery issues, skip `/healthz`, and flush cleanly on shutdown.
+
+| Iris v12 signal | Recommended pattern | Destination | What it catches |
+| --- | --- | --- | --- |
+| Route spans and duration metrics | `app.UseRouter(obs.Middleware())` reading `ctx.GetCurrentRoute().Path()` (fallback `"/unmatched"`) | `traces`, `metrics` | Low-cardinality `http_route` templates, `http.server.duration` histograms, `http.server.errors` counters, and W3C `traceparent` |
+| 4xx warnings vs 5xx issues | Status, `obs.RecordError(ctx, err)`, and `ctx.GetErr()` classification in `Middleware()` | `logs`, `issues` | `iris.http.client_error` at `warning` for 4xx responses with zero issues; `iris.http.server_error` plus one redacted issue for 5xx |
+| Panic recovery and clean shutdown | Deferred `recover()` inside `obs.Middleware()` + `http.Server.Shutdown` + `client.Shutdown(nil)` | `issues`, `logs` | Basename stack frames in LogBrew while returning generic 500 JSON and draining queued HTTP batches on `SIGTERM` |
+| End-to-end zero-PII test | `go test -race` with loopback `httptest.NewServer` collector and `logbrew.NewHTTPTransport` | Local test | Proves headers, query strings, request bodies, scanner paths, error text, panic secrets, and `/healthz` stay out of batches |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Before you start</h2>
+
+Use Go `1.26.0` or newer (`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` requires `go 1.26.0`), `github.com/kataras/iris/v12` (`v12.2.12`), and a `server` ingest key created with the [LogBrew CLI](/guides/cli). See [Project key kinds](/guides/verify-setup#project-key-kinds) for key scopes. Store `LOGBREW_SERVER_API_KEY` in a secret manager or an owner-only `0600` file, never in source control.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/kataras/iris/v12@v12.2.12
+```
+
+When `logbrew.Config.APIKey` is empty, `NewAutomaticClient` reads `LOGBREW_SERVER_API_KEY` automatically.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Wire router middleware, recovery, and graceful shutdown</h2>
+
+Register `obs.Middleware()` with `app.UseRouter(...)` so it wraps every incoming request, including unmatched 404 paths. Because router middleware runs before route selection, read `ctx.GetCurrentRoute()` inside the deferred completion block after `ctx.Next()` finishes. Check `route.StatusErrorCode() == 0` so matched routes report templates such as `/api/v1/orders/{id:string}` while unmatched 404 probes collapse to `"/unmatched"`.
+
+Start from `iris.New()` instead of `iris.Default()` and set `app.Logger().SetLevel("error")` so Iris does not attach its default request logger or stderr panic dumper. Call `ctx.ResetRequest(ctx.Request().WithContext(tracedCtx))` to propagate the W3C trace into standard `context.Context`, and call `app.Build()` once before serving `app` behind `http.Server`.
+
+<Steps>
+  <Step title="Add the Iris observer and server entrypoint">
+    Save `iris_observer.go` and `cmd/server/main.go`. `Middleware()` skips `/healthz` and `/readyz`, propagates incoming W3C `Traceparent` into `ctx.Request().Context()` and the outbound `traceparent` response header, recovers panics without leaking values, and emits one span, one duration histogram, one structured log, and at most one redacted issue per request.
+
+    <CodeGroup>
+
+    ```go iris_observer.go
+    package irisobs
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"net/http"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/kataras/iris/v12"
+    )
+
+    const handlerErrKey = "logbrew.handler_error"
+
+    var errServerFailure = errors.New("iris server error")
+
+    type Observer struct {
+    	client    *logbrew.Client
+    	skipPaths map[string]struct{}
+    	seq       atomic.Uint64
+    }
+
+    func NewObserver(client *logbrew.Client, skipPaths ...string) *Observer {
+    	skipped := map[string]struct{}{
+    		"/healthz": {},
+    		"/readyz":  {},
+    	}
+    	for _, path := range skipPaths {
+    		if path != "" {
+    			skipped[path] = struct{}{}
+    		}
+    	}
+    	return &Observer{client: client, skipPaths: skipped}
+    }
+
+    func (o *Observer) nextID(prefix string) string {
+    	return fmt.Sprintf("%s_%d", prefix, o.seq.Add(1))
+    }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    		if !ok {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func safeRequestID(req *http.Request) string {
+    	if candidate := strings.TrimSpace(req.Header.Get("X-Request-Id")); isSafeIdent(candidate, 64) {
+    		return candidate
+    	}
+    	return ""
+    }
+
+    func routeTemplate(ctx iris.Context) string {
+    	if route := ctx.GetCurrentRoute(); route != nil && route.StatusErrorCode() == 0 {
+    		if path := route.Path(); strings.HasPrefix(path, "/") {
+    			return path
+    		}
+    	}
+    	return "/unmatched"
+    }
+
+    func incomingTrace(req *http.Request) (context.Context, logbrew.TraceContext) {
+    	var parent string
+    	if values := req.Header.Values("Traceparent"); len(values) == 1 {
+    		parent = values[0]
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{
+    		Traceparent: parent,
+    	})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(req.Context(), trace), trace
+    }
+
+    func formatTraceparent(trace logbrew.TraceContext) string {
+    	if trace.TraceID == "" || trace.SpanID == "" {
+    		return ""
+    	}
+    	flags := trace.TraceFlags
+    	if flags == "" {
+    		flags = "01"
+    	}
+    	return fmt.Sprintf("00-%s-%s-%s", trace.TraceID, trace.SpanID, flags)
+    }
+
+    func (o *Observer) RecordError(ctx iris.Context, err error) {
+    	if ctx != nil && err != nil {
+    		ctx.Values().Set(handlerErrKey, err)
+    	}
+    }
+
+    func (o *Observer) Middleware() iris.Handler {
+    	return func(ctx iris.Context) {
+    		if _, skip := o.skipPaths[ctx.Request().URL.Path]; skip {
+    			ctx.Next()
+    			return
+    		}
+
+    		tracedCtx, trace := incomingTrace(ctx.Request())
+    		ctx.ResetRequest(ctx.Request().WithContext(tracedCtx))
+    		if tp := formatTraceparent(trace); tp != "" {
+    			ctx.Header("traceparent", tp)
+    		}
+
+    		started := time.Now()
+    		method := ctx.Method()
+    		requestID := safeRequestID(ctx.Request())
+
+    		defer func() {
+    			recovered := recover()
+    			var panicFrames []logbrew.IssueStackFrame
+    			if recovered != nil {
+    				if recovered == http.ErrAbortHandler {
+    					panic(recovered)
+    				}
+    				panicFrames = logbrew.CaptureIssueStackFrames()
+    				if ctx.ResponseWriter().Written() <= 0 {
+    					ctx.StatusCode(http.StatusInternalServerError)
+    					ctx.Header("Content-Type", "application/json; charset=utf-8")
+    					_, _ = ctx.WriteString(`{"error":"internal server error"}`)
+    				}
+    				ctx.StopExecution()
+    			}
+
+    			route := routeTemplate(ctx)
+    			status := ctx.GetStatusCode()
+    			if status == 0 {
+    				status = http.StatusOK
+    			}
+    			if recovered != nil && status < http.StatusInternalServerError {
+    				status = http.StatusInternalServerError
+    			}
+
+    			var handlerErr error
+    			if rawErr, ok := ctx.Values().Get(handlerErrKey).(error); ok {
+    				handlerErr = rawErr
+    			} else if ctxErr := ctx.GetErr(); ctxErr != nil {
+    				handlerErr = ctxErr
+    			}
+
+    			o.recordRequest(tracedCtx, trace, method, route, requestID, status, time.Since(started), recovered, panicFrames, handlerErr)
+    		}()
+
+    		ctx.Next()
+    	}
+    }
+
+    func (o *Observer) recordRequest(
+    	ctx context.Context,
+    	trace logbrew.TraceContext,
+    	method, route, requestID string,
+    	status int,
+    	elapsed time.Duration,
+    	recovered any,
+    	panicFrames []logbrew.IssueStackFrame,
+    	handlerErr error,
+    ) {
+    	if o.client == nil {
+    		return
+    	}
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	durMs := float64(elapsed.Microseconds()) / 1000.0
+    	spanStatus := "ok"
+    	if recovered != nil || status >= http.StatusInternalServerError {
+    		spanStatus = "error"
+    	}
+
+    	meta := map[string]any{
+    		"http_framework":   "iris",
+    		"http_method":      method,
+    		"http_route":       route,
+    		"http_status_code": status,
+    	}
+    	if requestID != "" {
+    		meta["request_id"] = requestID
+    	}
+
+    	if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    		Trace:      trace,
+    		Name:       "http.server " + method + " " + route,
+    		Status:     spanStatus,
+    		DurationMs: &durMs,
+    		Metadata:   meta,
+    	}); err == nil {
+    		_ = o.client.Span(o.nextID("iris_span"), now, spanAttrs)
+    	}
+
+    	_ = o.client.MetricContext(ctx, o.nextID("iris_dur"), now, logbrew.MetricAttributes{
+    		Name:        "http.server.duration",
+    		Kind:        "histogram",
+    		Value:       durMs,
+    		Unit:        "ms",
+    		Temporality: "delta",
+    		Metadata:    meta,
+    	})
+
+    	if status >= http.StatusBadRequest {
+    		_ = o.client.MetricContext(ctx, o.nextID("iris_err"), now, logbrew.MetricAttributes{
+    			Name:        "http.server.errors",
+    			Kind:        "counter",
+    			Value:       1,
+    			Unit:        "1",
+    			Temporality: "delta",
+    			Metadata:    meta,
+    		})
+    	}
+
+    	switch {
+    	case recovered != nil:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.panic",
+    			Level:    "error",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromPanic(
+    			recovered,
+    			"Iris panic in "+method+" "+route,
+    			"iris.panic",
+    			false,
+    			panicFrames,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("iris_iss"), now, attrs)
+    		}
+    	case status >= http.StatusInternalServerError:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.server_error",
+    			Level:    "error",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    		cause := handlerErr
+    		if cause == nil {
+    			cause = errServerFailure
+    		}
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			cause,
+    			fmt.Sprintf("Iris %s %s failed (%d)", method, route, status),
+    			"iris.http",
+    			true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("iris_iss"), now, attrs)
+    		}
+    	case status >= http.StatusBadRequest:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.client_error",
+    			Level:    "warning",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    	default:
+    		_ = o.client.LogContext(ctx, o.nextID("iris_log"), now, logbrew.LogAttributes{
+    			Message:  "iris.http.request",
+    			Level:    "info",
+    			Logger:   "iris",
+    			Metadata: meta,
+    		})
+    	}
+    }
+    ```
+
+    ```go cmd/server/main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"net/http"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/irisobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/kataras/iris/v12"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-api", Version: "1.4.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-api@1.4.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := irisobs.NewObserver(client)
+    	app := iris.New()
+    	app.Logger().SetLevel("error")
+    	app.UseRouter(obs.Middleware())
+
+    	app.Get("/healthz", func(c iris.Context) {
+    		c.StatusCode(http.StatusOK)
+    		_, _ = c.WriteString("ok")
+    	})
+    	app.Post("/api/v1/orders/{id:string}", func(c iris.Context) {
+    		if c.Params().Get("id") == "missing" {
+    			c.StatusCode(http.StatusNotFound)
+    			_ = c.JSON(iris.Map{"error": "order not found"})
+    			return
+    		}
+    		_ = client.LogContext(c.Request().Context(), "order_processed", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+    			Message: "order.processed",
+    			Level:   "info",
+    			Logger:  "orders-api",
+    		})
+    		c.StatusCode(http.StatusOK)
+    		_ = c.JSON(iris.Map{"status": "processing"})
+    	})
+    	must(app.Build())
+
+    	srv := &http.Server{
+    		Addr:              "127.0.0.1:8080",
+    		Handler:           app,
+    		ReadHeaderTimeout: 5 * time.Second,
+    	}
+    	serveErrCh := make(chan error, 1)
+    	go func() {
+    		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+    			serveErrCh <- err
+    			return
+    		}
+    		serveErrCh <- nil
+    	}()
+
+    	var serveErr error
+    	select {
+    	case <-ctx.Done():
+    		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    		defer cancel()
+    		serveErr = srv.Shutdown(shutdownCtx)
+    	case serveErr = <-serveErrCh:
+    	}
+
+    	_, flushErr := client.Shutdown(nil)
+    	must(errors.Join(serveErr, flushErr))
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    Pass `c.Request().Context()` to [Go slog](/guides/slog), [Go pgx](/guides/pgx), and [Go GORM](/guides/gorm) inside Iris handlers so child database spans and application logs inherit the active `traceId`.
+
+    **Checkpoint:** run `go run ./cmd/server` and send a `POST /api/v1/orders/ord_42` request with a `Traceparent` header. The response includes an outbound `traceparent` header sharing the incoming `traceId`, and LogBrew receives one `http.server POST /api/v1/orders/{id:string}` span, one `http.server.duration` histogram, and two correlated `info` logs.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify end-to-end capture and redaction with go test</h2>
+
+Run a loopback collector test with `go test -race -v ./...` to verify HTTP batch delivery, W3C `traceparent` correlation, matched route templates, `"/unmatched"` 404 normalization, 4xx warnings vs redacted 5xx issues, `/healthz` exclusion, and clean shutdown flush.
+
+```go iris_observer_test.go
+package irisobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/kataras/iris/v12"
+)
+
+type ingestBatch struct {
+	Events []struct {
+		Type       string `json:"type"`
+		Attributes struct {
+			Message      string         `json:"message"`
+			Level        string         `json:"level"`
+			Name         string         `json:"name"`
+			Status       string         `json:"status"`
+			TraceID      string         `json:"traceId"`
+			ParentSpanID string         `json:"parentSpanId"`
+			Title        string         `json:"title"`
+			Metadata     map[string]any `json:"metadata"`
+			Context      *struct {
+				Trace *struct {
+					TraceID string `json:"traceId"`
+				} `json:"trace"`
+			} `json:"context"`
+			ExceptionChain *struct {
+				Entries []struct {
+					MessageState string `json:"messageState"`
+				} `json:"entries"`
+			} `json:"exceptionChain"`
+		} `json:"attributes"`
+	} `json:"events"`
+}
+
+func TestIrisObserverEndToEndCollector(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		rawPayloads []string
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawPayloads = append(rawPayloads, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer collector.Close()
+
+	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{
+		Endpoint: collector.URL + "/v1/ingest",
+		Client:   collector.Client(),
+	})
+	if err != nil {
+		t.Fatalf("new transport: %v", err)
+	}
+	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+		APIKey: "lbw_ingest_example_iris",
+	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+
+	obs := NewObserver(client)
+	app := iris.New()
+	app.Logger().SetLevel("error")
+	app.UseRouter(obs.Middleware())
+	app.Get("/healthz", func(ctx iris.Context) {
+		ctx.StatusCode(http.StatusOK)
+		_, _ = ctx.WriteString("ok")
+	})
+	app.Post("/api/v1/orders/{id:string}", func(ctx iris.Context) {
+		switch ctx.Params().Get("id") {
+		case "bad":
+			ctx.StatusCode(http.StatusBadRequest)
+			_ = ctx.JSON(iris.Map{"error": "bad request"})
+		case "fail":
+			obs.RecordError(ctx, errors.New("db timeout for SYNTHETIC_DB_ERR_PII"))
+			ctx.StatusCode(http.StatusInternalServerError)
+			_ = ctx.JSON(iris.Map{"error": "internal server error"})
+		case "panic":
+			panic("SYNTHETIC_PANIC_SECRET")
+		default:
+			trace, _ := logbrew.LogBrewTraceFromContext(ctx.Request().Context())
+			_ = client.LogContext(ctx.Request().Context(), "handler_order_ok", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+				Message: "order.processed",
+				Level:   "info",
+				Logger:  "orders-api",
+			})
+			ctx.StatusCode(http.StatusOK)
+			_ = ctx.JSON(iris.Map{"trace_id": trace.TraceID})
+		}
+	})
+	if err := app.Build(); err != nil {
+		t.Fatalf("build app: %v", err)
+	}
+
+	const wantTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const wantParentSpanID = "00f067aa0ba902b7"
+
+	appSrv := httptest.NewServer(app)
+	send := func(method, target, body string) (*http.Response, string) {
+		req, _ := http.NewRequest(method, appSrv.URL+target, strings.NewReader(body))
+		req.Header.Set("Traceparent", "00-"+wantTraceID+"-"+wantParentSpanID+"-01")
+		req.Header.Set("Authorization", "Bearer SYNTHETIC_BEARER_TOKEN")
+		req.Header.Set("Cookie", "session=SYNTHETIC_COOKIE_VAL")
+		req.Header.Set("X-Api-Key", "SYNTHETIC_API_KEY")
+		req.Header.Set("X-Request-Id", "req_iris_42")
+		resp, err := appSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	_, _ = send(http.MethodGet, "/healthz", "")
+	okResp, okBody := send(http.MethodPost, "/api/v1/orders/ord_42?token=SYNTHETIC_QUERY_TOKEN", `{"email":"SYNTHETIC_BODY_EMAIL@example.com"}`)
+	if okResp.StatusCode != http.StatusOK || !strings.Contains(okBody, wantTraceID) {
+		t.Fatalf("unexpected ok response: %d %s", okResp.StatusCode, okBody)
+	}
+	if gotTP := okResp.Header.Get("traceparent"); !strings.Contains(gotTP, wantTraceID) {
+		t.Fatalf("missing outbound traceparent header: %q", gotTP)
+	}
+	_, _ = send(http.MethodPost, "/api/v1/orders/bad?email=SYNTHETIC_QUERY_EMAIL", `{"card":"SYNTHETIC_BODY_CARD"}`)
+	_, _ = send(http.MethodGet, "/scanner/SYNTHETIC_SCANNER_PATH", "")
+	_, _ = send(http.MethodPost, "/api/v1/orders/fail", `{"secret":"SYNTHETIC_FAIL_BODY"}`)
+	panicResp, panicBody := send(http.MethodPost, "/api/v1/orders/panic", `{"secret":"SYNTHETIC_PANIC_BODY"}`)
+	if panicResp.StatusCode != http.StatusInternalServerError || strings.Contains(panicBody, "SYNTHETIC_PANIC_SECRET") {
+		t.Fatalf("unexpected panic response: %d %s", panicResp.StatusCode, panicBody)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = appSrv.Config.Shutdown(shutdownCtx)
+	appSrv.Close()
+	if _, err := client.Shutdown(nil); err != nil {
+		t.Fatalf("client shutdown: %v", err)
+	}
+
+	mu.Lock()
+	allPayload := strings.Join(rawPayloads, "\n")
+	mu.Unlock()
+	for _, secret := range []string{
+		"SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_COOKIE_VAL", "SYNTHETIC_API_KEY",
+		"SYNTHETIC_QUERY_TOKEN", "SYNTHETIC_QUERY_EMAIL",
+		"SYNTHETIC_BODY_EMAIL@example.com", "SYNTHETIC_BODY_CARD",
+		"SYNTHETIC_FAIL_BODY", "SYNTHETIC_PANIC_BODY",
+		"SYNTHETIC_DB_ERR_PII", "SYNTHETIC_PANIC_SECRET",
+		"SYNTHETIC_SCANNER_PATH", "/healthz",
+	} {
+		if strings.Contains(allPayload, secret) {
+			t.Fatalf("sensitive value %q leaked into collector payload", secret)
+		}
+	}
+
+	var spans, issues, warnLogs, errLogs int
+	var sawMatched, sawUnmatched, sawHandlerLog, sawRedacted bool
+	for _, raw := range rawPayloads {
+		var batch ingestBatch
+		_ = json.Unmarshal([]byte(raw), &batch)
+		for _, ev := range batch.Events {
+			switch ev.Type {
+			case "span":
+				spans++
+				if ev.Attributes.Metadata["http_route"] == "/api/v1/orders/{id:string}" {
+					sawMatched = true
+				}
+				if ev.Attributes.Metadata["http_route"] == "/unmatched" {
+					sawUnmatched = true
+				}
+			case "log":
+				if ev.Attributes.Level == "warning" {
+					warnLogs++
+				}
+				if ev.Attributes.Level == "error" {
+					errLogs++
+				}
+				if ev.Attributes.Message == "order.processed" && ev.Attributes.Context != nil && ev.Attributes.Context.Trace != nil && ev.Attributes.Context.Trace.TraceID == wantTraceID {
+					sawHandlerLog = true
+				}
+			case "issue":
+				issues++
+				if ev.Attributes.ExceptionChain != nil && len(ev.Attributes.ExceptionChain.Entries) > 0 && ev.Attributes.ExceptionChain.Entries[0].MessageState == "redacted" {
+					sawRedacted = true
+				}
+			}
+		}
+	}
+	if spans != 5 || issues != 2 || warnLogs != 2 || errLogs != 2 || !sawMatched || !sawUnmatched || !sawHandlerLog || !sawRedacted {
+		t.Fatalf("unexpected counts: spans=%d issues=%d warn=%d err=%d matched=%v unmatched=%v handlerLog=%v redacted=%v",
+			spans, issues, warnLogs, errLogs, sawMatched, sawUnmatched, sawHandlerLog, sawRedacted)
+	}
+}
+```
+
+LogBrew also scrubs `authorization`, `cookie`, `password`, `secret`, `api_key`, and `*token` metadata keys server-side. See [Safe capture](/guides/safe-capture) and [Structured logging](/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verify delivery with CLI, live tail, and MCP</h2>
+
+<Steps>
+  <Step title="Check project readiness with logbrew doctor">
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Checkpoint:** `logbrew doctor` reports `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry`, and `logs` passing.
+  </Step>
+
+  <Step title="Read Iris logs, metrics, traces, and issues">
+    Query `iris.http.*` logs, inspect `http.server.duration` histograms, or stream live errors with [Live tail](/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "iris.http" --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Checkpoint:** `logbrew read logs` shows `iris.http.request`, `iris.http.client_error`, `iris.http.server_error`, and `iris.http.panic` tagged with `http_route` and `http_status_code`, and `logbrew read issues` lists only 5xx failures and panics.
+  </Step>
+
+  <Step title="Triage slow routes and 5xx issues with hosted MCP">
+    Connect any AI coding agent to the hosted LogBrew MCP server at `https://logbrew.co/mcp` to inspect traces, logs, metrics, and grouped issues:
+
+    ```text
+    In my orders-api LogBrew project, group iris.http.client_error, iris.http.server_error, and iris.http.panic logs from the last 24 hours by http_method, http_route, and http_status_code, compare http.server.duration spikes across releases, and inspect linked traces for 5xx issues. Do not change code yet.
+    ```
+
+    See [Connect an AI agent with MCP](/guides/mcp) for OAuth setup and read-only URL scoping.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Troubleshooting</h2>
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Every route reports `"/unmatched"` | `routeTemplate(ctx)` ran before `ctx.Next()` matched the route. | Read `ctx.GetCurrentRoute()` inside the deferred block after `ctx.Next()` returns. |
+| 404 responses miss spans and warning logs | Middleware used `app.Use(...)` instead of `app.UseRouter(...)`. | Register `obs.Middleware()` with `app.UseRouter(...)` so unmatched requests enter the wrapper. |
+| Panics log raw URLs and query strings to stderr | `iris.Default()` attached built-in logger and recover middleware. | Construct the server with `iris.New()`, set `app.Logger().SetLevel("error")`, and handle panics inside `obs.Middleware()`. |
+| `http.Server` returns 404 for every route | `app.Build()` was not called before passing `app` as `http.Server.Handler`. | Call `app.Build()` once after registering all middleware and routes. |
+| Downstream database spans lose `traceId` | Handler used `context.Background()` instead of `c.Request().Context()` or skipped `ctx.ResetRequest`. | Call `ctx.ResetRequest(ctx.Request().WithContext(tracedCtx))` in middleware and pass `c.Request().Context()` to `slog`, `pgx`, and `gorm`. |
+| Final telemetry batches drop on deploy | Process exited on `SIGTERM` before draining `http.Server` and the SDK queue. | Catch `SIGTERM` with `signal.NotifyContext`, call `srv.Shutdown(shutdownCtx)`, then call `client.Shutdown(nil)`. |
+
+Related docs: [Go SDK](/guides/go), [Go Gin](/guides/gin), [Go Echo](/guides/echo), [Go Fiber](/guides/fiber), [Go Chi](/guides/chi), [Go Beego](/guides/beego), [Go pgx](/guides/pgx), [Go GORM](/guides/gorm), [Go slog](/guides/slog), [OpenTelemetry (OTLP)](/guides/opentelemetry), [Safe capture](/guides/safe-capture), [Structured logging](/concepts/structured-logging), [Alerting](/guides/alerting), [Live tail](/guides/live-tail), [SDK integration](/guides/sdk-ingestion), [Verify your setup](/guides/verify-setup), [Use the CLI](/guides/cli), and [Connect an AI agent with MCP](/guides/mcp).
+
+More on logbrew.co: [Structured log format examples](https://logbrew.co/en/guides/log-format), [Trace ID propagation guide](https://logbrew.co/en/guides/trace-id), [Log management in LogBrew](https://logbrew.co/en/logs), and [LogBrew pricing](https://logbrew.co/en/pricing).
+
+</section>
