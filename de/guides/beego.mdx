@@ -1,0 +1,734 @@
+---
+title: "Go Beego v2: Logging, Traces, Metriken und Fehler"
+sidebarTitle: "Go Beego"
+description: "Go Beego v2 mit logbrew instrumentieren: Routenmuster, W3C traceparent, 4xx-Warnungen, geschwärzte 5xx-Issues, PII-Schutz und sauberer Flush."
+---
+
+<section>
+
+LogBrew ist eine Observability-Plattform für Entwickler und Coding-Agenten mit einem großzügigen kostenlosen Tarif ohne Kreditkarte.
+
+Ein Go-[Beego-v2](https://pkg.go.dev/github.com/beego/beego/v2/server/web)-Webdienst (`v2.3.10`) leitet Anfragen über `ControllerRegister`, Filterketten und einen Panic-Recovery-Callback neben [Go SDK](/de/guides/go), [Go Gin](/de/guides/gin), [Go Echo](/de/guides/echo), [Go Fiber](/de/guides/fiber) und [Go Chi](/de/guides/chi). Ohne eigene Instrumentierung blähen rohe `ctx.Request.URL.Path`-Werte die Routenkardinalität mit Bestell-IDs und 404-Scanner-Pfaden auf. Beegos Standard-`defaultRecoverPanic` schreibt `ctx.Input.URL()` und rohe Panic-Werte nach stderr und gibt im Dev-Modus Stacktraces aus. Wer 4xx-Client-Antworten mit 5xx-Alarmen mischt, überflutet gruppierte Issues, und `SIGTERM` beendet den Prozess, bevor gepufferte Batches geleert sind. Binden Sie eine `FilterChain` und eine eigene `RecoverFunc` mit `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) ein, um erkannte Routenmuster aufzuzeichnen, W3C `traceparent` weiterzugeben, 4xx-Warnungen von geschwärzten 5xx-Issues zu trennen, `/healthz` auszulassen und beim Beenden sauber zu flushen.
+
+| Beego-v2-Signal | Empfohlenes Muster | Ziel | Was erfasst wird |
+| --- | --- | --- | --- |
+| Routen-Spans und Dauermetriken | `obs.FilterChain()` liest `ctx.Input.GetData("RouterPattern")` (Fallback `"/unmatched"`) | `traces`, `metrics` | `http_route`-Vorlagen mit geringer Kardinalität, `http.server.duration`-Histogramme, `http.server.errors`-Zähler und W3C `traceparent` |
+| 4xx-Warnungen vs. 5xx-Issues | Status- und `obs.RecordError(ctx, err)`-Klassifizierung in `FilterChain()` | `logs`, `issues` | `beego.http.client_error` auf `warning` für 4xx ohne Issues; `beego.http.server_error` plus ein geschwärztes Issue für 5xx |
+| Panic-Recovery und sauberer Shutdown | Eigene `cfg.RecoverFunc = obs.RecoverFunc()` + `http.Server.Shutdown` + `client.Shutdown(nil)` | `issues`, `logs` | Dateinamen-Stackframes in LogBrew bei generischem 500-JSON für Clients und vollständigem HTTP-Batch-Flush auf `SIGTERM` |
+| End-to-End-Test ohne PII | `go test -race` mit lokalem `httptest.NewServer`-Collector und `logbrew.NewHTTPTransport` | Lokaler Test | Belegt, dass Header, Query-Strings, Request-Bodies, Scanner-Pfade, Fehlertexte, Panic-Geheimnisse und `/healthz` nicht in Batches landen |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Voraussetzungen</h2>
+
+Verwenden Sie Go `1.26.0` oder neuer (`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` benötigt `go 1.26.0`), `github.com/beego/beego/v2` (`v2.3.10`) und einen mit der [LogBrew CLI](/de/guides/cli) erstellten `server`-Ingest-Schlüssel. Die Geltungsbereiche stehen unter [Projektschlüsselarten](/de/guides/verify-setup#project-key-kinds). Speichern Sie `LOGBREW_SERVER_API_KEY` in einem Secret Manager oder einer `0600`-Datei, niemals im Repository.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/beego/beego/v2@v2.3.10
+```
+
+Wenn `logbrew.Config.APIKey` leer bleibt, liest `NewAutomaticClient` automatisch `LOGBREW_SERVER_API_KEY`.
+
+</section>
+
+<section>
+
+<h2 noAnchor>FilterChain, RecoverFunc und sauberen Shutdown einrichten</h2>
+
+Beegos `ControllerRegister.ServeHTTP` führt `InsertFilterChain("/*", ...)`-Filter vor dem Routing aus und setzt `ctx.Input.SetData("RouterPattern", ...)`, sobald eine Route passt. Lesen Sie `RouterPattern` erst nach der Rückkehr von `next(ctx)`, damit passende Routen Muster wie `/api/v1/orders/:id` verwenden und nicht passende 404-Anfragen auf `"/unmatched"` zusammengefasst werden.
+
+Ersetzen Sie `cfg.RecoverFunc` durch `obs.RecoverFunc()`, setzen Sie `cfg.RunMode = web.PROD` und deaktivieren Sie `cfg.EnableErrorsRender`. So bleibt `web.ErrAbort` für reguläre Controller-Abbrüche intakt, während der Standard-Handler keine rohen URLs, Query-Strings oder Panic-Werte mehr ausgibt. Rufen Sie `app.Handlers.Init()` auf, bevor Sie `app.Handlers` über `http.Server` bedienen, damit die Filterkette vor der ersten Anfrage bereitsteht.
+
+<Steps>
+  <Step title="Beego-Observer und Server-Einstiegspunkt anlegen">
+    Speichern Sie `beego_observer.go` und `cmd/server/main.go`. `FilterChain()` überspringt `/healthz` und `/readyz`, überträgt eingehendes W3C `Traceparent` in `ctx.Request.Context()` sowie den ausgehenden `traceparent`-Antwortheader und erzeugt pro Anfrage einen Span, ein Dauerhistogramm, ein strukturiertes Log und höchstens ein geschwärztes Issue.
+
+    <CodeGroup>
+
+    ```go beego_observer.go
+    package beegoobs
+
+    import (
+    	"context"
+    	"errors"
+    	"fmt"
+    	"net/http"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/beego/beego/v2/server/web"
+    	beecontext "github.com/beego/beego/v2/server/web/context"
+    )
+
+    const (
+    	panicValueKey  = "logbrew.panic_value"
+    	panicFramesKey = "logbrew.panic_frames"
+    	handlerErrKey  = "logbrew.handler_error"
+    )
+
+    var errServerFailure = errors.New("beego server error")
+
+    type Observer struct {
+    	client    *logbrew.Client
+    	skipPaths map[string]struct{}
+    	seq       atomic.Uint64
+    }
+
+    func NewObserver(client *logbrew.Client, skipPaths ...string) *Observer {
+    	skipped := map[string]struct{}{
+    		"/healthz": {},
+    		"/readyz":  {},
+    	}
+    	for _, path := range skipPaths {
+    		if path != "" {
+    			skipped[path] = struct{}{}
+    		}
+    	}
+    	return &Observer{client: client, skipPaths: skipped}
+    }
+
+    func (o *Observer) nextID(prefix string) string {
+    	return fmt.Sprintf("%s_%d", prefix, o.seq.Add(1))
+    }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    		if !ok {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func safeRequestID(req *http.Request) string {
+    	if candidate := strings.TrimSpace(req.Header.Get("X-Request-Id")); isSafeIdent(candidate, 64) {
+    		return candidate
+    	}
+    	return ""
+    }
+
+    func routeTemplate(ctx *beecontext.Context) string {
+    	if raw := ctx.Input.GetData("RouterPattern"); raw != nil {
+    		if pattern, ok := raw.(string); ok && strings.HasPrefix(pattern, "/") {
+    			return pattern
+    		}
+    	}
+    	return "/unmatched"
+    }
+
+    func incomingTrace(req *http.Request) (context.Context, logbrew.TraceContext) {
+    	var parent string
+    	if values := req.Header.Values("Traceparent"); len(values) == 1 {
+    		parent = values[0]
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{
+    		Traceparent: parent,
+    	})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(req.Context(), trace), trace
+    }
+
+    func formatTraceparent(trace logbrew.TraceContext) string {
+    	if trace.TraceID == "" || trace.SpanID == "" {
+    		return ""
+    	}
+    	flags := trace.TraceFlags
+    	if flags == "" {
+    		flags = "01"
+    	}
+    	return fmt.Sprintf("00-%s-%s-%s", trace.TraceID, trace.SpanID, flags)
+    }
+
+    func resolvedStatus(ctx *beecontext.Context) int {
+    	if ctx.ResponseWriter.Status != 0 {
+    		return ctx.ResponseWriter.Status
+    	}
+    	if ctx.Output.Status != 0 {
+    		return ctx.Output.Status
+    	}
+    	return http.StatusOK
+    }
+
+    func (o *Observer) RecordError(ctx *beecontext.Context, err error) {
+    	if ctx != nil && err != nil {
+    		ctx.Input.SetData(handlerErrKey, err)
+    	}
+    }
+
+    func (o *Observer) RecoverFunc() func(*beecontext.Context, *web.Config) {
+    	return func(ctx *beecontext.Context, cfg *web.Config) {
+    		recovered := recover()
+    		if recovered == nil || recovered == web.ErrAbort {
+    			return
+    		}
+    		if cfg != nil && !cfg.RecoverPanic {
+    			panic(recovered)
+    		}
+    		ctx.Input.SetData(panicValueKey, recovered)
+    		ctx.Input.SetData(panicFramesKey, logbrew.CaptureIssueStackFrames())
+    		if !ctx.ResponseWriter.Started {
+    			ctx.Output.SetStatus(http.StatusInternalServerError)
+    			ctx.Output.Header("Content-Type", "application/json; charset=utf-8")
+    			_ = ctx.Output.Body([]byte(`{"error":"internal server error"}`))
+    		}
+    	}
+    }
+
+    func (o *Observer) FilterChain() web.FilterChain {
+    	return func(next web.FilterFunc) web.FilterFunc {
+    		return func(ctx *beecontext.Context) {
+    			if _, skip := o.skipPaths[ctx.Request.URL.Path]; skip {
+    				next(ctx)
+    				return
+    			}
+
+    			tracedCtx, trace := incomingTrace(ctx.Request)
+    			ctx.Request = ctx.Request.WithContext(tracedCtx)
+    			if tp := formatTraceparent(trace); tp != "" {
+    				ctx.Output.Header("traceparent", tp)
+    			}
+
+    			started := time.Now()
+    			method := ctx.Request.Method
+    			requestID := safeRequestID(ctx.Request)
+
+    			next(ctx)
+
+    			route := routeTemplate(ctx)
+    			status := resolvedStatus(ctx)
+    			recovered := ctx.Input.GetData(panicValueKey)
+    			var frames []logbrew.IssueStackFrame
+    			if rawFrames, ok := ctx.Input.GetData(panicFramesKey).([]logbrew.IssueStackFrame); ok {
+    				frames = rawFrames
+    			}
+    			var handlerErr error
+    			if rawErr, ok := ctx.Input.GetData(handlerErrKey).(error); ok {
+    				handlerErr = rawErr
+    			}
+
+    			o.recordRequest(tracedCtx, trace, method, route, requestID, status, time.Since(started), recovered, frames, handlerErr)
+    		}
+    	}
+    }
+
+    func (o *Observer) recordRequest(
+    	ctx context.Context,
+    	trace logbrew.TraceContext,
+    	method, route, requestID string,
+    	status int,
+    	elapsed time.Duration,
+    	recovered any,
+    	panicFrames []logbrew.IssueStackFrame,
+    	handlerErr error,
+    ) {
+    	if o.client == nil {
+    		return
+    	}
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	durMs := float64(elapsed.Microseconds()) / 1000.0
+    	spanStatus := "ok"
+    	if recovered != nil || status >= http.StatusInternalServerError {
+    		spanStatus = "error"
+    	}
+
+    	meta := map[string]any{
+    		"http_framework":   "beego",
+    		"http_method":      method,
+    		"http_route":       route,
+    		"http_status_code": status,
+    	}
+    	if requestID != "" {
+    		meta["request_id"] = requestID
+    	}
+
+    	if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    		Trace:      trace,
+    		Name:       "http.server " + method + " " + route,
+    		Status:     spanStatus,
+    		DurationMs: &durMs,
+    		Metadata:   meta,
+    	}); err == nil {
+    		_ = o.client.Span(o.nextID("beego_span"), now, spanAttrs)
+    	}
+
+    	_ = o.client.MetricContext(ctx, o.nextID("beego_dur"), now, logbrew.MetricAttributes{
+    		Name:        "http.server.duration",
+    		Kind:        "histogram",
+    		Value:       durMs,
+    		Unit:        "ms",
+    		Temporality: "delta",
+    		Metadata:    meta,
+    	})
+
+    	if status >= http.StatusBadRequest {
+    		_ = o.client.MetricContext(ctx, o.nextID("beego_err"), now, logbrew.MetricAttributes{
+    			Name:        "http.server.errors",
+    			Kind:        "counter",
+    			Value:       1,
+    			Unit:        "1",
+    			Temporality: "delta",
+    			Metadata:    meta,
+    		})
+    	}
+
+    	switch {
+    	case recovered != nil:
+    		_ = o.client.LogContext(ctx, o.nextID("beego_log"), now, logbrew.LogAttributes{
+    			Message:  "beego.http.panic",
+    			Level:    "error",
+    			Logger:   "beego",
+    			Metadata: meta,
+    		})
+    		if attrs, err := logbrew.IssueAttributesFromPanic(
+    			recovered,
+    			"Beego panic in "+method+" "+route,
+    			"beego.panic",
+    			false,
+    			panicFrames,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("beego_iss"), now, attrs)
+    		}
+    	case status >= http.StatusInternalServerError:
+    		_ = o.client.LogContext(ctx, o.nextID("beego_log"), now, logbrew.LogAttributes{
+    			Message:  "beego.http.server_error",
+    			Level:    "error",
+    			Logger:   "beego",
+    			Metadata: meta,
+    		})
+    		cause := handlerErr
+    		if cause == nil {
+    			cause = errServerFailure
+    		}
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			cause,
+    			fmt.Sprintf("Beego %s %s failed (%d)", method, route, status),
+    			"beego.http",
+    			true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("beego_iss"), now, attrs)
+    		}
+    	case status >= http.StatusBadRequest:
+    		_ = o.client.LogContext(ctx, o.nextID("beego_log"), now, logbrew.LogAttributes{
+    			Message:  "beego.http.client_error",
+    			Level:    "warning",
+    			Logger:   "beego",
+    			Metadata: meta,
+    		})
+    	default:
+    		_ = o.client.LogContext(ctx, o.nextID("beego_log"), now, logbrew.LogAttributes{
+    			Message:  "beego.http.request",
+    			Level:    "info",
+    			Logger:   "beego",
+    			Metadata: meta,
+    		})
+    	}
+    }
+    ```
+
+    ```go cmd/server/main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"net/http"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/beegoobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/beego/beego/v2/server/web"
+    	beecontext "github.com/beego/beego/v2/server/web/context"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-api", Version: "1.4.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-api@1.4.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := beegoobs.NewObserver(client)
+    	cfg := *web.BConfig
+    	cfg.RunMode = web.PROD
+    	cfg.RecoverPanic = true
+    	cfg.EnableErrorsRender = false
+    	cfg.EnableErrorsShow = false
+    	cfg.RecoverFunc = obs.RecoverFunc()
+
+    	app := web.NewHttpServerWithCfg(&cfg)
+    	app.InsertFilterChain("/*", obs.FilterChain())
+
+    	app.Get("/healthz", func(c *beecontext.Context) {
+    		c.Output.SetStatus(http.StatusOK)
+    		_ = c.Output.Body([]byte("ok"))
+    	})
+    	app.Post("/api/v1/orders/:id", func(c *beecontext.Context) {
+    		if c.Input.Param(":id") == "missing" {
+    			c.Output.SetStatus(http.StatusNotFound)
+    			_ = c.Output.JSON(map[string]string{"error": "order not found"}, false, false)
+    			return
+    		}
+    		_ = client.LogContext(c.Request.Context(), "order_processed", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+    			Message: "order.processed",
+    			Level:   "info",
+    			Logger:  "orders-api",
+    		})
+    		c.Output.SetStatus(http.StatusOK)
+    		_ = c.Output.JSON(map[string]string{"status": "processing"}, false, false)
+    	})
+    	app.Handlers.Init()
+
+    	srv := &http.Server{
+    		Addr:              "127.0.0.1:8080",
+    		Handler:           app.Handlers,
+    		ReadHeaderTimeout: 5 * time.Second,
+    	}
+    	serveErrCh := make(chan error, 1)
+    	go func() {
+    		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+    			serveErrCh <- err
+    			return
+    		}
+    		serveErrCh <- nil
+    	}()
+
+    	var serveErr error
+    	select {
+    	case <-ctx.Done():
+    		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    		defer cancel()
+    		serveErr = srv.Shutdown(shutdownCtx)
+    	case serveErr = <-serveErrCh:
+    	}
+
+    	_, flushErr := client.Shutdown(nil)
+    	must(errors.Join(serveErr, flushErr))
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    Übergeben Sie `c.Request.Context()` in Beego-Controllern an [Go slog](/de/guides/slog), [Go pgx](/de/guides/pgx) und [Go GORM](/de/guides/gorm), damit nachgelagerte Datenbank-Spans und Logs dieselbe `traceId` erben.
+
+    **Prüfpunkt:** Starten Sie `go run ./cmd/server` und senden Sie `POST /api/v1/orders/ord_42` mit einem `Traceparent`-Header. Die Antwort enthält einen ausgehenden `traceparent`-Header mit derselben `traceId`, und LogBrew erhält einen `http.server POST /api/v1/orders/:id`-Span, ein `http.server.duration`-Histogramm und zwei korrelierte `info`-Logs.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>End-to-End-Erfassung und Schwärzung mit go test prüfen</h2>
+
+Führen Sie `go test -race -v ./...` gegen einen lokalen Collector aus, um HTTP-Batch-Zustellung, W3C-`traceparent`-Korrelation, Routenmuster, `"/unmatched"`-404-Normalisierung, 4xx-Warnungen gegenüber geschwärzten 5xx-Issues, `/healthz`-Ausschluss und sauberes Leeren beim Shutdown zu prüfen.
+
+```go beego_observer_test.go
+package beegoobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/beego/beego/v2/server/web"
+	beecontext "github.com/beego/beego/v2/server/web/context"
+)
+
+type ingestBatch struct {
+	Events []struct {
+		Type       string `json:"type"`
+		Attributes struct {
+			Message        string         `json:"message"`
+			Level          string         `json:"level"`
+			Name           string         `json:"name"`
+			Status         string         `json:"status"`
+			TraceID        string         `json:"traceId"`
+			ParentSpanID   string         `json:"parentSpanId"`
+			Title          string         `json:"title"`
+			Metadata       map[string]any `json:"metadata"`
+			Context        *struct {
+				Trace *struct {
+					TraceID string `json:"traceId"`
+				} `json:"trace"`
+			} `json:"context"`
+			ExceptionChain *struct {
+				Entries []struct {
+					MessageState string `json:"messageState"`
+				} `json:"entries"`
+			} `json:"exceptionChain"`
+		} `json:"attributes"`
+	} `json:"events"`
+}
+
+func TestBeegoObserverEndToEndCollector(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		rawPayloads []string
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawPayloads = append(rawPayloads, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer collector.Close()
+
+	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{
+		Endpoint: collector.URL + "/v1/ingest",
+		Client:   collector.Client(),
+	})
+	if err != nil {
+		t.Fatalf("new transport: %v", err)
+	}
+	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+		APIKey: "lbw_ingest_example_beego",
+	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+
+	obs := NewObserver(client)
+	cfg := *web.BConfig
+	cfg.RunMode = web.PROD
+	cfg.RecoverPanic = true
+	cfg.EnableErrorsRender = false
+	cfg.EnableErrorsShow = false
+	cfg.RecoverFunc = obs.RecoverFunc()
+
+	app := web.NewHttpServerWithCfg(&cfg)
+	app.InsertFilterChain("/*", obs.FilterChain())
+	app.Get("/healthz", func(ctx *beecontext.Context) {
+		ctx.Output.SetStatus(http.StatusOK)
+		_ = ctx.Output.Body([]byte("ok"))
+	})
+	app.Post("/api/v1/orders/:id", func(ctx *beecontext.Context) {
+		switch ctx.Input.Param(":id") {
+		case "bad":
+			ctx.Output.SetStatus(http.StatusBadRequest)
+			_ = ctx.Output.JSON(map[string]string{"error": "bad request"}, false, false)
+		case "fail":
+			obs.RecordError(ctx, errors.New("db timeout for SYNTHETIC_DB_ERR_PII"))
+			ctx.Output.SetStatus(http.StatusInternalServerError)
+			_ = ctx.Output.JSON(map[string]string{"error": "internal server error"}, false, false)
+		case "panic":
+			panic("SYNTHETIC_PANIC_SECRET")
+		default:
+			trace, _ := logbrew.LogBrewTraceFromContext(ctx.Request.Context())
+			_ = client.LogContext(ctx.Request.Context(), "handler_order_ok", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+				Message: "order.processed",
+				Level:   "info",
+				Logger:  "orders-api",
+			})
+			ctx.Output.SetStatus(http.StatusOK)
+			_ = ctx.Output.JSON(map[string]string{"trace_id": trace.TraceID}, false, false)
+		}
+	})
+	app.Handlers.Init()
+
+	const wantTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const wantParentSpanID = "00f067aa0ba902b7"
+
+	appSrv := httptest.NewServer(app.Handlers)
+	send := func(method, target, body string) (*http.Response, string) {
+		req, _ := http.NewRequest(method, appSrv.URL+target, strings.NewReader(body))
+		req.Header.Set("Traceparent", "00-"+wantTraceID+"-"+wantParentSpanID+"-01")
+		req.Header.Set("Authorization", "Bearer SYNTHETIC_BEARER_TOKEN")
+		req.Header.Set("Cookie", "session=SYNTHETIC_COOKIE_VAL")
+		req.Header.Set("X-Api-Key", "SYNTHETIC_API_KEY")
+		req.Header.Set("X-Request-Id", "req_beego_42")
+		resp, err := appSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	_, _ = send(http.MethodGet, "/healthz", "")
+	okResp, okBody := send(http.MethodPost, "/api/v1/orders/ord_42?token=SYNTHETIC_QUERY_TOKEN", `{"email":"SYNTHETIC_BODY_EMAIL@example.com"}`)
+	if okResp.StatusCode != http.StatusOK || !strings.Contains(okBody, wantTraceID) {
+		t.Fatalf("unexpected ok response: %d %s", okResp.StatusCode, okBody)
+	}
+	_, _ = send(http.MethodPost, "/api/v1/orders/bad?email=SYNTHETIC_QUERY_EMAIL", `{"card":"SYNTHETIC_BODY_CARD"}`)
+	_, _ = send(http.MethodGet, "/scanner/SYNTHETIC_SCANNER_PATH", "")
+	_, _ = send(http.MethodPost, "/api/v1/orders/fail", `{"secret":"SYNTHETIC_FAIL_BODY"}`)
+	_, _ = send(http.MethodPost, "/api/v1/orders/panic", `{"secret":"SYNTHETIC_PANIC_BODY"}`)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = appSrv.Config.Shutdown(shutdownCtx)
+	appSrv.Close()
+	if _, err := client.Shutdown(nil); err != nil {
+		t.Fatalf("client shutdown: %v", err)
+	}
+
+	mu.Lock()
+	allPayload := strings.Join(rawPayloads, "\n")
+	mu.Unlock()
+	for _, secret := range []string{
+		"SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_COOKIE_VAL", "SYNTHETIC_API_KEY",
+		"SYNTHETIC_QUERY_TOKEN", "SYNTHETIC_QUERY_EMAIL",
+		"SYNTHETIC_BODY_EMAIL@example.com", "SYNTHETIC_BODY_CARD",
+		"SYNTHETIC_FAIL_BODY", "SYNTHETIC_PANIC_BODY",
+		"SYNTHETIC_DB_ERR_PII", "SYNTHETIC_PANIC_SECRET",
+		"SYNTHETIC_SCANNER_PATH", "/healthz",
+	} {
+		if strings.Contains(allPayload, secret) {
+			t.Fatalf("sensitive value %q leaked into collector payload", secret)
+		}
+	}
+
+	var spans, issues, warnLogs, errLogs int
+	var sawMatched, sawUnmatched, sawHandlerLog, sawRedacted bool
+	for _, raw := range rawPayloads {
+		var batch ingestBatch
+		_ = json.Unmarshal([]byte(raw), &batch)
+		for _, ev := range batch.Events {
+			switch ev.Type {
+			case "span":
+				spans++
+				if ev.Attributes.Metadata["http_route"] == "/api/v1/orders/:id" {
+					sawMatched = true
+				}
+				if ev.Attributes.Metadata["http_route"] == "/unmatched" {
+					sawUnmatched = true
+				}
+			case "log":
+				if ev.Attributes.Level == "warning" {
+					warnLogs++
+				}
+				if ev.Attributes.Level == "error" {
+					errLogs++
+				}
+				if ev.Attributes.Message == "order.processed" && ev.Attributes.Context != nil && ev.Attributes.Context.Trace != nil && ev.Attributes.Context.Trace.TraceID == wantTraceID {
+					sawHandlerLog = true
+				}
+			case "issue":
+				issues++
+				if ev.Attributes.ExceptionChain != nil && len(ev.Attributes.ExceptionChain.Entries) > 0 && ev.Attributes.ExceptionChain.Entries[0].MessageState == "redacted" {
+					sawRedacted = true
+				}
+			}
+		}
+	}
+	if spans != 5 || issues != 2 || warnLogs != 2 || errLogs != 2 || !sawMatched || !sawUnmatched || !sawHandlerLog || !sawRedacted {
+		t.Fatalf("unexpected counts: spans=%d issues=%d warn=%d err=%d", spans, issues, warnLogs, errLogs)
+	}
+}
+```
+
+LogBrew bereinigt außerdem `authorization`, `cookie`, `password`, `secret`, `api_key` und `*token` serverseitig. Siehe [Sichere Erfassung](/de/guides/safe-capture) und [Strukturiertes Logging](/de/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Zustellung mit CLI, Live Tail und MCP prüfen</h2>
+
+<Steps>
+  <Step title="Projektbereitschaft mit logbrew doctor prüfen">
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Prüfpunkt:** `logbrew doctor` meldet grüne Prüfungen für `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` und `logs`.
+  </Step>
+
+  <Step title="Beego-Logs, Metriken, Traces und Issues auslesen">
+    Fragen Sie `beego.http.*`-Logs ab, prüfen Sie `http.server.duration`-Histogramme oder streamen Sie Fehler mit [Live Tail](/de/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "beego.http" --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Prüfpunkt:** `logbrew read logs` zeigt `beego.http.request`, `beego.http.client_error`, `beego.http.server_error` und `beego.http.panic` mit `http_route` und `http_status_code`, und `logbrew read issues` listet nur 5xx-Fehler und Panics.
+  </Step>
+
+  <Step title="Langsame Routen und 5xx-Issues über gehostetes MCP analysieren">
+    Verbinden Sie einen beliebigen KI-Coding-Agenten mit dem gehosteten LogBrew-MCP-Server unter `https://logbrew.co/mcp`, um Traces, Logs, Metriken und gruppierte Issues zu prüfen:
+
+    ```text
+    In my orders-api LogBrew project, group beego.http.client_error, beego.http.server_error, and beego.http.panic logs from the last 24 hours by http_method, http_route, and http_status_code, compare http.server.duration spikes across releases, and inspect linked traces for 5xx issues. Do not change code yet.
+    ```
+
+    Informationen zu OAuth und schreibgeschützten URL-Bereichen finden Sie unter [AI-Agent über MCP verbinden](/de/guides/mcp).
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Fehlerbehebung</h2>
+
+| Symptom | Ursache | Lösung |
+| --- | --- | --- |
+| Jede Route meldet `"/unmatched"` | `routeTemplate(ctx)` lief, bevor `next(ctx)` die Route zugeordnet hat. | Lesen Sie `ctx.Input.GetData("RouterPattern")` in `FilterChain()` erst nach `next(ctx)`. |
+| `FilterChain()` läuft unter `http.Server` nicht | `app.Handlers.Init()` wurde vor dem Bedienen von `app.Handlers` nicht aufgerufen. | Rufen Sie `app.Handlers.Init()` einmal auf, nachdem alle Routen und Filterketten registriert sind. |
+| Panics schreiben rohe URLs und Query-Strings nach stderr | Beegos `defaultRecoverPanic` blieb als `cfg.RecoverFunc` aktiv. | Setzen Sie `cfg.RecoverFunc = obs.RecoverFunc()`, `cfg.RunMode = web.PROD` und deaktivieren Sie `cfg.EnableErrorsRender`. |
+| `c.Abort("400")` erzeugt ein Panic-Issue | Die eigene Recovery-Funktion hat `web.ErrAbort` nicht ignoriert. | Kehren Sie bei `recovered == web.ErrAbort` früh zurück, damit Abbrüche nach HTTP-Status klassifiziert werden. |
+| Nachgelagerte Datenbank-Spans verlieren `traceId` | Der Controller nutzte `context.Background()` statt `c.Request.Context()`. | Übergeben Sie `c.Request.Context()` an `client.LogContext`, `slog`, `pgx` und `gorm`. |
+| Letzte Telemetrie-Batches gehen beim Deploy verloren | Der Prozess beendete sich auf `SIGTERM`, bevor `http.Server` und SDK-Warteschlange geleert waren. | Fangen Sie `SIGTERM` mit `signal.NotifyContext` ab, rufen Sie `srv.Shutdown(shutdownCtx)` und danach `client.Shutdown(nil)` auf. |
+
+Verwandte Dokumente: [Go SDK](/de/guides/go), [Go Gin](/de/guides/gin), [Go Echo](/de/guides/echo), [Go Fiber](/de/guides/fiber), [Go Chi](/de/guides/chi), [Go pgx](/de/guides/pgx), [Go GORM](/de/guides/gorm), [Go slog](/de/guides/slog), [OpenTelemetry (OTLP)](/de/guides/opentelemetry), [Sichere Erfassung](/de/guides/safe-capture), [Strukturiertes Logging](/de/concepts/structured-logging), [Alerting](/de/guides/alerting), [Live Tail](/de/guides/live-tail), [SDK-Integration](/de/guides/sdk-ingestion), [Einrichtung prüfen](/de/guides/verify-setup), [CLI verwenden](/de/guides/cli) und [AI-Agent über MCP verbinden](/de/guides/mcp).
+
+Mehr auf logbrew.co: [Beispiele für strukturiertes Logformat](https://logbrew.co/en/guides/log-format), [Leitfaden zur Trace-ID-Weitergabe](https://logbrew.co/en/guides/trace-id), [Log-Management in LogBrew](https://logbrew.co/en/logs) und [LogBrew-Preise](https://logbrew.co/en/pricing).
+
+</section>
