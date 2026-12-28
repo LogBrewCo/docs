@@ -21,7 +21,7 @@ copy() {
     rm -rf "$work/repo"
     mkdir -p "$work/repo"
     git -C "$root" ls-files -z --cached --others --exclude-standard |
-        (cd "$root" && xargs -0 tar -cf -) | tar -xf - -C "$work/repo"
+        (cd "$root" && tar --null -T - -cf -) | tar -xf - -C "$work/repo"
 }
 
 expect_failure() {
