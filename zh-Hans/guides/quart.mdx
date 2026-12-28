@@ -1,0 +1,580 @@
+---
+title: "Python Quart 日志、链路追踪与错误监控"
+sidebarTitle: "Quart"
+description: "使用 Hypercorn 与 logbrew-sdk 0.1.38 观测 Python Quart 0.23 ASGI 应用。跟踪 request.url_rule.rule 路由、W3C traceparent 与 add_background_task 上下文、HTTPException 5xx 与停机刷新。"
+---
+
+<section>
+
+LogBrew 是面向开发者和编程智能体的可观测性平台，提供慷慨的免费套餐，无需绑定银行卡。
+
+Python 异步 Web 框架 [Quart](https://quart.palletsprojects.com/) (0.23.1) 在 ASGI 之上提供与 Flask 兼容的 API，并通过 [Hypercorn](https://hypercorn.readthedocs.io/) (0.18.0) 运行在 `asyncio` 事件循环上。如果缺少专门埋点，span 会记录 `/api/v1/orders/ord_42` 这类高基数原始路径，错误响应会丢失出站 W3C `traceparent` 请求头，默认访问日志与错误日志可能泄露查询令牌或 `Authorization` 头，预期的 4xx `HTTPException` 会制造告警噪音，未捕获的 500 异常会暴露链式异常中的凭据，进程关闭时也会在缓冲遥测发出前直接退出。将 Quart 生命周期钩子（`@app.before_serving`、`@app.before_request`、`@app.after_request`、`@app.errorhandler`、`@app.teardown_request`、`@app.after_serving`）与 `logbrew-sdk` (0.1.38) 配合，即可输出低基数 `request.url_rule.rule` 路由模板，借助 `contextvars` 将 W3C `traceparent` 传播到 `asyncio.create_task` 与 `app.add_background_task` 协程，将 4xx 记为不创建 Issue 的 `warning` 日志，对 5xx 仅创建一条脱敏后的聚合 Issue，排除 `/healthz`，并在 Hypercorn 停止时排空待发送的 HTTP 批次。
+
+| Quart 信号 | 推荐做法 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 路由模板与 span | 在 `@app.teardown_request` 中读取 `request.url_rule.rule`（回退为 `"/unmatched"`） | 链路追踪、指标 | 避免原始 ID 高基数膨胀的请求 span 与 `http.server.duration` 直方图 |
+| W3C `traceparent` 与 `contextvars` | `create_logbrew_trace_context`、`use_logbrew_trace`、`TraceContextFilter` 与 `_attach_traceparent` | 链路追踪、日志 | 在响应头、`asyncio.create_task`、`app.add_background_task` 与错误间贯通入站 `traceId` |
+| 4xx 警告与 5xx Issue 分流 | `@app.errorhandler(HTTPException)` 与 `@app.errorhandler(Exception)` 配合 `g.logbrew_issue_recorded` | 日志、Issue | 4xx 仅输出警告日志不建 Issue；5xx 输出错误日志并创建一条聚合 Issue |
+| PII 与敏感信息脱敏 | `sanitize_text(...)`、`include_exception_text=False`、`message="[redacted]"` 与 `"/unmatched"` 规范化 | 日志、Issue | 清除 `Authorization`、`Bearer`、`api_key`、`password`、邮箱、未匹配原始路径及链式凭据 |
+| 健康检查排除 | 在 `@app.before_request` 中检查 `EXCLUDED_PATHS` 与 `@skip_logbrew` 装饰器 | 链路追踪、指标、日志 | 过滤 Kubernetes 与负载均衡存活探针，避免遥测噪音 |
+| 优雅停机刷新 | `@app.before_serving` 按 PID 初始化并在 `@app.after_serving` 调用 `runtime.shutdown()` | 日志、链路追踪、指标、Issue | 每个工作进程独享 `LogBrewClient`，在 Hypercorn 退出前排空最后一批 HTTP 上报 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请使用 Python 3.10 或更高版本、`quart` (0.23.1)、`hypercorn` (0.18.0) 与 `logbrew-sdk` (0.1.38)。使用 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目与 `server` 上报密钥。密钥权限说明见[项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。请将 `LOGBREW_SERVER_API_KEY` 存入密钥管理系统或仅属主可读的 0600 文件，切勿提交到代码仓库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "quart>=0.23.1" "hypercorn>=0.18.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+在 `LogBrewClient.create(...)` 中省略 `api_key` 时，SDK 会自动读取环境变量 `LOGBREW_SERVER_API_KEY`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Quart 生命周期钩子、错误处理器与 Hypercorn 停机刷新</h2>
+
+保存 `pyproject.toml`、`app.py` 与 `observability.py`。使用 `hypercorn --bind 127.0.0.1:8000 --access-log - 'app:create_app()'` 启动 ASGI 服务（或在 Hypercorn 配置中设置 `accesslog = None` 关闭原始访问日志），让每个工作进程在 `@app.before_serving` 中初始化各自的 `LogBrewQuartRuntime`，并在 `@app.after_serving` 中刷新队列中的遥测数据。
+
+- **请求生命周期（`before_request`、`after_request`、`teardown_request`）：** `@app.before_request` 检查 `EXCLUDED_PATHS` 与 `@skip_logbrew`，解析入站 W3C `traceparent` 请求头，并在当前请求任务的 `contextvars` 中进入 `use_logbrew_trace(trace)`。由于 Python 会自动向子任务复制 `contextvars`，`asyncio.create_task(...)` 与 `app.add_background_task(...)` 都会继承完全一致的 `trace_id` 和 `span_id`。`@app.after_request` 写入出站 `traceparent` 头并记录 `g.logbrew_status`。`@app.teardown_request` 上报 `GET /api/v1/orders/<order_id>` span（当 `request.url_rule` 为 `None` 时回退为 `"/unmatched"`）和 `http.server.duration` 直方图，并在 `finally` 块中退出 `use_logbrew_trace`。
+- **错误处理器（`HTTPException` 与 `Exception`）：** `@app.errorhandler(HTTPException)` 对 4xx 错误设置 `g.logbrew_warn_logged = True`，以 `warning`（`quart.http_exception`）记录且不创建 Issue，将未匹配 404 规范化为 `"Route not found"`，用 `sanitize_text(...)` 清洗描述，并返回携带 `traceparent` 头的安全 JSON。未捕获异常与 5xx `HTTPException` 设置 `g.logbrew_issue_recorded = True`，记录 `error`（`quart.server_exception`），通过 `create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")` 打开一条聚合 Issue，并将 `exceptionChain` 中每条记录标记为 `messageState: "redacted"`。
+- **限定日志作用域与脱敏：** 仅将 `LogBrewLoggingHandler` 挂载到应用日志记录器（`orders.api`），并设置 `propagate = False` 和 `include_exception_text=False`，切勿挂载到根日志记录器、`quart.app`、`quart.serving`、`hypercorn.access` 或 `hypercorn.error`。使用 `TraceContextFilter` 绑定 `traceId`、`spanId` 并在发送前清洗日志文本。
+- **健康检查与 ASGI 生命周期停机：** 为 `/healthz` 添加 `@skip_logbrew` 装饰器并加入 `EXCLUDED_PATHS`，确保探针零上报。`@app.before_serving` 启动按 PID 隔离的 `LogBrewClient`，`@app.after_serving` 在 Hypercorn 收到 `SIGINT` 或 `SIGTERM` 时执行 `runtime.shutdown()`，移除日志处理器并排空所有待发 HTTP 批次。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "quart>=0.23.1",
+  "hypercorn>=0.18.0",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from logbrew_sdk import set_logbrew_user
+from quart import Quart, abort, jsonify
+
+from observability import LogBrewQuartRuntime, attach_logbrew, skip_logbrew
+
+logger = logging.getLogger("orders.api")
+
+
+async def _load_order_details(order_id: str) -> dict[str, object]:
+    await asyncio.sleep(0)
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+async def _audit_order_async(order_id: str) -> None:
+    await asyncio.sleep(0.01)
+    logger.info("order.audited", extra={"orderId": order_id})
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> Quart:
+    app = Quart(__name__)
+    runtime = LogBrewQuartRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    attach_logbrew(app, runtime)
+
+    @app.get("/healthz")
+    @skip_logbrew
+    async def healthz():
+        return jsonify({"status": "ok"})
+
+    @app.get("/api/v1/orders/<order_id>")
+    async def get_order(order_id: str):
+        # Bind only an opaque app-owned user ID; never pass an email address or name.
+        set_logbrew_user("acct_opaque_42")
+        if order_id == "bad":
+            abort(400, description="Invalid order format")
+        if order_id == "missing":
+            abort(404, description="Order not found")
+        if order_id == "boom":
+            raise RuntimeError("Upstream payment gateway timeout")
+        payload = await asyncio.create_task(_load_order_details(order_id))
+        app.add_background_task(_audit_order_async, order_id)
+        return jsonify(payload)
+
+    return app
+```
+
+```python observability.py
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+from quart import Quart, Response, g, jsonify, request
+from werkzeug.exceptions import HTTPException
+
+QUART_VERSION = "0.23.1"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def skip_logbrew(view_func: Any) -> Any:
+    view_func._skip_logbrew = True
+    return view_func
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewQuartRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "quart", "version": QUART_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "quart.log", "framework": "quart"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+def _route_template() -> str:
+    url_rule = request.url_rule
+    return url_rule.rule if url_rule is not None else "/unmatched"
+
+
+def _is_skipped(app: Quart) -> bool:
+    if request.path in EXCLUDED_PATHS:
+        return True
+    endpoint = request.endpoint
+    if endpoint:
+        view_func = app.view_functions.get(endpoint)
+        if getattr(view_func, "_skip_logbrew", False):
+            return True
+    return False
+
+
+def _ensure_trace() -> Any:
+    trace = getattr(g, "logbrew_trace", None)
+    if trace is None:
+        incoming = request.headers.get("traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+        g.logbrew_trace = trace
+    if getattr(g, "logbrew_trace_cm", None) is None:
+        cm = use_logbrew_trace(trace)
+        cm.__enter__()
+        g.logbrew_trace_cm = cm
+    return trace
+
+
+def _attach_traceparent(response: Response) -> Response:
+    if getattr(g, "logbrew_skip", False):
+        return response
+    trace = _ensure_trace()
+    response.headers["traceparent"] = create_traceparent(
+        trace_id=trace.trace_id,
+        span_id=trace.span_id,
+    )
+    return response
+
+
+def attach_logbrew(app: Quart, runtime: LogBrewQuartRuntime) -> None:
+    @app.before_serving
+    async def _logbrew_before_serving() -> None:
+        runtime.start()
+
+    @app.after_serving
+    async def _logbrew_after_serving() -> None:
+        runtime.shutdown()
+
+    @app.before_request
+    async def _logbrew_before_request() -> None:
+        skip = _is_skipped(app)
+        g.logbrew_skip = skip
+        if skip:
+            return
+        g.logbrew_start = time.perf_counter()
+        g.logbrew_warn_logged = False
+        g.logbrew_issue_recorded = False
+        g.logbrew_status = 200
+        _ensure_trace()
+
+    @app.after_request
+    async def _logbrew_after_request(response: Response) -> Response:
+        if getattr(g, "logbrew_skip", False):
+            return response
+        g.logbrew_status = response.status_code
+        return _attach_traceparent(response)
+
+    @app.errorhandler(HTTPException)
+    async def _logbrew_http_exception(exc: HTTPException) -> Response:
+        status = exc.code or 500
+        route = _route_template()
+        method = request.method.upper()
+        if not getattr(g, "logbrew_skip", False):
+            _ensure_trace()
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "quart.error_handler",
+                "framework": "quart",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status,
+                "errorType": type(exc).__name__,
+            }
+            if 400 <= status < 500:
+                g.logbrew_warn_logged = True
+                safe_reason = (
+                    "Route not found"
+                    if route == "/unmatched"
+                    else (sanitize_text(exc.description) or "Client error")
+                )
+                runtime.client.log(
+                    f"qt_http_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "quart.http_exception",
+                        "level": "warning",
+                        "logger": "quart.error_handler",
+                        "metadata": {**meta, "reason": safe_reason},
+                    },
+                )
+                resp = jsonify({"detail": safe_reason})
+                resp.status_code = status
+                return _attach_traceparent(resp)
+            g.logbrew_issue_recorded = True
+            runtime.client.log(
+                f"qt_exc_log_{ev_id}",
+                now,
+                {
+                    "message": "quart.server_exception",
+                    "level": "error",
+                    "logger": "quart.error_handler",
+                    "metadata": meta,
+                },
+            )
+            runtime.client.issue(
+                f"qt_exc_iss_{ev_id}",
+                now,
+                create_issue_attributes_from_exception(
+                    exc,
+                    title=f"{type(exc).__name__}: {method} {route}",
+                    message=sanitize_text(str(exc)) or "[redacted]",
+                    mechanism="quart.error_handler",
+                    handled=True,
+                    metadata=meta,
+                ),
+            )
+        detail = "Route not found" if route == "/unmatched" else "Internal Server Error"
+        resp = jsonify({"detail": detail})
+        resp.status_code = status
+        return _attach_traceparent(resp)
+
+    @app.errorhandler(Exception)
+    async def _logbrew_server_exception(exc: Exception) -> Response:
+        route = _route_template()
+        method = request.method.upper()
+        if not getattr(g, "logbrew_skip", False):
+            _ensure_trace()
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "quart.error_handler",
+                "framework": "quart",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": 500,
+                "errorType": type(exc).__name__,
+            }
+            g.logbrew_issue_recorded = True
+            runtime.client.log(
+                f"qt_exc_log_{ev_id}",
+                now,
+                {
+                    "message": "quart.server_exception",
+                    "level": "error",
+                    "logger": "quart.error_handler",
+                    "metadata": meta,
+                },
+            )
+            runtime.client.issue(
+                f"qt_exc_iss_{ev_id}",
+                now,
+                create_issue_attributes_from_exception(
+                    exc,
+                    title=f"{type(exc).__name__}: {method} {route}",
+                    message=sanitize_text(str(exc)) or "[redacted]",
+                    mechanism="quart.error_handler",
+                    handled=False,
+                    metadata=meta,
+                ),
+            )
+        resp = jsonify({"detail": "Internal Server Error"})
+        resp.status_code = 500
+        return _attach_traceparent(resp)
+
+    @app.teardown_request
+    async def _logbrew_teardown_request(exc: BaseException | None) -> None:
+        if getattr(g, "logbrew_skip", False):
+            return
+        try:
+            trace = _ensure_trace()
+            method = request.method.upper()
+            route = _route_template()
+            status_code = 500 if exc is not None else int(getattr(g, "logbrew_status", 500))
+            status_class = f"{status_code // 100}xx"
+            start = float(getattr(g, "logbrew_start", time.perf_counter()))
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta: dict[str, Any] = {
+                "source": "quart.request",
+                "framework": "quart",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status_code,
+                "statusClass": status_class,
+            }
+            runtime.client.span(
+                f"qt_span_{ev_id}",
+                now,
+                span_attributes_from_trace_context(
+                    trace,
+                    name=f"{method} {route}",
+                    status="error" if status_code >= 500 else "ok",
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                ),
+            )
+            runtime.client.metric(
+                f"qt_dur_{ev_id}",
+                now,
+                {
+                    "name": "http.server.duration",
+                    "description": "HTTP server request duration for Quart routes.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusClass": status_class,
+                    },
+                },
+            )
+            if 400 <= status_code < 500 and not getattr(g, "logbrew_warn_logged", False):
+                runtime.client.log(
+                    f"qt_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "quart.request.client_error",
+                        "level": "warning",
+                        "logger": "quart.request",
+                        "metadata": meta,
+                    },
+                )
+            elif status_code >= 500 and not getattr(g, "logbrew_issue_recorded", False):
+                err = exc if isinstance(exc, Exception) else RuntimeError(f"HTTP {status_code} on {route}")
+                runtime.client.log(
+                    f"qt_err_{ev_id}",
+                    now,
+                    {
+                        "message": "quart.request.server_error",
+                        "level": "error",
+                        "logger": "quart.request",
+                        "metadata": {**meta, "errorType": type(err).__name__},
+                    },
+                )
+                runtime.client.issue(
+                    f"qt_iss_{ev_id}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        err,
+                        title=f"{type(err).__name__}: {method} {route}",
+                        message=sanitize_text(str(err)) or "[redacted]",
+                        mechanism="quart.request",
+                        handled=False,
+                        metadata=meta,
+                    ),
+                )
+                g.logbrew_issue_recorded = True
+        finally:
+            cm = getattr(g, "logbrew_trace_cm", None)
+            if cm is not None:
+                cm.__exit__(None, None, None)
+                g.logbrew_trace_cm = None
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线及通过 CLI 或 MCP 验证上报与脱敏</h2>
+
+使用 `pytest`、监听 `127.0.0.1` 随机端口的 `hypercorn.asyncio.serve` 以及本地 `http.server.ThreadingHTTPServer` 接收端离线测试 `attach_logbrew` 与 `LogBrewQuartRuntime`，确保零遥测数据离开本机。依次发送 6 个请求：`/healthz`、携带入站 W3C `traceparent` 与 `Authorization: Bearer ...` 的 `/api/v1/orders/ord_42?token=qs_secret_777`、含合成 Bearer 令牌与邮箱的 400 `HTTPException`、含合成邮箱的 404 `HTTPException`、带邮箱和查询参数 `api_key` 的未匹配 404 路径，以及包含合成凭据的 500 链式异常。同时使用 `asyncio.gather` 并发发送两个携带不同 `traceparent` 请求头的请求，确认 `asyncio.create_task` 与 `app.add_background_task` 之间的 `contextvars` 隔离。触发 Hypercorn 停机，使 `@app.after_serving` 调用 `runtime.shutdown()` 排空最后批次。断言本地接收端收到 `GET /api/v1/orders/<order_id>` span 与 `http.server.duration` 指标、span 及子任务和后台任务日志上的原始 `traceId`、400 与两个 404 的零 Issue 警告日志（未匹配路径规范化为 `"/unmatched"` 与 `"Route not found"`）、`exceptionChain` 全部为 `messageState: "redacted"` 的 1 条聚合 5xx Issue、`/healthz` 的零事件以及零合成密钥泄露。服务端脱敏规则请参阅[安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 并用 Hypercorn 启动 Quart（`hypercorn --bind 127.0.0.1:8000 'app:create_app()'`）后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 校验配置并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+参考[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)将任意 AI 编程智能体连接到托管的 LogBrew MCP 服务 `https://logbrew.co/mcp`，将 `http.server.duration` 尖峰、`quart.http_exception` 警告、后台任务日志与聚合 5xx Issue 关联回请求 `traceId`。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 修复方式 |
+| --- | --- | --- |
+| 出现 `/api/v1/orders/ord_42` 这类高基数 span 与指标名称 | 遥测读取了 `request.path` 而非 `request.url_rule.rule`。 | 存在时读取 `request.url_rule.rule`，404 未匹配路由回退为 `"/unmatched"`。 |
+| 4xx 或 5xx 响应丢失出站 `traceparent` 请求头 | 错误处理器返回了新的 JSON 响应，但未调用 `_attach_traceparent(resp)`。 | 在 `@app.after_request`、`@app.errorhandler(HTTPException)` 与 `@app.errorhandler(Exception)` 中统一调用 `_attach_traceparent(resp)`。 |
+| 每次未处理 500 错误生成两条 LogBrew Issue | `@app.errorhandler(Exception)` 与 `@app.teardown_request` 对同一请求都调用了 `client.issue(...)`。 | 在错误处理器中设置 `g.logbrew_issue_recorded = True`，并在 `@app.teardown_request` 中检查该标志。 |
+| 查询令牌、请求头或异常凭据出现在日志或 Issue 中 | `LogBrewLoggingHandler` 挂载到了根日志记录器、`quart.app` 或 `hypercorn.access`，或发送了原始异常文本。 | 仅将 `LogBrewLoggingHandler` 挂载到应用日志记录器并开启 `propagate = False` 与 `include_exception_text=False`，并用 `sanitize_text(...)` 清洗文本。 |
+| 后台任务丢失 `traceId` 或追踪上下文跨请求串扰 | 在创建任务后才进入 `use_logbrew_trace(trace)`，或未在 `@app.teardown_request` 中退出。 | 在 `@app.before_request` 中早于 `asyncio.create_task` 和 `app.add_background_task` 进入上下文，并在 `@app.teardown_request` 的 `finally` 中退出 `g.logbrew_trace_cm`。 |
+| 存活探针淹没链路或在 SIGTERM 时丢失最后一批 span | 对 `/healthz` 做了埋点，或 ASGI 服务退出时未刷新待发批次。 | 为 `/healthz` 添加 `@skip_logbrew` 并加入 `EXCLUDED_PATHS`，在 `@app.after_serving` 中调用 `runtime.shutdown()`。 |
+
+相关指南：[Flask](/zh-Hans/guides/flask)、[Tornado](/zh-Hans/guides/tornado)、[Sanic](/zh-Hans/guides/sanic)、[Litestar](/zh-Hans/guides/litestar)、[FastAPI](/zh-Hans/guides/fastapi)、[Django](/zh-Hans/guides/django)、[Dramatiq](/zh-Hans/guides/dramatiq)、[Arq](/zh-Hans/guides/arq)、[RQ](/zh-Hans/guides/rq)、[Uvicorn](/zh-Hans/guides/uvicorn)、[Gunicorn](/zh-Hans/guides/gunicorn)、[Python 日志](/zh-Hans/guides/python-logging)、[Pytest](/zh-Hans/guides/pytest)、[SQLAlchemy](/zh-Hans/guides/sqlalchemy)、[安全采集](/zh-Hans/guides/safe-capture)、[验证配置](/zh-Hans/guides/verify-setup)、[使用 CLI](/zh-Hans/guides/cli) 与[通过 MCP 连接 AI 智能体](/zh-Hans/guides/mcp)。
+
+</section>
