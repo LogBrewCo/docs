@@ -1,0 +1,759 @@
+---
+title: "Slim 4 日志、链路追踪与错误监控"
+sidebarTitle: "Slim 4"
+description: "使用 logbrew/sdk 0.1.29 监控 PHP Slim 4.16 应用。采集路由模板、W3C traceparent、4xx 警告日志、脱敏 5xx 异常问题，并实现健康检查过滤与优雅退出刷新，全面覆盖本地环回验证、CLI 查询与 MCP 代理排查。"
+---
+
+<section>
+
+LogBrew 是面向开发者与 AI 编程代理的可观测性平台，提供慷慨的免费额度，无需绑定银行卡。
+
+PHP [Slim 4](https://www.slimframework.com/) (4.16.3) 应用通过后进先出 (LIFO) 的 PSR-15 中间件栈、`RoutingMiddleware`、`ErrorMiddleware` 与 PSR-7 路由处理器 (`slim/psr7` 1.9.0) 处理 HTTP 请求。若缺少专门埋点，请求 Span 会记录 `/api/v1/orders/ord_42` 这类高基数原始 URL，错误响应会丢失出站 W3C `traceparent` 响应头，默认错误处理器可能暴露链式异常中的查询令牌或密钥，预期的 4xx (`HttpBadRequestException` 与 `HttpNotFoundException`) 会制造告警噪音，且 PHP-FPM 进程可能在队列中的 HTTP 批次刷新前退出。将外层 PSR-15 中间件 (`LogBrewMiddleware`)、内层路由捕获中间件 (`LogBrewRouteMiddleware`) 与自定义 `ErrorHandlerInterface` (`LogBrewErrorHandler`) 结合 `logbrew/sdk` (0.1.29)，即可从 `RouteContext` 输出低基数路由模板，跨日志与错误响应传播 W3C `traceparent`，以零问题记录 4xx `warning` 日志，对 5xx 故障聚合一条已脱敏问题，跳过 `/healthz` 与 `/readyz`，并在退出时平稳刷出遥测数据。
+
+| Slim 4 信号 | 推荐模式 | 目标 | 捕获内容 |
+| --- | --- | --- | --- |
+| 路由模板与 Span | 通过 `LogBrewRouteMiddleware` 读取 `RouteContext::fromRequest($request)->getRoute()->getPattern()` (未匹配回退为 `"/unmatched"`) | 链路追踪、指标 | 不含原始 ID 高基数膨胀的请求 Span 与 `http.server.duration` 直方图 |
+| W3C `traceparent` 与上下文 | `LogBrewTraceContext::fromIncomingTraceparentOrCreateRoot`、`LogBrewTrace::activate` 与 `withHeader('traceparent', ...)` | 链路追踪、日志 | 贯穿应用日志、操作记录与错误响应的入站 `traceId` 关联 |
+| 4xx 警告与 5xx 问题 | 在 `ErrorMiddleware` 注册带 `warnLogged` 与 `issueRecorded` 防重保护的 `LogBrewErrorHandler` | 日志、问题 | 4xx `HttpException` 仅记录警告日志且零问题；5xx 记录错误日志并生成一条聚合问题 |
+| PII 与密钥脱敏 | `sanitizeText(...)`、自定义 `ErrorHandlerInterface`、`IssueDiagnostics::fromThrowable` 与 `"/unmatched"` | 日志、问题 | 清除 `Authorization`、`Bearer`、`api_key`、`password`、邮箱、未匹配 URL 与链式异常密钥 |
+| 健康检查排除 | 在 `LogBrewMiddleware` 中对规范化后的 `$request->getUri()->getPath()` 匹配 `EXCLUDED_PATHS` | 链路追踪、指标、日志 | 以零遥测噪音跳过 `/healthz` 与 `/readyz` 探针请求 |
+| 优雅退出刷新 | 单请求末尾 `flushSafe()` 配合 `register_shutdown_function` 调用 `fastcgi_finish_request()` 与 `shutdown()` | 日志、链路追踪、指标、问题 | 正常响应、5xx 退出与 PHP-FPM 回收时完整刷出 HTTP 批次 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>开始之前</h2>
+
+请使用 PHP 8.2 及以上版本、`slim/slim` (4.16.3)、`slim/psr7` (1.9.0) 与 `logbrew/sdk` (0.1.29)。使用 [LogBrew CLI](/zh-Hans/guides/cli) 创建项目及 `server` 接入密钥。密钥权限说明见 [项目密钥类型](/zh-Hans/guides/verify-setup#project-key-kinds)。请将 `LOGBREW_SERVER_API_KEY` 保存在密钥管理器或仅所有者可读的 0600 文件中，切勿提交到代码库。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime php \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+composer require slim/slim:^4.16 slim/psr7:^1.9 logbrew/sdk:^0.1.29
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_SERVICE_NAME="orders-api"
+export LOGBREW_RELEASE="orders-api@1.4.0"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+未设置 `LOGBREW_SERVER_API_KEY` 时，`LogBrewRuntime` 会以安全空操作模式启动，确保本地 Composer 脚本与构建流程不受影响。
+
+</section>
+
+<section>
+
+<h2 noAnchor>接入 Slim 4 PSR-15 中间件与自定义错误处理器</h2>
+
+Slim 4 按后进先出 (LIFO) 顺序执行中间件。请先注册 `LogBrewRouteMiddleware`，再调用 `addRoutingMiddleware()`，接着配置带 `LogBrewErrorHandler` 的 `addErrorMiddleware(false, true, true)`，最后添加 `LogBrewMiddleware`，从而在最外层同时包裹路由匹配与错误响应。
+
+- **外层 PSR-15 中间件 (`LogBrewMiddleware`)：** `beginRequest()` 规范化 `$request->getUri()->getPath()` (移除 `index.php/` 前缀)，跳过 `/healthz` 与 `/readyz`，解析入站 W3C `traceparent`，激活 `LogBrewTrace` 并注册一次性退出钩子。待 `ErrorMiddleware` 与 `RoutingMiddleware` 返回后，`finishResponse()` 使用 `$response->withHeader(...)` 附加出站 `traceparent`，上报请求 Span 与 `http.server.duration` 直方图，关闭作用域并通过 `HttpTransport` 刷新。
+- **内层路由捕获中间件 (`LogBrewRouteMiddleware`)：** 由于 PSR-7 请求对象不可变，`RoutingMiddleware` 仅向传递给下游的克隆请求写入 `RouteContext::ROUTE`。在 `addRoutingMiddleware()` 之前添加 `LogBrewRouteMiddleware`，可使其在路由匹配后立即运行并保存 `RouteContext::fromRequest($request)->getRoute()->getPattern()`。未匹配的 404 请求会提前抛出 `HttpNotFoundException`，因此 `LogBrewRuntime` 会干净回退到 `"/unmatched"`。
+- **自定义错误处理器 (`LogBrewErrorHandler`)：** 将 `displayErrorDetails` 设为 `false`，并通过 `$errorMiddleware->setDefaultErrorHandler(...)` 注册 `LogBrewErrorHandler`。`LogBrewRuntime::recordException()` 检查 Slim `HttpException` 状态码：4xx 错误记为 `warning` (`slim.http_error`) 且不创建问题；5xx 错误记为 `error` (`slim.server_exception`) 并通过 `IssueDiagnostics::fromThrowable(...)` 创建一条聚合问题。每条 `exceptionChain` 均标记 `messageState: "redacted"` 且堆栈帧仅保留文件名。
+- **作用域日志、脱敏与 PHP-FPM 退出：** `logMessage(...)` 通过 `sanitizeText(...)` 清除 `Bearer`、`Authorization`、`api_key`、`token`、`password` 及邮箱地址，并附加当前 `traceId` 与 `spanId`。请仅通过 `bindOpaqueUser(...)` 绑定应用内部不透明主体 ID。`finishResponse()` 在每次请求结束时刷新，`register_shutdown_function` 在进程退出时执行一次 `fastcgi_finish_request()` 与 `$client->shutdown($transport)`。
+
+<CodeGroup>
+
+```json composer.json
+{
+  "name": "example/orders-api",
+  "require": {
+    "php": "^8.2",
+    "slim/slim": "^4.16",
+    "slim/psr7": "^1.9",
+    "logbrew/sdk": "^0.1.29"
+  },
+  "autoload": {
+    "psr-4": {
+      "App\\": "src/"
+    }
+  }
+}
+```
+
+```php src/Observability/LogBrewRuntime.php
+<?php
+
+declare(strict_types=1);
+
+namespace App\Observability;
+
+use LogBrew\HttpTransport;
+use LogBrew\IssueDiagnostics;
+use LogBrew\LogBrewClient;
+use LogBrew\LogBrewTelemetry;
+use LogBrew\LogBrewTelemetryScope;
+use LogBrew\LogBrewTrace;
+use LogBrew\LogBrewTraceContext;
+use LogBrew\LogBrewTraceScope;
+use LogBrew\TelemetryContext;
+use LogBrew\TelemetryResource;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Slim\Exception\HttpException;
+use Slim\Routing\RouteContext;
+use Throwable;
+
+final class LogBrewRuntime
+{
+    /** @var list<string> */
+    private const EXCLUDED_PATHS = ['/healthz', '/readyz'];
+
+    private static ?self $instance = null;
+    private static bool $shutdownRegistered = false;
+
+    private ?LogBrewClient $client = null;
+    private ?HttpTransport $transport = null;
+
+    private ?LogBrewTraceContext $trace = null;
+    private ?LogBrewTraceScope $traceScope = null;
+    private ?LogBrewTelemetryScope $telemetryScope = null;
+    private ?int $startedAtNs = null;
+    private ?string $matchedRoute = null;
+    private bool $skipped = false;
+    private bool $finished = false;
+    private bool $warnLogged = false;
+    private bool $issueRecorded = false;
+    private bool $shutDown = false;
+
+    private function __construct()
+    {
+        $apiKey = $this->env('LOGBREW_SERVER_API_KEY');
+        if ($apiKey === '') {
+            return;
+        }
+
+        $service = $this->env('LOGBREW_SERVICE_NAME', 'orders-api');
+        $release = $this->env('LOGBREW_RELEASE', 'orders-api@1.4.0');
+        $environment = $this->env('LOGBREW_ENVIRONMENT', 'production');
+        $endpoint = $this->env('LOGBREW_ENDPOINT', HttpTransport::DEFAULT_ENDPOINT);
+
+        $context = TelemetryContext::create()
+            ->withResource(
+                TelemetryResource::create()
+                    ->withService($service, '1.4.0')
+                    ->withDeployment($environment, $release)
+                    ->build()
+            )
+            ->build();
+
+        $this->client = LogBrewClient::create(
+            $apiKey,
+            $service,
+            '1.4.0',
+            maxRetries: 2,
+            context: $context
+        );
+        $this->transport = new HttpTransport(endpoint: $endpoint, timeout: 2.0);
+    }
+
+    public static function shared(): self
+    {
+        if (self::$instance === null) {
+            self::$instance = new self();
+        }
+        return self::$instance;
+    }
+
+    public function isEnabled(): bool
+    {
+        return $this->client !== null && $this->transport !== null;
+    }
+
+    public function beginRequest(ServerRequestInterface $request): void
+    {
+        $this->resetRequestState();
+
+        $path = $this->normalizedPath($request);
+        if (in_array($path, self::EXCLUDED_PATHS, true)) {
+            $this->skipped = true;
+            return;
+        }
+
+        if (!$this->isEnabled()) {
+            return;
+        }
+
+        $this->registerShutdownHook();
+        $this->startedAtNs = hrtime(true);
+        $incoming = $request->getHeaderLine('traceparent');
+        $this->trace = LogBrewTraceContext::fromIncomingTraceparentOrCreateRoot(
+            $incoming !== '' ? $incoming : null
+        );
+        $this->traceScope = LogBrewTrace::activate($this->trace);
+    }
+
+    public function captureRoute(ServerRequestInterface $request): void
+    {
+        $pattern = $this->extractRoutePattern($request);
+        if ($pattern !== null) {
+            $this->matchedRoute = $pattern;
+        }
+    }
+
+    public function bindOpaqueUser(string $subjectId): void
+    {
+        if ($this->skipped || !$this->isEnabled() || trim($subjectId) === '') {
+            return;
+        }
+        $this->telemetryScope?->close();
+        $this->telemetryScope = LogBrewTelemetry::activateContext(
+            TelemetryContext::create()->withSubject($subjectId, 'user')->build()
+        );
+    }
+
+    public function logMessage(string $level, string $message): void
+    {
+        if ($this->skipped || !$this->isEnabled() || $this->shutDown) {
+            return;
+        }
+        $safeMessage = self::sanitizeText($message);
+        if ($safeMessage === '') {
+            return;
+        }
+        $mappedLevel = match (strtolower($level)) {
+            'emergency', 'alert', 'critical' => 'critical',
+            'error' => 'error',
+            'warning' => 'warning',
+            default => 'info',
+        };
+        $this->client->log(
+            'slim_log_' . bin2hex(random_bytes(8)),
+            gmdate(DATE_ATOM),
+            [
+                'message' => $safeMessage,
+                'level' => $mappedLevel,
+                'logger' => 'slim.app',
+                'metadata' => LogBrewTrace::metadataWithCurrentTrace([
+                    'framework' => 'slim4',
+                    'psrLevel' => strtolower($level),
+                ]),
+            ]
+        );
+    }
+
+    /** @return array{status: int, detail: string} */
+    public function recordException(ServerRequestInterface $request, Throwable $exception): array
+    {
+        $this->captureRoute($request);
+        $status = $this->resolveExceptionStatus($exception);
+        $route = $this->resolveRoutePattern($request);
+
+        if ($this->skipped || !$this->isEnabled()) {
+            $fallback = $status >= 500
+                ? 'Internal Server Error'
+                : ($route === '/unmatched' ? 'Route not found' : 'Client error');
+            return ['status' => $status, 'detail' => $fallback];
+        }
+
+        if ($this->trace === null) {
+            $this->startedAtNs = hrtime(true);
+            $incoming = $request->getHeaderLine('traceparent');
+            $this->trace = LogBrewTraceContext::fromIncomingTraceparentOrCreateRoot(
+                $incoming !== '' ? $incoming : null
+            );
+            $this->traceScope = LogBrewTrace::activate($this->trace);
+        }
+
+        $method = strtoupper($request->getMethod());
+        $now = gmdate(DATE_ATOM);
+        $meta = LogBrewTrace::metadataWithCurrentTrace([
+            'source' => 'slim.error_handler',
+            'framework' => 'slim4',
+            'httpMethod' => $method,
+            'routeTemplate' => $route,
+            'statusCode' => $status,
+            'errorType' => $exception::class,
+        ]);
+
+        if ($status >= 400 && $status < 500) {
+            $safeReason = $route === '/unmatched'
+                ? 'Route not found'
+                : (self::sanitizeText($exception->getMessage()) ?: 'Client error');
+            if (!$this->warnLogged) {
+                $this->warnLogged = true;
+                $this->client->log(
+                    'slim_http_warn_' . bin2hex(random_bytes(8)),
+                    $now,
+                    [
+                        'message' => 'slim.http_error',
+                        'level' => 'warning',
+                        'logger' => 'slim.error_handler',
+                        'metadata' => array_merge($meta, ['reason' => $safeReason]),
+                    ]
+                );
+            }
+            return ['status' => $status, 'detail' => $safeReason];
+        }
+
+        if (!$this->issueRecorded) {
+            $this->issueRecorded = true;
+            $this->client->log(
+                'slim_exc_log_' . bin2hex(random_bytes(8)),
+                $now,
+                [
+                    'message' => 'slim.server_exception',
+                    'level' => 'error',
+                    'logger' => 'slim.error_handler',
+                    'metadata' => $meta,
+                ]
+            );
+            $safeMessage = self::sanitizeText($exception->getMessage());
+            $this->client->issue(
+                'slim_exc_iss_' . bin2hex(random_bytes(8)),
+                $now,
+                IssueDiagnostics::fromThrowable(
+                    $exception,
+                    title: sprintf('%s: %s %s', $exception::class, $method, $route),
+                    level: 'error',
+                    message: $safeMessage !== '' ? $safeMessage : '[redacted]',
+                    mechanismType: 'slim.error_handler',
+                    handled: false,
+                    metadata: $meta
+                )
+            );
+        }
+
+        return ['status' => $status, 'detail' => 'Internal Server Error'];
+    }
+
+    public function finishResponse(
+        ServerRequestInterface $request,
+        ResponseInterface $response
+    ): ResponseInterface {
+        if ($this->skipped || $this->finished || !$this->isEnabled()) {
+            return $response;
+        }
+
+        $status = $response->getStatusCode();
+        if ($status < 100 || $status > 599) {
+            $status = 200;
+        }
+
+        $method = strtoupper($request->getMethod());
+        $route = $this->resolveRoutePattern($request);
+
+        if ($this->trace !== null) {
+            $response = $response->withHeader('traceparent', $this->trace->headers()['traceparent']);
+        }
+
+        if ($status >= 400 && $status < 500 && !$this->warnLogged) {
+            $this->warnLogged = true;
+            $reason = $route === '/unmatched'
+                ? 'Route not found'
+                : (self::sanitizeText($response->getReasonPhrase()) ?: 'Client error');
+            $this->client->log(
+                'slim_http_warn_' . bin2hex(random_bytes(8)),
+                gmdate(DATE_ATOM),
+                [
+                    'message' => 'slim.http_error',
+                    'level' => 'warning',
+                    'logger' => 'slim.http',
+                    'metadata' => LogBrewTrace::metadataWithCurrentTrace([
+                        'framework' => 'slim4',
+                        'httpMethod' => $method,
+                        'routeTemplate' => $route,
+                        'statusCode' => $status,
+                        'reason' => $reason,
+                    ]),
+                ]
+            );
+        }
+
+        $this->emitSpanAndMetric($method, $route, $status);
+        $this->closeScopes();
+        $this->flushSafe();
+
+        return $response;
+    }
+
+    public function finishUnhandled(ServerRequestInterface $request, Throwable $exception): void
+    {
+        $recorded = $this->recordException($request, $exception);
+        $this->emitSpanAndMetric(
+            strtoupper($request->getMethod()),
+            $this->resolveRoutePattern($request),
+            $recorded['status']
+        );
+        $this->closeScopes();
+        $this->flushSafe();
+    }
+
+    public function shutdown(): void
+    {
+        if ($this->shutDown || !$this->isEnabled()) {
+            return;
+        }
+        $this->closeScopes();
+        $this->shutDown = true;
+        if (function_exists('fastcgi_finish_request')) {
+            @fastcgi_finish_request();
+        }
+        try {
+            $this->client->shutdown($this->transport);
+        } catch (Throwable) {
+            // Never fail process exit if the telemetry sink is unreachable.
+        }
+    }
+
+    public static function sanitizeText(?string $text): string
+    {
+        if ($text === null || trim($text) === '') {
+            return '';
+        }
+        $patterns = [
+            '/Bearer\s+[A-Za-z0-9._~+\/-]+=*/i' => 'Bearer [redacted]',
+            '/Authorization\s*:\s*[^\s,;]+(?:\s+[^\s,;]+)?/i' => 'Authorization: [redacted]',
+            '/\b(api[_-]?key|token|secret|password|passwd|auth|cookie)\s*[:=]\s*[^\s&;,]+/i' => '$1=[redacted]',
+            '/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/' => '[redacted-email]',
+        ];
+        $clean = preg_replace(array_keys($patterns), array_values($patterns), $text) ?? $text;
+        return trim(preg_replace('/\s+/', ' ', $clean) ?? '');
+    }
+
+    private function emitSpanAndMetric(string $method, string $route, int $status): void
+    {
+        if ($this->trace === null || $this->client === null || $this->finished) {
+            return;
+        }
+        $durationMs = $this->startedAtNs !== null
+            ? max(0.0, (hrtime(true) - $this->startedAtNs) / 1_000_000)
+            : 0.0;
+        $now = gmdate(DATE_ATOM);
+        $meta = LogBrewTrace::metadataWithTrace($this->trace, [
+            'framework' => 'slim4',
+            'method' => $method,
+            'routeTemplate' => $route,
+            'statusCode' => $status,
+        ]);
+        $traceCtx = TelemetryContext::withTrace(null, $this->trace);
+        $spanAttributes = [
+            'name' => sprintf('%s %s', $method, $route),
+            'traceId' => $this->trace->traceId,
+            'spanId' => $this->trace->spanId,
+            'status' => $status >= 500 ? 'error' : 'ok',
+            'durationMs' => $durationMs,
+            'metadata' => $meta,
+            'context' => $traceCtx,
+        ];
+        if ($this->trace->parentSpanId !== null) {
+            $spanAttributes['parentSpanId'] = $this->trace->parentSpanId;
+        }
+
+        $this->client->span('slim_span_' . bin2hex(random_bytes(8)), $now, $spanAttributes);
+        $this->client->metric('slim_metric_' . bin2hex(random_bytes(8)), $now, [
+            'name' => 'http.server.duration',
+            'description' => 'Duration of one completed server request.',
+            'kind' => 'histogram',
+            'value' => $durationMs,
+            'unit' => 'ms',
+            'temporality' => 'delta',
+            'metadata' => $meta,
+            'context' => $traceCtx,
+        ]);
+        $this->finished = true;
+    }
+
+    private function resolveExceptionStatus(Throwable $exception): int
+    {
+        if ($exception instanceof HttpException) {
+            $code = (int) $exception->getCode();
+            if ($code >= 400 && $code <= 599) {
+                return $code;
+            }
+        }
+        return 500;
+    }
+
+    private function resolveRoutePattern(?ServerRequestInterface $request): string
+    {
+        if ($request !== null) {
+            $pattern = $this->extractRoutePattern($request);
+            if ($pattern !== null) {
+                return $pattern;
+            }
+        }
+        return $this->matchedRoute ?? '/unmatched';
+    }
+
+    private function extractRoutePattern(ServerRequestInterface $request): ?string
+    {
+        try {
+            $route = RouteContext::fromRequest($request)->getRoute();
+        } catch (Throwable) {
+            return null;
+        }
+        if ($route === null) {
+            return null;
+        }
+        $pattern = trim($route->getPattern());
+        return $pattern !== '' ? '/' . ltrim($pattern, '/') : null;
+    }
+
+    private function normalizedPath(ServerRequestInterface $request): string
+    {
+        $raw = ltrim($request->getUri()->getPath(), '/');
+        if (str_starts_with($raw, 'index.php/')) {
+            $raw = substr($raw, strlen('index.php/'));
+        } elseif ($raw === 'index.php') {
+            $raw = '';
+        }
+        $path = '/' . ltrim($raw, '/');
+        return $path === '/' ? '/' : rtrim($path, '/');
+    }
+
+    private function flushSafe(): void
+    {
+        if (!$this->isEnabled() || $this->shutDown || $this->client->pendingEvents() === 0) {
+            return;
+        }
+        try {
+            $this->client->flush($this->transport);
+        } catch (Throwable) {
+            // Keep failed batches queued for the next flush or shutdown attempt.
+        }
+    }
+
+    private function closeScopes(): void
+    {
+        $this->telemetryScope?->close();
+        $this->telemetryScope = null;
+        $this->traceScope?->close();
+        $this->traceScope = null;
+    }
+
+    private function resetRequestState(): void
+    {
+        $this->closeScopes();
+        $this->trace = null;
+        $this->startedAtNs = null;
+        $this->matchedRoute = null;
+        $this->skipped = false;
+        $this->finished = false;
+        $this->warnLogged = false;
+        $this->issueRecorded = false;
+    }
+
+    private function registerShutdownHook(): void
+    {
+        if (self::$shutdownRegistered) {
+            return;
+        }
+        self::$shutdownRegistered = true;
+        register_shutdown_function(static function (): void {
+            self::shared()->shutdown();
+        });
+    }
+
+    private function env(string $name, string $default = ''): string
+    {
+        $val = $_SERVER[$name] ?? $_ENV[$name] ?? getenv($name);
+        return is_string($val) && trim($val) !== '' ? trim($val) : $default;
+    }
+}
+```
+
+```php src/Middleware/LogBrewMiddleware.php
+<?php
+
+declare(strict_types=1);
+
+namespace App\Middleware;
+
+use App\Observability\LogBrewRuntime;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\MiddlewareInterface;
+use Psr\Http\Server\RequestHandlerInterface;
+use Throwable;
+
+final class LogBrewMiddleware implements MiddlewareInterface
+{
+    public function process(
+        ServerRequestInterface $request,
+        RequestHandlerInterface $handler
+    ): ResponseInterface {
+        $runtime = LogBrewRuntime::shared();
+        $runtime->beginRequest($request);
+
+        try {
+            $response = $handler->handle($request);
+        } catch (Throwable $exception) {
+            $runtime->finishUnhandled($request, $exception);
+            throw $exception;
+        }
+
+        return $runtime->finishResponse($request, $response);
+    }
+}
+```
+
+```php src/Middleware/LogBrewRouteMiddleware.php
+<?php
+
+declare(strict_types=1);
+
+namespace App\Middleware;
+
+use App\Observability\LogBrewRuntime;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\MiddlewareInterface;
+use Psr\Http\Server\RequestHandlerInterface;
+
+final class LogBrewRouteMiddleware implements MiddlewareInterface
+{
+    public function process(
+        ServerRequestInterface $request,
+        RequestHandlerInterface $handler
+    ): ResponseInterface {
+        LogBrewRuntime::shared()->captureRoute($request);
+        return $handler->handle($request);
+    }
+}
+```
+
+```php src/Error/LogBrewErrorHandler.php
+<?php
+
+declare(strict_types=1);
+
+namespace App\Error;
+
+use App\Observability\LogBrewRuntime;
+use Psr\Http\Message\ResponseFactoryInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Slim\Interfaces\ErrorHandlerInterface;
+use Throwable;
+
+final class LogBrewErrorHandler implements ErrorHandlerInterface
+{
+    public function __construct(private readonly ResponseFactoryInterface $responseFactory)
+    {
+    }
+
+    public function __invoke(
+        ServerRequestInterface $request,
+        Throwable $exception,
+        bool $displayErrorDetails,
+        bool $logErrors,
+        bool $logErrorDetails
+    ): ResponseInterface {
+        $recorded = LogBrewRuntime::shared()->recordException($request, $exception);
+        $response = $this->responseFactory->createResponse($recorded['status']);
+        $response->getBody()->write((string) json_encode(['detail' => $recorded['detail']]));
+        return $response->withHeader('Content-Type', 'application/json');
+    }
+}
+```
+
+```php public/index.php
+<?php
+
+declare(strict_types=1);
+
+use App\Error\LogBrewErrorHandler;
+use App\Middleware\LogBrewMiddleware;
+use App\Middleware\LogBrewRouteMiddleware;
+use App\Observability\LogBrewRuntime;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Slim\Exception\HttpBadRequestException;
+use Slim\Exception\HttpNotFoundException;
+use Slim\Factory\AppFactory;
+
+require __DIR__ . '/../vendor/autoload.php';
+
+$app = AppFactory::create();
+
+// Slim 4 runs middleware in LIFO order: last added wraps all earlier layers.
+$app->add(new LogBrewRouteMiddleware());
+$app->addRoutingMiddleware();
+$errorMiddleware = $app->addErrorMiddleware(false, true, true);
+$errorMiddleware->setDefaultErrorHandler(new LogBrewErrorHandler($app->getResponseFactory()));
+$app->add(new LogBrewMiddleware());
+
+$app->get('/healthz', function (ServerRequestInterface $request, ResponseInterface $response): ResponseInterface {
+    $response->getBody()->write((string) json_encode(['status' => 'ok']));
+    return $response->withHeader('Content-Type', 'application/json');
+});
+
+$app->get('/readyz', function (ServerRequestInterface $request, ResponseInterface $response): ResponseInterface {
+    $response->getBody()->write((string) json_encode(['status' => 'ready']));
+    return $response->withHeader('Content-Type', 'application/json');
+});
+
+$app->get('/api/v1/orders/{orderId}', function (
+    ServerRequestInterface $request,
+    ResponseInterface $response,
+    array $args
+): ResponseInterface {
+    $orderId = (string) ($args['orderId'] ?? '');
+    // Bind only an opaque app-owned subject ID; never pass an email address or name.
+    LogBrewRuntime::shared()->bindOpaqueUser('acct_opaque_42');
+    LogBrewRuntime::shared()->logMessage('info', 'order.loaded orderId=' . $orderId . ' region=eu-central');
+
+    if ($orderId === 'bad') {
+        throw new HttpBadRequestException($request, 'Invalid order format');
+    }
+    if ($orderId === 'missing') {
+        throw new HttpNotFoundException($request, 'Order not found');
+    }
+    if ($orderId === 'boom') {
+        throw new RuntimeException('Upstream payment gateway timeout');
+    }
+
+    $response->getBody()->write((string) json_encode(['ok' => true, 'order_id' => $orderId]));
+    return $response->withHeader('Content-Type', 'application/json');
+});
+
+$app->run();
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>离线验证上报脱敏并通过 CLI 或 MCP 查询</h2>
+
+将 `LOGBREW_ENDPOINT` 指向本地环回 HTTP 收集器并运行 `php -S 127.0.0.1:8765 -t public public/index.php`，即可在不向外部发送任何数据的前提下离线验证。依次请求 `/healthz`、`/readyz`、携带入站 W3C `traceparent` 与 `Authorization: Bearer ...` 的 `/api/v1/orders/ord_42?token=qs_secret_777`、包含模拟 Bearer 令牌与邮箱的 400 `HttpBadRequestException`、已匹配路由的 404 `HttpNotFoundException`、带有 `api_key` 与邮箱查询参数的未匹配 404 路径，以及包含模拟凭据的链式 500 `RuntimeException`。确认本地收集器收到 `GET /api/v1/orders/{orderId}` Span 与 `http.server.duration` 指标、出站 `traceparent` 响应头与 `order.loaded` 日志保留原始 `traceId`、400 与两类 404 请求均记录 `slim.http_error` 警告日志且零问题 (未匹配路径规范化为 `"/unmatched"` 与 `"Route not found"`)、仅生成一条 `exceptionChain` 全为 `messageState: "redacted"` 的 5xx 聚合问题、`/healthz` 与 `/readyz` 事件数为零且零模拟密钥泄露。服务端脱敏规则参见 [安全采集](/zh-Hans/guides/safe-capture)。
+
+设置 `LOGBREW_SERVER_API_KEY` 并在 PHP-FPM 或 `php -S` 下启动 Slim 4 后，使用 [LogBrew CLI](/zh-Hans/guides/cli) 检查配置并查询遥测数据：
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+通过 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp) 将任意 AI 编程代理连接到 `https://logbrew.co/mcp` 上的托管 LogBrew MCP 服务器，按请求 `traceId` 关联 `http.server.duration` 延迟抖动、`slim.http_error` 警告、`order.loaded` 日志与聚合 5xx 问题。
+
+</section>
+
+<section>
+
+<h2 noAnchor>排查常见问题</h2>
+
+| 现象 | 原因 | 解决方法 |
+| --- | --- | --- |
+| 已匹配的路由始终上报为 `"/unmatched"` | `LogBrewRouteMiddleware` 添加在 `addRoutingMiddleware()` 之后，或 `LogBrewMiddleware` 读取了未克隆的外层 `$request`。 | 将 `LogBrewRouteMiddleware` 添加在 `addRoutingMiddleware()` 之前，使其在路由匹配后运行并记录 `RouteContext::fromRequest($request)->getRoute()->getPattern()`。 |
+| 404 或 500 响应缺少出站 `traceparent` 头 | `LogBrewMiddleware` 注册在 `addErrorMiddleware()` 之前，导致 `ErrorMiddleware` 绕过了 `finishResponse()`。 | 在 `public/index.php` 最后添加 `LogBrewMiddleware`，利用 LIFO 顺序包裹 `ErrorMiddleware` 并返回 `$response->withHeader('traceparent', ...)`。 |
+| 未匹配的 404 请求泄露原始路径或查询参数 | Slim 默认错误处理器输出了包含请求目标的原始异常消息。 | 在 `ErrorMiddleware` 上将 `LogBrewErrorHandler` 设为默认错误处理器，并将 `"/unmatched"` 的 4xx 原因统一映射为 `"Route not found"`。 |
+| 预期的 400 或 404 错误创建了 500 问题 | 路由处理器抛出了通用 `RuntimeException`，而非 Slim 的 `HttpException` 子类。 | 抛出 `HttpBadRequestException`、`HttpNotFoundException` 或其他 `Slim\Exception\HttpException`，确保 `resolveExceptionStatus()` 将 4xx 保留为 `warning`。 |
+| `index.php` 路由下 `/healthz` 或 `/readyz` 仍产生 Span | 排除逻辑直接比对原始路径，未去除 `index.php/` 前缀或尾部斜杠。 | 在匹配 `EXCLUDED_PATHS` 前先通过 `normalizedPath()` 规范化 `$request->getUri()->getPath()`。 |
+| PHP-FPM 工作进程结束请求后尾部 Span 丢失 | `LogBrewClient` 在调用 `flush()` 或 `shutdown()` 前会将事件缓存在内存中。 | 在请求末尾调用 `flushSafe()`，并注册 `register_shutdown_function` 回调依次执行 `fastcgi_finish_request()` 与 `shutdown()`。 |
+
+相关指南：[PHP](/zh-Hans/guides/php)、[Laravel 日志](/zh-Hans/guides/laravel)、[Symfony](/zh-Hans/guides/symfony)、[CodeIgniter 4](/zh-Hans/guides/codeigniter)、[CakePHP 5](/zh-Hans/guides/cakephp)、[Caddy](/zh-Hans/guides/caddy)、[Docker](/zh-Hans/guides/docker)、[MySQL](/zh-Hans/guides/mysql)、[PostgreSQL](/zh-Hans/guides/postgresql)、[Redis](/zh-Hans/guides/redis)、[安全采集](/zh-Hans/guides/safe-capture)、[验证配置](/zh-Hans/guides/verify-setup)、[排查常见问题](/zh-Hans/guides/troubleshooting)、[使用 CLI](/zh-Hans/guides/cli) 与 [使用 MCP 连接 AI 代理](/zh-Hans/guides/mcp)。
+
+</section>
