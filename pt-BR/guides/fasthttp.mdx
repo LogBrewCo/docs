@@ -1,0 +1,666 @@
+---
+title: "Go fasthttp: logs, traces, métricas e erros"
+sidebarTitle: "Go fasthttp"
+description: "Instrumente Go fasthttp com logbrew: modelos de rota, cópias de RequestCtx, W3C traceparent, avisos 4xx, problemas 5xx mascarados e flush limpo."
+---
+
+<section>
+
+LogBrew é uma plataforma de observabilidade para desenvolvedores e agentes de código, com camada gratuita generosa e sem cartão.
+
+Um serviço Go [fasthttp](https://pkg.go.dev/github.com/valyala/fasthttp) (`v1.85.0`) processa requisições em buffers `*fasthttp.RequestCtx` reutilizados ao lado de [Go SDK](/pt-BR/guides/go), [Go Gin](/pt-BR/guides/gin), [Go Echo](/pt-BR/guides/echo), [Go Fiber](/pt-BR/guides/fiber), [Go Chi](/pt-BR/guides/chi), [Go Beego](/pt-BR/guides/beego) e [Go Iris](/pt-BR/guides/iris). Sem instrumentação dedicada, manter slices `[]byte` de `ctx.Method()`, `ctx.Path()` ou `ctx.Request.Header` após o retorno do handler corrompe a telemetria sob concorrência, e caminhos brutos inflam a cardinalidade com IDs de pedido e sondas 404. Misturar respostas 4xx em alertas 5xx sobrecarrega problemas agrupados, e `SIGTERM` encerra antes de enviar lotes na fila. Envolva seu `fasthttp.RequestHandler` com `github.com/LogBrewCo/sdk/go/logbrew` (`v0.2.7`) para copiar bytes do pool em strings próprias, registrar modelos de rota, propagar W3C `traceparent`, separar avisos 4xx de problemas 5xx mascarados, ignorar `/healthz` e `/readyz` e fazer flush limpo no encerramento.
+
+| Sinal fasthttp | Padrão recomendado | Destino | O que captura |
+| --- | --- | --- | --- |
+| Spans de rota e métricas de duração | `obs.Wrap(handler)` com `obs.SetRoute(ctx, template)` (fallback `"/unmatched"`) | `traces`, `metrics` | Modelos `http_route` de baixa cardinalidade, histogramas `http.server.duration`, contadores `http.server.errors` e W3C `traceparent` |
+| Avisos 4xx vs problemas 5xx | Classificação por status e `obs.RecordError(ctx, err)` em `Wrap()` | `logs`, `issues` | `fasthttp.http.client_error` em `warning` para 4xx sem problemas; `fasthttp.http.server_error` mais um problema mascarado para 5xx |
+| Recuperação de panic e shutdown limpo | `recover()` diferido + `ctx.Response.ResetBody()` + `srv.ShutdownWithContext` + `client.Shutdown(nil)` | `issues`, `logs` | Quadros de pilha com nome base no LogBrew, JSON 500 genérico e drenagem de lotes HTTP em `SIGTERM` |
+| Teste E2E de concorrência e zero PII | `go test -race` com coletor local `httptest.NewServer` e requisições concorrentes | Teste local | Comprova cópias `RequestCtx` sem race e mantém segredos, queries, corpos, caminhos de scanner e probes fora dos lotes |
+
+</section>
+
+<section>
+
+<h2 noAnchor>Antes de começar</h2>
+
+Use Go `1.26.0` ou superior (`github.com/LogBrewCo/sdk/go/logbrew` `v0.2.7` e `github.com/valyala/fasthttp` `v1.85.0` exigem `go 1.26.0`) e uma chave de ingestão `server` criada com a [CLI do LogBrew](/pt-BR/guides/cli). Veja [Tipos de chave do projeto](/pt-BR/guides/verify-setup#project-key-kinds) para escopos. Armazene `LOGBREW_SERVER_API_KEY` em um cofre de segredos ou arquivo `0600`, nunca no controle de versão.
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --runtime go \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+go get github.com/LogBrewCo/sdk/go/logbrew@v0.2.7
+go get github.com/valyala/fasthttp@v1.85.0
+```
+
+Quando `logbrew.Config.APIKey` está vazio, `NewAutomaticClient` lê `LOGBREW_SERVER_API_KEY` automaticamente.
+
+</section>
+
+<section>
+
+<h2 noAnchor>Envolva RequestHandler com cópias de buffer, recuperação e shutdown</h2>
+
+O `fasthttp` recicla instâncias `*fasthttp.RequestCtx` e seus buffers internos `[]byte` assim que o handler retorna. Converta `ctx.Method()`, `ctx.Request.Header.Peek("X-Request-Id")` e `ctx.Request.Header.PeekAll("Traceparent")` em valores `string` próprios do Go antes de chamar o código interno e nunca retenha slices de `ctx` nem passe `*fasthttp.RequestCtx` para goroutines em segundo plano.
+
+Chame `obs.SetRoute(ctx, "/api/v1/orders/:orderID")` no roteador sempre que uma rota casar para que sondas 404 sem correspondência caiam em `"/unmatched"`. Armazene o `context.Context` rastreado com `ctx.SetUserValue(...)` e leia-o via `obs.Context(ctx)` nos handlers.
+
+<Steps>
+  <Step title="Adicione o observador fasthttp e o ponto de entrada do servidor">
+    Salve `fasthttp_observer.go` e `cmd/server/main.go`. `Wrap()` ignora `/healthz` e `/readyz`, copia metadados reutilizados em strings próprias, propaga o `Traceparent` W3C recebido para `obs.Context(ctx)` e para o cabeçalho `traceparent` da resposta, limpa corpos parciais em caso de panic e emite um span, um histograma de duração, um log estruturado e no máximo um problema mascarado por requisição.
+
+    <CodeGroup>
+
+    ```go fasthttp_observer.go
+    package fasthttpobs
+
+    import (
+    	"bytes"
+    	"context"
+    	"errors"
+    	"fmt"
+    	"net/http"
+    	"strings"
+    	"sync/atomic"
+    	"time"
+
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/valyala/fasthttp"
+    )
+
+    const (
+    	routeKey      = "logbrew.route"
+    	traceCtxKey   = "logbrew.trace_ctx"
+    	handlerErrKey = "logbrew.handler_error"
+    )
+
+    var errServerFailure = errors.New("fasthttp server error")
+
+    type Observer struct {
+    	client    *logbrew.Client
+    	skipPaths map[string]struct{}
+    	seq       atomic.Uint64
+    }
+
+    func NewObserver(client *logbrew.Client, skipPaths ...string) *Observer {
+    	skipped := map[string]struct{}{"/healthz": {}, "/readyz": {}}
+    	for _, p := range skipPaths {
+    		if p != "" {
+    			skipped[p] = struct{}{}
+    		}
+    	}
+    	return &Observer{client: client, skipPaths: skipped}
+    }
+
+    func (o *Observer) nextID(prefix string) string {
+    	return fmt.Sprintf("%s_%d", prefix, o.seq.Add(1))
+    }
+
+    func isSafeIdent(s string, maxLen int) bool {
+    	if len(s) == 0 || len(s) > maxLen {
+    		return false
+    	}
+    	for i := 0; i < len(s); i++ {
+    		c := s[i]
+    		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+    			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    		if !ok {
+    			return false
+    		}
+    	}
+    	return true
+    }
+
+    func incomingTrace(ctx *fasthttp.RequestCtx) (context.Context, logbrew.TraceContext) {
+    	var parent string
+    	if vals := ctx.Request.Header.PeekAll("Traceparent"); len(vals) == 1 {
+    		parent = string(vals[0])
+    	}
+    	trace, err := logbrew.NewTraceContext(logbrew.TraceContextInput{Traceparent: parent})
+    	if err != nil {
+    		trace, _ = logbrew.NewTraceContext(logbrew.TraceContextInput{})
+    	}
+    	return logbrew.ContextWithLogBrewTrace(context.Background(), trace), trace
+    }
+
+    func formatTraceparent(trace logbrew.TraceContext) string {
+    	if trace.TraceID == "" || trace.SpanID == "" {
+    		return ""
+    	}
+    	flags := trace.TraceFlags
+    	if flags == "" {
+    		flags = "01"
+    	}
+    	return fmt.Sprintf("00-%s-%s-%s", trace.TraceID, trace.SpanID, flags)
+    }
+
+    func (o *Observer) SetRoute(ctx *fasthttp.RequestCtx, template string) {
+    	if ctx != nil && strings.HasPrefix(template, "/") {
+    		ctx.SetUserValue(routeKey, strings.Clone(template))
+    	}
+    }
+
+    func (o *Observer) Context(ctx *fasthttp.RequestCtx) context.Context {
+    	if ctx != nil {
+    		if traced, ok := ctx.UserValue(traceCtxKey).(context.Context); ok && traced != nil {
+    			return traced
+    		}
+    	}
+    	return context.Background()
+    }
+
+    func (o *Observer) RecordError(ctx *fasthttp.RequestCtx, err error) {
+    	if ctx != nil && err != nil {
+    		ctx.SetUserValue(handlerErrKey, err)
+    	}
+    }
+
+    func (o *Observer) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+    	return func(ctx *fasthttp.RequestCtx) {
+    		if _, skip := o.skipPaths[string(ctx.Path())]; skip {
+    			next(ctx)
+    			return
+    		}
+    		// Copy pooled RequestCtx byte slices into owned strings before handler execution.
+    		method := string(ctx.Method())
+    		requestID := strings.TrimSpace(string(ctx.Request.Header.Peek("X-Request-Id")))
+    		if !isSafeIdent(requestID, 64) {
+    			requestID = ""
+    		}
+    		tracedCtx, trace := incomingTrace(ctx)
+    		ctx.SetUserValue(traceCtxKey, tracedCtx)
+    		if tp := formatTraceparent(trace); tp != "" {
+    			ctx.Response.Header.Set("traceparent", tp)
+    		}
+
+    		started := time.Now()
+    		defer func() {
+    			recovered := recover()
+    			var panicFrames []logbrew.IssueStackFrame
+    			if recovered != nil {
+    				panicFrames = logbrew.CaptureIssueStackFrames()
+    				ctx.Response.ResetBody()
+    				WriteJSON(ctx, fasthttp.StatusInternalServerError, `{"error":"internal server error"}`)
+    			}
+    			route := "/unmatched"
+    			if raw, ok := ctx.UserValue(routeKey).(string); ok && strings.HasPrefix(raw, "/") {
+    				route = raw
+    			}
+    			status := ctx.Response.StatusCode()
+    			if status == 0 {
+    				status = fasthttp.StatusOK
+    			}
+    			if recovered != nil && status < fasthttp.StatusInternalServerError {
+    				status = fasthttp.StatusInternalServerError
+    			}
+    			handlerErr, _ := ctx.UserValue(handlerErrKey).(error)
+    			o.recordRequest(tracedCtx, trace, method, route, requestID, status, time.Since(started), recovered, panicFrames, handlerErr)
+    		}()
+    		next(ctx)
+    	}
+    }
+
+    func (o *Observer) emitLog(ctx context.Context, now, msg, level string, meta map[string]any) {
+    	_ = o.client.LogContext(ctx, o.nextID("fasthttp_log"), now, logbrew.LogAttributes{
+    		Message: msg, Level: level, Logger: "fasthttp", Metadata: meta,
+    	})
+    }
+
+    func (o *Observer) recordRequest(
+    	ctx context.Context,
+    	trace logbrew.TraceContext,
+    	method, route, requestID string,
+    	status int,
+    	elapsed time.Duration,
+    	recovered any,
+    	panicFrames []logbrew.IssueStackFrame,
+    	handlerErr error,
+    ) {
+    	if o.client == nil {
+    		return
+    	}
+    	now := time.Now().UTC().Format(time.RFC3339Nano)
+    	durMs := float64(elapsed.Microseconds()) / 1000.0
+    	spanStatus := "ok"
+    	if recovered != nil || status >= http.StatusInternalServerError {
+    		spanStatus = "error"
+    	}
+    	meta := map[string]any{
+    		"http_framework": "fasthttp", "http_method": method,
+    		"http_route": route, "http_status_code": status,
+    	}
+    	if requestID != "" {
+    		meta["request_id"] = requestID
+    	}
+    	if spanAttrs, err := logbrew.SpanAttributesFromTraceContext(logbrew.TraceContextSpanInput{
+    		Trace: trace, Name: "http.server " + method + " " + route,
+    		Status: spanStatus, DurationMs: &durMs, Metadata: meta,
+    	}); err == nil {
+    		_ = o.client.Span(o.nextID("fasthttp_span"), now, spanAttrs)
+    	}
+    	_ = o.client.MetricContext(ctx, o.nextID("fasthttp_dur"), now, logbrew.MetricAttributes{
+    		Name: "http.server.duration", Kind: "histogram", Value: durMs,
+    		Unit: "ms", Temporality: "delta", Metadata: meta,
+    	})
+    	if status >= http.StatusBadRequest {
+    		_ = o.client.MetricContext(ctx, o.nextID("fasthttp_err"), now, logbrew.MetricAttributes{
+    			Name: "http.server.errors", Kind: "counter", Value: 1,
+    			Unit: "1", Temporality: "delta", Metadata: meta,
+    		})
+    	}
+    	switch {
+    	case recovered != nil:
+    		o.emitLog(ctx, now, "fasthttp.http.panic", "error", meta)
+    		if attrs, err := logbrew.IssueAttributesFromPanic(
+    			recovered, "fasthttp panic in "+method+" "+route, "fasthttp.panic", false, panicFrames,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("fasthttp_iss"), now, attrs)
+    		}
+    	case status >= http.StatusInternalServerError:
+    		o.emitLog(ctx, now, "fasthttp.http.server_error", "error", meta)
+    		cause := handlerErr
+    		if cause == nil {
+    			cause = errServerFailure
+    		}
+    		if attrs, err := logbrew.IssueAttributesFromError(
+    			cause, fmt.Sprintf("fasthttp %s %s failed (%d)", method, route, status), "fasthttp.http", true,
+    		); err == nil {
+    			attrs.Metadata = meta
+    			_ = o.client.IssueContext(ctx, o.nextID("fasthttp_iss"), now, attrs)
+    		}
+    	case status >= http.StatusBadRequest:
+    		o.emitLog(ctx, now, "fasthttp.http.client_error", "warning", meta)
+    	default:
+    		o.emitLog(ctx, now, "fasthttp.http.request", "info", meta)
+    	}
+    }
+
+    func WriteJSON(ctx *fasthttp.RequestCtx, code int, body string) {
+    	ctx.SetStatusCode(code)
+    	ctx.SetContentType("application/json; charset=utf-8")
+    	_, _ = ctx.WriteString(body)
+    }
+
+    func MatchOrderID(path []byte) (string, bool) {
+    	const prefix = "/api/v1/orders/"
+    	if !bytes.HasPrefix(path, []byte(prefix)) {
+    		return "", false
+    	}
+    	rest := path[len(prefix):]
+    	if len(rest) == 0 || bytes.IndexByte(rest, '/') >= 0 {
+    		return "", false
+    	}
+    	return string(rest), true
+    }
+    ```
+
+    ```go cmd/server/main.go
+    package main
+
+    import (
+    	"context"
+    	"errors"
+    	"net"
+    	"os"
+    	"os/signal"
+    	"syscall"
+    	"time"
+
+    	"example.com/fasthttpobs"
+    	"github.com/LogBrewCo/sdk/go/logbrew"
+    	"github.com/valyala/fasthttp"
+    )
+
+    func main() {
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    	defer stop()
+
+    	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{})
+    	must(err)
+    	client, err := logbrew.NewAutomaticClient(logbrew.Config{
+    		Context: &logbrew.TelemetryContext{
+    			SchemaVersion: 1,
+    			Resource: &logbrew.TelemetryResource{
+    				Service:    &logbrew.TelemetryNamedVersion{Name: "orders-api", Version: "1.4.0"},
+    				Deployment: &logbrew.TelemetryDeployment{Environment: "production", Release: "orders-api@1.4.0"},
+    			},
+    		},
+    	}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+    	must(err)
+
+    	obs := fasthttpobs.NewObserver(client)
+    	handler := obs.Wrap(func(c *fasthttp.RequestCtx) {
+    		switch string(c.Path()) {
+    		case "/healthz", "/readyz":
+    			c.SetStatusCode(fasthttp.StatusOK)
+    			_, _ = c.WriteString("ok")
+    			return
+    		}
+    		if string(c.Method()) == fasthttp.MethodPost {
+    			if orderID, ok := fasthttpobs.MatchOrderID(c.Path()); ok {
+    				obs.SetRoute(c, "/api/v1/orders/:orderID")
+    				if orderID == "missing" {
+    					fasthttpobs.WriteJSON(c, fasthttp.StatusNotFound, `{"error":"order not found"}`)
+    					return
+    				}
+    				_ = client.LogContext(obs.Context(c), "order_processed", time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+    					Message: "order.processed", Level: "info", Logger: "orders-api",
+    				})
+    				fasthttpobs.WriteJSON(c, fasthttp.StatusOK, `{"status":"processing"}`)
+    				return
+    			}
+    		}
+    		fasthttpobs.WriteJSON(c, fasthttp.StatusNotFound, `{"error":"not found"}`)
+    	})
+
+    	srv := &fasthttp.Server{
+    		Handler: handler, ReadTimeout: 5 * time.Second,
+    		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxRequestBodySize: 1 << 20,
+    	}
+    	ln, err := net.Listen("tcp", "127.0.0.1:8080")
+    	must(err)
+    	serveErrCh := make(chan error, 1)
+    	go func() { serveErrCh <- srv.Serve(ln) }()
+
+    	var serveErr error
+    	select {
+    	case <-ctx.Done():
+    		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    		defer cancel()
+    		serveErr = srv.ShutdownWithContext(shutdownCtx)
+    	case serveErr = <-serveErrCh:
+    	}
+    	_, flushErr := client.Shutdown(nil)
+    	must(errors.Join(serveErr, flushErr))
+    }
+
+    func must(err error) {
+    	if err != nil {
+    		panic(err)
+    	}
+    }
+    ```
+
+    </CodeGroup>
+
+    Passe `obs.Context(c)` para [Go slog](/pt-BR/guides/slog), [Go pgx](/pt-BR/guides/pgx) e [Go GORM](/pt-BR/guides/gorm) dentro dos handlers fasthttp para que spans de banco e logs herdem o `traceId` ativo sem reter `*fasthttp.RequestCtx`.
+
+    **Ponto de verificação:** execute `go run ./cmd/server` e envie `POST /api/v1/orders/ord_42` com cabeçalho `Traceparent`. A resposta inclui `traceparent` com o mesmo `traceId`, e o LogBrew recebe um span `http.server POST /api/v1/orders/:orderID`, um histograma `http.server.duration` e dois logs `info` correlacionados.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifique concorrência, captura e mascaramento com go test</h2>
+
+Execute `go test -race -v ./...` com um coletor local para validar cópias de `RequestCtx` livres de race sob tráfego concorrente, correlação W3C `traceparent`, modelos de rota, normalização 404 para `"/unmatched"`, avisos 4xx versus problemas 5xx mascarados, exclusão de `/healthz` e `/readyz` e flush limpo no encerramento.
+
+```go fasthttp_observer_test.go
+package fasthttpobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/LogBrewCo/sdk/go/logbrew"
+	"github.com/valyala/fasthttp"
+)
+
+type ingestBatch struct {
+	Events []struct {
+		Type       string `json:"type"`
+		Attributes struct {
+			Message        string         `json:"message"`
+			Level          string         `json:"level"`
+			Metadata       map[string]any `json:"metadata"`
+			Context        *struct{ Trace *struct{ TraceID string `json:"traceId"` } `json:"trace"` } `json:"context"`
+			ExceptionChain *struct{ Entries []struct{ MessageState string `json:"messageState"` } `json:"entries"` } `json:"exceptionChain"`
+		} `json:"attributes"`
+	} `json:"events"`
+}
+
+func TestFastHTTPObserverEndToEndCollector(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		rawPayloads []string
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		rawPayloads = append(rawPayloads, string(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":true}`))
+	}))
+	defer collector.Close()
+
+	transport, err := logbrew.NewHTTPTransport(logbrew.HTTPTransportConfig{
+		Endpoint: collector.URL + "/v1/ingest", Client: collector.Client(),
+	})
+	if err != nil {
+		t.Fatalf("new transport: %v", err)
+	}
+	client, err := logbrew.NewAutomaticClient(logbrew.Config{APIKey: "lbw_ingest_example_fasthttp"}, logbrew.AutomaticDeliveryConfig{Transport: transport})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+
+	obs := NewObserver(client)
+	handler := obs.Wrap(func(c *fasthttp.RequestCtx) {
+		switch string(c.Path()) {
+		case "/healthz", "/readyz":
+			c.SetStatusCode(fasthttp.StatusOK)
+			_, _ = c.WriteString("ok")
+			return
+		}
+		if string(c.Method()) == fasthttp.MethodPost {
+			if orderID, ok := MatchOrderID(c.Path()); ok {
+				obs.SetRoute(c, "/api/v1/orders/:orderID")
+				switch orderID {
+				case "bad":
+					WriteJSON(c, fasthttp.StatusBadRequest, `{"error":"bad request"}`)
+				case "fail":
+					obs.RecordError(c, errors.New("db timeout for SYNTHETIC_DB_ERR_PII"))
+					WriteJSON(c, fasthttp.StatusInternalServerError, `{"error":"internal server error"}`)
+				case "panic":
+					panic("SYNTHETIC_PANIC_SECRET")
+				default:
+					trace, _ := logbrew.LogBrewTraceFromContext(obs.Context(c))
+					_ = client.LogContext(obs.Context(c), obs.nextID("order_ok"), time.Now().UTC().Format(time.RFC3339Nano), logbrew.LogAttributes{
+						Message: "order.processed", Level: "info", Logger: "orders-api",
+					})
+					WriteJSON(c, fasthttp.StatusOK, `{"trace_id":"`+trace.TraceID+`"}`)
+				}
+				return
+			}
+		}
+		WriteJSON(c, fasthttp.StatusNotFound, `{"error":"not found"}`)
+	})
+
+	srv := &fasthttp.Server{Handler: handler}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+
+	const wantTraceID, wantParentSpanID = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	baseURL := "http://" + ln.Addr().String()
+	send := func(method, target, body, reqID string) (*http.Response, string) {
+		req, _ := http.NewRequest(method, baseURL+target, strings.NewReader(body))
+		req.Header.Set("Traceparent", "00-"+wantTraceID+"-"+wantParentSpanID+"-01")
+		req.Header.Set("Authorization", "Bearer SYNTHETIC_BEARER_TOKEN")
+		req.Header.Set("Cookie", "session=SYNTHETIC_COOKIE_VAL")
+		req.Header.Set("X-Api-Key", "SYNTHETIC_API_KEY")
+		req.Header.Set("X-Request-Id", reqID)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	_, _ = send(http.MethodGet, "/healthz", "", "req_healthz")
+	_, _ = send(http.MethodGet, "/readyz", "", "req_readyz")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, body := send(http.MethodPost, fmt.Sprintf("/api/v1/orders/ord_%d?token=SYNTHETIC_QUERY_TOKEN", idx),
+				`{"email":"SYNTHETIC_BODY_EMAIL@example.com"}`, fmt.Sprintf("req_fasthttp_%d", idx))
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, wantTraceID) || !strings.Contains(resp.Header.Get("traceparent"), wantTraceID) {
+				t.Errorf("unexpected ok response %d: %d %s", idx, resp.StatusCode, body)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	_, _ = send(http.MethodPost, "/api/v1/orders/bad?email=SYNTHETIC_QUERY_EMAIL", `{"card":"SYNTHETIC_BODY_CARD"}`, "req_bad")
+	_, _ = send(http.MethodGet, "/scanner/SYNTHETIC_SCANNER_PATH", "", "req_scan")
+	_, _ = send(http.MethodPost, "/api/v1/orders/fail", `{"secret":"SYNTHETIC_FAIL_BODY"}`, "req_fail")
+	panicResp, panicBody := send(http.MethodPost, "/api/v1/orders/panic", `{"secret":"SYNTHETIC_PANIC_BODY"}`, "req_panic")
+	if panicResp.StatusCode != http.StatusInternalServerError || strings.Contains(panicBody, "SYNTHETIC_PANIC_SECRET") {
+		t.Fatalf("unexpected panic response: %d %s", panicResp.StatusCode, panicBody)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.ShutdownWithContext(shutdownCtx); err != nil {
+		t.Fatalf("server shutdown: %v", err)
+	}
+	if _, err := client.Shutdown(nil); err != nil {
+		t.Fatalf("client shutdown: %v", err)
+	}
+
+	mu.Lock()
+	allPayload := strings.Join(rawPayloads, "\n")
+	mu.Unlock()
+	for _, secret := range []string{
+		"SYNTHETIC_BEARER_TOKEN", "SYNTHETIC_COOKIE_VAL", "SYNTHETIC_API_KEY",
+		"SYNTHETIC_QUERY_TOKEN", "SYNTHETIC_QUERY_EMAIL", "SYNTHETIC_BODY_EMAIL@example.com",
+		"SYNTHETIC_BODY_CARD", "SYNTHETIC_FAIL_BODY", "SYNTHETIC_PANIC_BODY",
+		"SYNTHETIC_DB_ERR_PII", "SYNTHETIC_PANIC_SECRET", "SYNTHETIC_SCANNER_PATH", "/healthz", "/readyz",
+	} {
+		if strings.Contains(allPayload, secret) {
+			t.Fatalf("sensitive value %q leaked into collector payload", secret)
+		}
+	}
+
+	var spans, issues, warnLogs, errLogs, handlerLogs int
+	var sawMatched, sawUnmatched, sawRedacted bool
+	for _, raw := range rawPayloads {
+		var batch ingestBatch
+		_ = json.Unmarshal([]byte(raw), &batch)
+		for _, ev := range batch.Events {
+			switch ev.Type {
+			case "span":
+				spans++
+				sawMatched = sawMatched || ev.Attributes.Metadata["http_route"] == "/api/v1/orders/:orderID"
+				sawUnmatched = sawUnmatched || ev.Attributes.Metadata["http_route"] == "/unmatched"
+			case "log":
+				if ev.Attributes.Level == "warning" {
+					warnLogs++
+				} else if ev.Attributes.Level == "error" {
+					errLogs++
+				}
+				if ev.Attributes.Message == "order.processed" && ev.Attributes.Context != nil && ev.Attributes.Context.Trace != nil && ev.Attributes.Context.Trace.TraceID == wantTraceID {
+					handlerLogs++
+				}
+			case "issue":
+				issues++
+				if ev.Attributes.ExceptionChain != nil && len(ev.Attributes.ExceptionChain.Entries) > 0 && ev.Attributes.ExceptionChain.Entries[0].MessageState == "redacted" {
+					sawRedacted = true
+				}
+			}
+		}
+	}
+	if spans != 12 || issues != 2 || warnLogs != 2 || errLogs != 2 || handlerLogs != 8 || !sawMatched || !sawUnmatched || !sawRedacted {
+		t.Fatalf("unexpected counts: spans=%d issues=%d warn=%d err=%d handlerLogs=%d", spans, issues, warnLogs, errLogs, handlerLogs)
+	}
+}
+```
+
+O LogBrew também remove no servidor as chaves de metadados `authorization`, `cookie`, `password`, `secret`, `api_key` e `*token`. Veja [Captura segura](/pt-BR/guides/safe-capture) e [Logs estruturados](/pt-BR/concepts/structured-logging).
+
+</section>
+
+<section>
+
+<h2 noAnchor>Verifique a entrega com CLI, live tail e MCP</h2>
+
+<Steps>
+  <Step title="Verifique a prontidão do projeto com logbrew doctor">
+    ```bash
+    logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+    ```
+
+    **Ponto de verificação:** `logbrew doctor` indica que `api`, `auth`, `project`, `ingest_key`, `setup`, `telemetry` e `logs` passaram.
+  </Step>
+
+  <Step title="Leia logs, métricas, traces e problemas do fasthttp">
+    Consulte logs `fasthttp.http.*`, inspecione histogramas `http.server.duration` ou acompanhe erros ao vivo com [Live tail](/pt-BR/guides/live-tail):
+
+    ```bash
+    logbrew read logs --service orders-api --search "fasthttp.http" --since 15m --json
+    logbrew read metrics --name http.server.duration --since 15m --json
+    logbrew read traces --service orders-api --since 15m --json
+    logbrew read issues --service orders-api --since 15m --json
+    logbrew watch logs --severity error,critical --json
+    ```
+
+    **Ponto de verificação:** `logbrew read logs` exibe `fasthttp.http.request`, `fasthttp.http.client_error`, `fasthttp.http.server_error` e `fasthttp.http.panic` com `http_route` e `http_status_code`, e `logbrew read issues` lista apenas falhas 5xx e panics.
+  </Step>
+
+  <Step title="Investigue rotas lentas e problemas 5xx com MCP hospedado">
+    Conecte qualquer agente de código com IA ao servidor MCP hospedado do LogBrew em `https://logbrew.co/mcp` para inspecionar traces, logs, métricas e problemas agrupados:
+
+    ```text
+    In my orders-api LogBrew project, group fasthttp.http.client_error, fasthttp.http.server_error, and fasthttp.http.panic logs from the last 24 hours by http_method, http_route, and http_status_code, compare http.server.duration spikes across releases, and inspect linked traces for 5xx issues. Do not change code yet.
+    ```
+
+    Veja [Conecte um agente de IA com MCP](/pt-BR/guides/mcp) para configuração OAuth e URLs somente leitura.
+  </Step>
+</Steps>
+
+</section>
+
+<section>
+
+<h2 noAnchor>Solução de problemas</h2>
+
+| Sintoma | Causa | Correção |
+| --- | --- | --- |
+| Métodos ou IDs de requisição corrompidos sob carga | Handler manteve visões `[]byte` ou `unsafe.String` de `*fasthttp.RequestCtx` reutilizado. | Copie `ctx.Method()`, `X-Request-Id` e `Traceparent` em valores `string` próprios do Go antes de chamar código interno. |
+| Toda rota reporta `"/unmatched"` | O roteador não chamou `obs.SetRoute(ctx, template)` ao casar uma rota. | Chame `obs.SetRoute(ctx, template)` com um modelo fixo como `"/api/v1/orders/:orderID"` antes de retornar. |
+| Panics vazam corpos parciais ou derrubam workers | Handler entrou em panic sem recuperação diferida nem reset do corpo. | Envolva o handler raiz com `obs.Wrap(...)` para `recover()` chamar `ctx.Response.ResetBody()` e escrever JSON 500 genérico. |
+| Spans filhos perdem `traceId` | Handler usou `context.Background()` em vez de `obs.Context(c)`. | Passe `obs.Context(c)` para `client.LogContext`, `slog`, `pgx` e `gorm` e nunca passe `*fasthttp.RequestCtx` entre goroutines. |
+| Lotes finais se perdem no deploy | Processo encerrou em `SIGTERM` antes de drenar `fasthttp.Server` e a fila do SDK. | Capture `SIGTERM` com `signal.NotifyContext`, chame `srv.ShutdownWithContext(shutdownCtx)` e depois `client.Shutdown(nil)`. |
+
+Documentação relacionada: [Go SDK](/pt-BR/guides/go), [Go Gin](/pt-BR/guides/gin), [Go Echo](/pt-BR/guides/echo), [Go Fiber](/pt-BR/guides/fiber), [Go Chi](/pt-BR/guides/chi), [Go Beego](/pt-BR/guides/beego), [Go Iris](/pt-BR/guides/iris), [Go pgx](/pt-BR/guides/pgx), [Go GORM](/pt-BR/guides/gorm), [Go slog](/pt-BR/guides/slog), [OpenTelemetry (OTLP)](/pt-BR/guides/opentelemetry), [Captura segura](/pt-BR/guides/safe-capture), [Logs estruturados](/pt-BR/concepts/structured-logging), [Alertas](/pt-BR/guides/alerting), [Live tail](/pt-BR/guides/live-tail), [Integração SDK](/pt-BR/guides/sdk-ingestion), [Verifique sua configuração](/pt-BR/guides/verify-setup), [Use a CLI](/pt-BR/guides/cli) e [Conecte um agente de IA com MCP](/pt-BR/guides/mcp).
+
+Mais em logbrew.co: [Exemplos de formato de log estruturado](https://logbrew.co/en/guides/log-format), [Guia de propagação de Trace ID](https://logbrew.co/en/guides/trace-id), [Gerenciamento de logs no LogBrew](https://logbrew.co/en/logs) e [Preços do LogBrew](https://logbrew.co/en/pricing).
+
+</section>
