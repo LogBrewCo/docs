@@ -1,0 +1,686 @@
+---
+title: "Python Falcon のログ、トレース、エラー監視"
+sidebarTitle: "Falcon"
+description: "Python Falcon 4.4 ASGI アプリを Uvicorn 0.58 と logbrew-sdk 0.1.38 で監視します。req.uri_template ルート、W3C traceparent 伝播、HTTPStatus 4xx、マスク済み 5xx 課題、終了処理を解説します。"
+---
+
+<section>
+
+LogBrew は開発者とコーディングエージェント向けのオブザーバビリティ基盤で、カード不要の充実した無料枠を備えています。
+
+Python の ASGI / WSGI REST API フレームワーク [Falcon](https://falconframework.org/) (4.4.0) は高速なルーティングツリーを構築し、`asyncio` イベントループ上で [Uvicorn](https://www.uvicorn.org/) (0.58.0) とともに動作します。専用の計装がないと、スパンに `/api/v1/orders/ord_42` のような高カーディナリティな生パスが記録され、エラー応答から送信 `traceparent` ヘッダーが欠落し、既定のアクセスログやエラーログがクエリトークンや `Authorization` ヘッダーを漏洩し、想定内の 4xx `falcon.HTTPStatus` や `falcon.HTTPError` がノイズの多いアラートを生み、未処理 500 例外が連鎖した原因の機密情報を露出し、ワーカー終了時にバッファ内のテレメトリが送信前に破棄されます。Falcon ASGI ミドルウェア（`process_startup`、`process_request`、`process_resource`、`process_response`、`process_shutdown`）と `app.add_error_handler` コールバックを `logbrew-sdk` (0.1.38) と組み合わせ、低カーディナリティな `req.uri_template` ルートテンプレートの出力、`contextvars` 経由での `asyncio.create_task` への W3C `traceparent` 伝播、4xx の課題なし `warning` 記録、5xx のマスク済み集約課題 1 件の作成、`/healthz` の除外、Uvicorn ライフスパン終了時のバッチ送信を実現します。WSGI アプリ（`falcon.App`）でも同じ同期ミドルウェアとエラーハンドラー構成を使い、Gunicorn のワーカー終了フックまたは `atexit` から `runtime.shutdown()` を呼び出してください。
+
+| Falcon シグナル | 推奨パターン | 送信先 | 捕捉できる内容 |
+| --- | --- | --- | --- |
+| ルートテンプレートとスパン | `process_response` で `req.uri_template`（フォールバック `"/unmatched"`）を読み取る | トレース、メトリクス | 生 ID によるカーディナリティ増加を抑えたリクエストスパンと `http.server.duration` ヒストグラム |
+| W3C `traceparent` と `contextvars` | `create_logbrew_trace_context`、`use_logbrew_trace`、`TraceContextFilter`、`_attach_traceparent` | トレース、ログ | 応答ヘッダー、`asyncio.create_task`、エラー間で一貫した `traceId` |
+| 4xx 警告と 5xx 課題の分離 | `falcon.HTTPStatus`、`falcon.HTTPError`、`Exception` への `app.add_error_handler` と `req.context.logbrew_issue_recorded` | ログ、課題 | 4xx は課題なしの警告ログ、5xx はエラーログと集約課題 1 件 |
+| PII と機密情報のマスク | `sanitize_text(...)`、`include_exception_text=False`、`message="[redacted]"`、`"/unmatched"` 正規化 | ログ、課題 | `Authorization`、`Bearer`、`api_key`、`password`、メールアドレス、未一致パス、連鎖例外の機密を除去 |
+| ヘルスチェック除外 | `process_request` の `EXCLUDED_PATHS` と `process_resource` で参照するリソースの `skip_logbrew = True` | トレース、メトリクス、ログ | Kubernetes やロードバランサーの死活監視プローブをノイズなしで除外 |
+| 安全な終了時フラッシュ | `process_startup` での PID 単位初期化と `process_shutdown` での `runtime.shutdown()` | ログ、トレース、メトリクス、課題 | ワーカー単位の `LogBrewClient` と Uvicorn 終了時の最終 HTTP バッチ送信完了 |
+
+</section>
+
+<section>
+
+<h2 noAnchor>始める前に</h2>
+
+Python 3.10 以上、`falcon` (4.4.0)、`uvicorn` (0.58.0)、`logbrew-sdk` (0.1.38) を使用します。[LogBrew CLI](/ja/guides/cli) でプロジェクトと `server` 取り込みキーを作成してください。キー種別は [プロジェクトキーの種類](/ja/guides/verify-setup#project-key-kinds) を参照してください。`LOGBREW_SERVER_API_KEY` はシークレットマネージャーまたは所有者のみ読取可能な 0600 ファイルに保存し、ソース管理には含めないでください。
+
+```bash
+install -d -m 700 "$HOME/.logbrew"
+logbrew projects create orders-api \
+  --kind server \
+  --runtime python \
+  --environment production \
+  --ingest-key-file "$HOME/.logbrew/orders-api.server" \
+  --json
+python3 -m pip install "falcon>=4.4.0" "uvicorn>=0.58.0" "logbrew-sdk>=0.1.38"
+export LOGBREW_PROJECT_ID="<project_id>"
+export LOGBREW_SERVER_API_KEY="$(tr -d '\r\n' < "$HOME/.logbrew/orders-api.server")"
+export LOGBREW_ENVIRONMENT="production"
+```
+
+`LogBrewClient.create(...)` で `api_key` を省略すると、SDK は環境変数 `LOGBREW_SERVER_API_KEY` を自動で読み込みます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>Falcon ASGI ミドルウェア、エラーハンドラー、Uvicorn 終了処理を組み込む</h2>
+
+`pyproject.toml`、`app.py`、`observability.py` を保存します。`uvicorn --host 127.0.0.1 --port 8000 --factory --no-access-log 'app:create_app'` で ASGI サーバーを起動すると、生のクエリ文字列がアクセスログに出ず、各ワーカープロセスが `process_startup` で自身の `LogBrewFalconRuntime` を初期化し、`process_shutdown` で待機中テレメトリを送信完了します。
+
+- **ミドルウェアライフサイクル（`process_request`、`process_resource`、`process_response`）:** `process_request` が `EXCLUDED_PATHS` を確認し、受信 W3C `traceparent` を解析してリクエストタスクの `contextvars` で `use_logbrew_trace(trace)` を開始します。Python は `contextvars` を子タスクへコピーするため、`asyncio.create_task(...)` コルーチンは同じ `trace_id` と `span_id` を引き継ぎます。`process_resource` は `getattr(resource, "skip_logbrew", False)` を確認し、除外対象リソースではトレース状態を早期に終了します。`process_response` は送信 `traceparent` ヘッダーを付与し、`GET /api/v1/orders/{order_id}` スパン（`req.uri_template` が `None` の場合は `"/unmatched"`）と `http.server.duration` ヒストグラムを送信し、`finally` ブロックで `use_logbrew_trace` を終了します。
+- **エラーハンドラー（`HTTPStatus`、`HTTPError`、`Exception`）:** `falcon.HTTPStatus` と `falcon.HTTPError` に別々のハンドラーを登録すると、2xx や 3xx の `HTTPStatus` 早期終了を保ったまま、4xx クライアントエラーを課題なしで `warning`（`falcon.http_status` または `falcon.http_error`）に記録し、`req.context.logbrew_warn_logged = True` を設定し、未一致 404 を `"Route not found"` に正規化し、説明文を `sanitize_text(...)` で無害化して送信 `traceparent` ヘッダー付き JSON を返せます。未処理例外と 5xx 応答では `req.context.logbrew_issue_recorded = True` を設定し、`error`（`falcon.server_exception`）を記録し、`create_issue_attributes_from_exception(..., message=sanitize_text(str(exc)) or "[redacted]")` で集約課題を 1 件だけ作成し、`exceptionChain` の各要素を `messageState: "redacted"` とします。
+- **ロガー範囲の限定とマスク:** `LogBrewLoggingHandler` はアプリケーションロガー（`orders.api`）のみに `propagate = False` と `include_exception_text=False` で接続し、ルートロガーや `falcon`、`uvicorn.access`、`uvicorn.error` には接続しません。`TraceContextFilter` で `traceId` と `spanId` を付与し、送信前にメッセージを無害化します。
+- **ヘルスチェックと ASGI ライフスパン終了:** プローブがテレメトリを送らないよう `HealthResource` に `skip_logbrew = True` を設定し、`/healthz` を `EXCLUDED_PATHS` に登録します。`process_startup` で PID 単位の `LogBrewClient` を起動し、`process_shutdown` で `runtime.shutdown()` を実行して `SIGINT` や `SIGTERM` 時にログハンドラーを外し待機中バッチをフラッシュします。
+
+<CodeGroup>
+
+```toml pyproject.toml
+[project]
+name = "orders-api"
+version = "1.4.0"
+requires-python = ">=3.10"
+dependencies = [
+  "falcon>=4.4.0",
+  "uvicorn>=0.58.0",
+  "logbrew-sdk>=0.1.38",
+]
+```
+
+```python app.py
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import falcon
+import falcon.asgi
+from logbrew_sdk import set_logbrew_user
+
+from observability import LogBrewFalconRuntime, attach_logbrew
+
+logger = logging.getLogger("orders.api")
+
+
+async def _load_order_details(order_id: str) -> dict[str, object]:
+    await asyncio.sleep(0)
+    logger.info("order.loaded", extra={"orderId": order_id, "region": "eu-central"})
+    return {"ok": True, "order_id": order_id}
+
+
+async def _audit_order_async(order_id: str) -> None:
+    await asyncio.sleep(0.01)
+    logger.info("order.audited", extra={"orderId": order_id})
+
+
+class HealthResource:
+    skip_logbrew = True
+
+    async def on_get(self, req: falcon.asgi.Request, resp: falcon.asgi.Response) -> None:
+        resp.media = {"status": "ok"}
+
+
+class OrderResource:
+    async def on_get(
+        self,
+        req: falcon.asgi.Request,
+        resp: falcon.asgi.Response,
+        order_id: str,
+    ) -> None:
+        # Bind only an opaque app-owned user ID; never pass an email address or name.
+        set_logbrew_user("acct_opaque_42")
+        if order_id == "bad":
+            raise falcon.HTTPStatus(falcon.HTTP_400, text="Invalid order format")
+        if order_id == "missing":
+            raise falcon.HTTPNotFound(title="Order not found", description="Order not found")
+        if order_id == "boom":
+            raise RuntimeError("Upstream payment gateway timeout")
+        payload = await asyncio.create_task(_load_order_details(order_id))
+        await asyncio.create_task(_audit_order_async(order_id))
+        resp.media = payload
+
+
+def create_app(
+    *,
+    events_endpoint: str = "https://api.logbrew.co/v1/events",
+    api_key: str | None = None,
+) -> falcon.asgi.App:
+    app = falcon.asgi.App()
+    runtime = LogBrewFalconRuntime(
+        service_name="orders-api",
+        service_version="1.4.0",
+        events_endpoint=events_endpoint,
+        api_key=api_key,
+    )
+    attach_logbrew(app, runtime)
+    app.add_route("/healthz", HealthResource())
+    app.add_route("/api/v1/orders/{order_id}", OrderResource())
+    return app
+```
+
+```python observability.py
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import falcon
+import falcon.asgi
+from logbrew_sdk import (
+    HttpTransport,
+    LogBrewClient,
+    LogBrewLoggingHandler,
+    TelemetryContext,
+    create_issue_attributes_from_exception,
+    create_logbrew_trace_context,
+    create_traceparent,
+    get_active_logbrew_trace,
+    span_attributes_from_trace_context,
+    use_logbrew_trace,
+)
+
+FALCON_VERSION = "4.4.0"
+EXCLUDED_PATHS = frozenset({"/healthz"})
+SECRET_PATTERN = re.compile(
+    r"(?i)(authorization|bearer\s+\S+|api[_-]?key|password|passwd|secret|token|sk_live_\S+|postgres://\S+|mysql://\S+)"
+)
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def sanitize_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    line = raw.splitlines()[0].strip()
+    if SECRET_PATTERN.search(line):
+        return "[redacted]"
+    return EMAIL_PATTERN.sub("[redacted-email]", line)[:200]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _status_code(status: Any) -> int:
+    if isinstance(status, int):
+        return status
+    try:
+        return int(str(status).split()[0])
+    except (ValueError, IndexError):
+        return 500
+
+
+def _route_template(req: falcon.asgi.Request) -> str:
+    return req.uri_template or "/unmatched"
+
+
+class TraceContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        trace = get_active_logbrew_trace()
+        if trace is not None:
+            record.traceId = trace.trace_id
+            record.spanId = trace.span_id
+        if isinstance(record.msg, str):
+            record.msg = sanitize_text(record.msg)
+        return True
+
+
+class LogBrewFalconRuntime:
+    def __init__(
+        self,
+        *,
+        service_name: str = "orders-api",
+        service_version: str = "1.4.0",
+        environment: str | None = None,
+        events_endpoint: str = "https://api.logbrew.co/v1/events",
+        api_key: str | None = None,
+        logger_name: str = "orders.api",
+    ) -> None:
+        self.service_name = service_name
+        self.service_version = service_version
+        self.environment = environment or os.environ.get("LOGBREW_ENVIRONMENT", "production")
+        self.events_endpoint = events_endpoint
+        self.api_key = api_key
+        self.logger_name = logger_name
+        self._pid: int | None = None
+        self._client: LogBrewClient | None = None
+        self._handler: LogBrewLoggingHandler | None = None
+        self._filter = TraceContextFilter()
+
+    @property
+    def client(self) -> LogBrewClient:
+        pid = os.getpid()
+        if self._client is None or self._pid != pid:
+            self.start()
+        assert self._client is not None
+        return self._client
+
+    def start(self) -> None:
+        pid = os.getpid()
+        if self._client is not None and self._pid == pid:
+            return
+        context: TelemetryContext = {
+            "schemaVersion": 1,
+            "resource": {
+                "service": {"name": self.service_name, "version": self.service_version},
+                "framework": {"name": "falcon", "version": FALCON_VERSION},
+                "deployment": {
+                    "environment": self.environment,
+                    "release": f"{self.service_name}@{self.service_version}",
+                },
+            },
+        }
+        self._client = LogBrewClient.create(
+            api_key=self.api_key,
+            context=context,
+            transport=HttpTransport(endpoint=self.events_endpoint),
+        )
+        self._handler = LogBrewLoggingHandler(
+            self._client,
+            level=logging.INFO,
+            include_exception_text=False,
+            metadata={"source": "falcon.log", "framework": "falcon"},
+        )
+        self._handler.addFilter(self._filter)
+        app_logger = logging.getLogger(self.logger_name)
+        app_logger.setLevel(logging.INFO)
+        app_logger.propagate = False
+        if self._handler not in app_logger.handlers:
+            app_logger.addHandler(self._handler)
+        self._pid = pid
+
+    def shutdown(self) -> None:
+        app_logger = logging.getLogger(self.logger_name)
+        if self._handler is not None and self._handler in app_logger.handlers:
+            app_logger.removeHandler(self._handler)
+        if self._client is not None:
+            self._client.shutdown()
+        self._handler = None
+        self._client = None
+        self._pid = None
+
+
+def _ensure_trace(req: falcon.asgi.Request) -> Any:
+    trace = getattr(req.context, "logbrew_trace", None)
+    if trace is None:
+        incoming = req.get_header("traceparent")
+        try:
+            trace = create_logbrew_trace_context(incoming)
+        except Exception:
+            trace = create_logbrew_trace_context()
+        req.context.logbrew_trace = trace
+    if getattr(req.context, "logbrew_trace_cm", None) is None:
+        cm = use_logbrew_trace(trace)
+        cm.__enter__()
+        req.context.logbrew_trace_cm = cm
+    return trace
+
+
+def _exit_trace(req: falcon.asgi.Request) -> None:
+    cm = getattr(req.context, "logbrew_trace_cm", None)
+    if cm is not None:
+        cm.__exit__(None, None, None)
+        req.context.logbrew_trace_cm = None
+
+
+def _attach_traceparent(req: falcon.asgi.Request, resp: falcon.asgi.Response) -> None:
+    if getattr(req.context, "logbrew_skip", False):
+        return
+    trace = _ensure_trace(req)
+    resp.set_header(
+        "traceparent",
+        create_traceparent(trace_id=trace.trace_id, span_id=trace.span_id),
+    )
+
+
+class LogBrewFalconMiddleware:
+    def __init__(self, runtime: LogBrewFalconRuntime) -> None:
+        self.runtime = runtime
+
+    async def process_startup(self, scope: dict[str, Any], event: dict[str, Any]) -> None:
+        self.runtime.start()
+
+    async def process_shutdown(self, scope: dict[str, Any], event: dict[str, Any]) -> None:
+        self.runtime.shutdown()
+
+    async def process_request(self, req: falcon.asgi.Request, resp: falcon.asgi.Response) -> None:
+        skip = req.path in EXCLUDED_PATHS
+        req.context.logbrew_skip = skip
+        if skip:
+            return
+        req.context.logbrew_start = time.perf_counter()
+        req.context.logbrew_warn_logged = False
+        req.context.logbrew_issue_recorded = False
+        _ensure_trace(req)
+
+    async def process_resource(
+        self,
+        req: falcon.asgi.Request,
+        resp: falcon.asgi.Response,
+        resource: Any,
+        params: dict[str, Any],
+    ) -> None:
+        if getattr(resource, "skip_logbrew", False):
+            req.context.logbrew_skip = True
+            _exit_trace(req)
+
+    async def process_response(
+        self,
+        req: falcon.asgi.Request,
+        resp: falcon.asgi.Response,
+        resource: Any,
+        req_succeeded: bool,
+    ) -> None:
+        if getattr(req.context, "logbrew_skip", False):
+            _exit_trace(req)
+            return
+        try:
+            trace = _ensure_trace(req)
+            _attach_traceparent(req, resp)
+            method = req.method.upper()
+            route = _route_template(req)
+            status_code = _status_code(resp.status)
+            status_class = f"{status_code // 100}xx"
+            start = float(getattr(req.context, "logbrew_start", time.perf_counter()))
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta: dict[str, Any] = {
+                "source": "falcon.request",
+                "framework": "falcon",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status_code,
+                "statusClass": status_class,
+            }
+            self.runtime.client.span(
+                f"flc_span_{ev_id}",
+                now,
+                span_attributes_from_trace_context(
+                    trace,
+                    name=f"{method} {route}",
+                    status="error" if status_code >= 500 else "ok",
+                    duration_ms=duration_ms,
+                    metadata=meta,
+                ),
+            )
+            self.runtime.client.metric(
+                f"flc_dur_{ev_id}",
+                now,
+                {
+                    "name": "http.server.duration",
+                    "description": "HTTP server request duration for Falcon routes.",
+                    "kind": "histogram",
+                    "value": duration_ms,
+                    "unit": "ms",
+                    "temporality": "delta",
+                    "metadata": {
+                        "httpMethod": method,
+                        "routeTemplate": route,
+                        "statusClass": status_class,
+                    },
+                },
+            )
+            if 400 <= status_code < 500 and not getattr(req.context, "logbrew_warn_logged", False):
+                self.runtime.client.log(
+                    f"flc_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "falcon.request.client_error",
+                        "level": "warning",
+                        "logger": "falcon.request",
+                        "metadata": meta,
+                    },
+                )
+            elif status_code >= 500 and not getattr(req.context, "logbrew_issue_recorded", False):
+                err = RuntimeError(f"HTTP {status_code} on {route}")
+                self.runtime.client.log(
+                    f"flc_err_{ev_id}",
+                    now,
+                    {
+                        "message": "falcon.request.server_error",
+                        "level": "error",
+                        "logger": "falcon.request",
+                        "metadata": {**meta, "errorType": type(err).__name__},
+                    },
+                )
+                self.runtime.client.issue(
+                    f"flc_iss_{ev_id}",
+                    now,
+                    create_issue_attributes_from_exception(
+                        err,
+                        title=f"{type(err).__name__}: {method} {route}",
+                        message=sanitize_text(str(err)) or "[redacted]",
+                        mechanism="falcon.request",
+                        handled=False,
+                        metadata=meta,
+                    ),
+                )
+                req.context.logbrew_issue_recorded = True
+        finally:
+            _exit_trace(req)
+
+
+def attach_logbrew(app: falcon.asgi.App, runtime: LogBrewFalconRuntime) -> None:
+    app.add_middleware(LogBrewFalconMiddleware(runtime))
+
+    async def _logbrew_http_status(
+        req: falcon.asgi.Request,
+        resp: falcon.asgi.Response,
+        exc: falcon.HTTPStatus,
+        params: dict[str, Any],
+    ) -> None:
+        status = _status_code(exc.status)
+        resp.status = exc.status
+        if exc.headers:
+            resp.set_headers(exc.headers)
+        if status < 400:
+            if exc.text is not None:
+                resp.text = exc.text
+            _attach_traceparent(req, resp)
+            return
+        route = _route_template(req)
+        method = req.method.upper()
+        if not getattr(req.context, "logbrew_skip", False):
+            _ensure_trace(req)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "falcon.error_handler",
+                "framework": "falcon",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status,
+                "errorType": type(exc).__name__,
+            }
+            if 400 <= status < 500:
+                req.context.logbrew_warn_logged = True
+                safe_reason = (
+                    "Route not found"
+                    if route == "/unmatched"
+                    else (sanitize_text(exc.text) or "Client error")
+                )
+                runtime.client.log(
+                    f"flc_status_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "falcon.http_status",
+                        "level": "warning",
+                        "logger": "falcon.error_handler",
+                        "metadata": {**meta, "reason": safe_reason},
+                    },
+                )
+                resp.media = {"detail": safe_reason}
+                _attach_traceparent(req, resp)
+                return
+            req.context.logbrew_issue_recorded = True
+            runtime.client.log(
+                f"flc_exc_log_{ev_id}",
+                now,
+                {
+                    "message": "falcon.server_exception",
+                    "level": "error",
+                    "logger": "falcon.error_handler",
+                    "metadata": meta,
+                },
+            )
+            runtime.client.issue(
+                f"flc_exc_iss_{ev_id}",
+                now,
+                create_issue_attributes_from_exception(
+                    exc,
+                    title=f"{type(exc).__name__}: {method} {route}",
+                    message=sanitize_text(exc.text) or "[redacted]",
+                    mechanism="falcon.error_handler",
+                    handled=True,
+                    metadata=meta,
+                ),
+            )
+        resp.media = {"detail": "Route not found" if route == "/unmatched" else "Internal Server Error"}
+        _attach_traceparent(req, resp)
+
+    async def _logbrew_http_error(
+        req: falcon.asgi.Request,
+        resp: falcon.asgi.Response,
+        exc: falcon.HTTPError,
+        params: dict[str, Any],
+    ) -> None:
+        status = _status_code(exc.status)
+        route = _route_template(req)
+        method = req.method.upper()
+        resp.status = exc.status
+        if exc.headers:
+            resp.set_headers(exc.headers)
+        if not getattr(req.context, "logbrew_skip", False):
+            _ensure_trace(req)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "falcon.error_handler",
+                "framework": "falcon",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": status,
+                "errorType": type(exc).__name__,
+            }
+            if 400 <= status < 500:
+                req.context.logbrew_warn_logged = True
+                safe_reason = (
+                    "Route not found"
+                    if route == "/unmatched"
+                    else (sanitize_text(exc.description or exc.title) or "Client error")
+                )
+                runtime.client.log(
+                    f"flc_http_warn_{ev_id}",
+                    now,
+                    {
+                        "message": "falcon.http_error",
+                        "level": "warning",
+                        "logger": "falcon.error_handler",
+                        "metadata": {**meta, "reason": safe_reason},
+                    },
+                )
+                resp.media = {"detail": safe_reason}
+                _attach_traceparent(req, resp)
+                return
+            req.context.logbrew_issue_recorded = True
+            runtime.client.log(
+                f"flc_exc_log_{ev_id}",
+                now,
+                {
+                    "message": "falcon.server_exception",
+                    "level": "error",
+                    "logger": "falcon.error_handler",
+                    "metadata": meta,
+                },
+            )
+            runtime.client.issue(
+                f"flc_exc_iss_{ev_id}",
+                now,
+                create_issue_attributes_from_exception(
+                    exc,
+                    title=f"{type(exc).__name__}: {method} {route}",
+                    message=sanitize_text(exc.description or exc.title) or "[redacted]",
+                    mechanism="falcon.error_handler",
+                    handled=True,
+                    metadata=meta,
+                ),
+            )
+        resp.media = {"detail": "Route not found" if route == "/unmatched" else "Internal Server Error"}
+        _attach_traceparent(req, resp)
+
+    async def _logbrew_server_exception(
+        req: falcon.asgi.Request,
+        resp: falcon.asgi.Response,
+        exc: Exception,
+        params: dict[str, Any],
+    ) -> None:
+        route = _route_template(req)
+        method = req.method.upper()
+        if not getattr(req.context, "logbrew_skip", False):
+            _ensure_trace(req)
+            now, ev_id = _utc_now(), uuid.uuid4().hex
+            meta = {
+                "source": "falcon.error_handler",
+                "framework": "falcon",
+                "httpMethod": method,
+                "routeTemplate": route,
+                "statusCode": 500,
+                "errorType": type(exc).__name__,
+            }
+            req.context.logbrew_issue_recorded = True
+            runtime.client.log(
+                f"flc_exc_log_{ev_id}",
+                now,
+                {
+                    "message": "falcon.server_exception",
+                    "level": "error",
+                    "logger": "falcon.error_handler",
+                    "metadata": meta,
+                },
+            )
+            runtime.client.issue(
+                f"flc_exc_iss_{ev_id}",
+                now,
+                create_issue_attributes_from_exception(
+                    exc,
+                    title=f"{type(exc).__name__}: {method} {route}",
+                    message=sanitize_text(str(exc)) or "[redacted]",
+                    mechanism="falcon.error_handler",
+                    handled=False,
+                    metadata=meta,
+                ),
+            )
+        resp.status = falcon.HTTP_500
+        resp.media = {"detail": "Internal Server Error"}
+        _attach_traceparent(req, resp)
+
+    app.add_error_handler(falcon.HTTPStatus, _logbrew_http_status)
+    app.add_error_handler(falcon.HTTPError, _logbrew_http_error)
+    app.add_error_handler(Exception, _logbrew_server_exception)
+```
+
+</CodeGroup>
+
+</section>
+
+<section>
+
+<h2 noAnchor>オフラインおよび CLI / MCP で送信とマスクを検証する</h2>
+
+`attach_logbrew` と `LogBrewFalconRuntime` は、`pytest`、`lifespan="on"` で空きポートの `127.0.0.1` にバインドした `uvicorn.Server`、`httpx.AsyncClient`、ローカルの `http.server.ThreadingHTTPServer` コレクターを使ってオフラインで検証でき、外部へテレメトリは送信されません。`/healthz`、`skip_logbrew = True` を持つ除外プローブリソース、受信 W3C `traceparent` と `Authorization: Bearer ...` ヘッダーを付けた `/api/v1/orders/ord_42?token=qs_secret_777`、ダミーの Bearer トークンとメールを含む 400 `falcon.HTTPStatus`、ダミーのメールを含む 404 `falcon.HTTPNotFound`、メールとクエリ `api_key` を含む未一致 404 パス、ダミーの認証情報を含む連鎖 500 例外へリクエストを送ります。さらに異なる `traceparent` ヘッダーを持つ 2 件の同時リクエストを `asyncio.gather` で実行し、`asyncio.create_task` コルーチン間の `contextvars` 分離を確認します。`server.should_exit = True` を設定して Uvicorn に ASGI `process_shutdown` を実行させ、`runtime.shutdown()` で最終バッチをフラッシュさせます。ローカル受信側に `GET /api/v1/orders/{order_id}` スパンと `http.server.duration` メトリクス、スパンおよび子タスクログの元 `traceId`、400 と 2 件の 404 に対する課題なしの警告ログ（`falcon.http_status` と `falcon.http_error`、未一致パスは `"/unmatched"` と `"Route not found"` に正規化）、`exceptionChain` 全体で `messageState: "redacted"` となった集約 5xx 課題 1 件、`/healthz` や除外リソースに対するイベント 0 件、ダミー機密情報 0 件が届いたことを検証してください。サーバー側のマスク規則は [安全なキャプチャ](/ja/guides/safe-capture) を参照してください。
+
+`LOGBREW_SERVER_API_KEY` を設定して Uvicorn で Falcon を起動したあと（`uvicorn --host 127.0.0.1 --port 8000 --factory --no-access-log 'app:create_app'`）、[LogBrew CLI](/ja/guides/cli) で設定を確認しテレメトリを照会します:
+
+```bash
+logbrew doctor --project "$LOGBREW_PROJECT_ID" --json
+logbrew read traces --service orders-api --since 15m --json
+logbrew read logs --service orders-api --search "order.loaded" --since 15m --json
+logbrew read metrics --name http.server.duration --since 15m --json
+logbrew read issues --service orders-api --since 15m --json
+```
+
+[MCP で AI エージェントを接続](/ja/guides/mcp) の手順で任意のコーディングエージェントを `https://logbrew.co/mcp` のホスト型 LogBrew MCP サーバーに接続すると、`http.server.duration` の急増、`falcon.http_status` や `falcon.http_error` の警告、子タスクログ、集約 5xx 課題をリクエストの `traceId` と関連付けて調査できます。
+
+</section>
+
+<section>
+
+<h2 noAnchor>トラブルシューティング</h2>
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| `/api/v1/orders/ord_42` のような高カーディナリティなスパン名・メトリクス名が出る | テレメトリが `req.uri_template` ではなく `req.path` を参照している。 | `process_response` で `req.uri_template` を読み、`None` のときは `"/unmatched"` にフォールバックする。 |
+| 4xx や 5xx 応答で送信 `traceparent` ヘッダーが消える | エラーハンドラーが `_attach_traceparent(req, resp)` を呼ばずに応答を書いている。 | `process_response` および `HTTPStatus`、`HTTPError`、`Exception` の各エラーハンドラーで `_attach_traceparent(req, resp)` を呼ぶ。 |
+| 未処理 500 エラー 1 件ごとに課題が 2 件作成される | `_logbrew_server_exception` と `process_response` の両方が同じリクエストで `client.issue(...)` を呼んでいる。 | エラーハンドラーで `req.context.logbrew_issue_recorded = True` を設定し、`process_response` 側で確認する。 |
+| クエリトークン、ヘッダー、例外内の機密情報がログや課題に現れる | `LogBrewLoggingHandler` をルートロガー、`falcon`、`uvicorn.access` に接続したか、生の例外文字列を送信している。 | Uvicorn を `--no-access-log` で起動し、`LogBrewLoggingHandler` は `propagate = False` と `include_exception_text=False` でアプリロガーのみに接続し、`sanitize_text(...)` で無害化する。 |
+| 子タスクで `traceId` が失われる、またはリクエスト間でトレースが混ざる | `asyncio.create_task` の後に `use_logbrew_trace(trace)` を開始したか、`process_response` で終了していない。 | ハンドラー実行前の `process_request` でトレースコンテキストを開始し、`process_response` の `finally` で必ず `_exit_trace(req)` を呼ぶ。 |
+| 死活監視プローブがトレースを埋め尽くす、または SIGTERM で末尾スパンが消える | `/healthz` が計装されているか、ASGI ライフスパン終了を実行せずに Uvicorn が停止している。 | `/healthz` を `EXCLUDED_PATHS` に登録し、プローブリソースに `skip_logbrew = True` を設定し、`LogBrewFalconMiddleware` の `process_shutdown` で `runtime.shutdown()` を呼ぶ。 |
+
+関連ガイド: [Quart](/ja/guides/quart)、[Tornado](/ja/guides/tornado)、[Litestar](/ja/guides/litestar)、[Sanic](/ja/guides/sanic)、[Flask](/ja/guides/flask)、[FastAPI](/ja/guides/fastapi)、[Django](/ja/guides/django)、[Dramatiq](/ja/guides/dramatiq)、[Arq](/ja/guides/arq)、[RQ](/ja/guides/rq)、[Uvicorn](/ja/guides/uvicorn)、[Gunicorn](/ja/guides/gunicorn)、[Python ロギング](/ja/guides/python-logging)、[Pytest](/ja/guides/pytest)、[SQLAlchemy](/ja/guides/sqlalchemy)、[安全なキャプチャ](/ja/guides/safe-capture)、[セットアップを検証](/ja/guides/verify-setup)、[CLI の使い方](/ja/guides/cli)、[MCP で AI エージェントを接続](/ja/guides/mcp)。
+
+</section>
