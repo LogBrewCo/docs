@@ -229,6 +229,92 @@ class PreviousVersionTest(unittest.TestCase):
         self.assertIsNone(indexnow.last_accepted_sha({}.get, "o/r", ["c1", "c0"]))
 
 
+class SyncDeploymentTest(unittest.TestCase):
+    def run_sync(self, diff, sitemap_urls, live_probe, previous="prev"):
+        sitemap_xml = "".join(f"<loc>{url}</loc>" for url in sitemap_urls)
+        answers = {
+            f"{SITE}/{KEY}.txt": (200, f"{KEY}\n"),
+            f"{SITE}/sitemap.xml": (200, sitemap_xml),
+        }
+        posted = []
+        accepted = []
+        messages = []
+
+        def fetch(url):
+            return answers.get(url, (404, ""))
+
+        def select_urls(prev, curr, live_urls, key):
+            return indexnow.changed_pages(diff, set(live_urls)), f"pages changed since {prev}"
+
+        def post(endpoint, body):
+            posted.append((endpoint, json.loads(body)["urlList"]))
+            return 202, "", ""
+
+        code = indexnow.sync_deployment(
+            previous,
+            "curr",
+            KEY,
+            expected=indexnow.expected_pages_from_diff(diff),
+            fetch=fetch,
+            probe=lambda url: url in live_probe,
+            select_urls=select_urls,
+            post=post,
+            sleep=lambda _seconds: None,
+            mark_accepted=accepted.append,
+            emit=lambda text, warning: messages.append((text, warning)),
+        )
+        return code, posted, accepted, messages
+
+    def test_lagging_sitemap_url_not_live_is_not_marked_accepted(self):
+        diff = "A\tguides/new-guide.mdx"
+        code, posted, accepted, messages = self.run_sync(
+            diff,
+            [f"{SITE}/quickstart"],
+            live_probe=set(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(posted, [])
+        self.assertEqual(accepted, [])
+        self.assertTrue(any(warning and "pending:" in text for text, warning in messages))
+
+    def test_partial_live_batch_submits_live_urls_without_marking_commit_accepted(self):
+        diff = "M\tquickstart.mdx\nA\tguides/new-guide.mdx"
+        code, posted, accepted, _ = self.run_sync(
+            diff,
+            [f"{SITE}/quickstart"],
+            live_probe=set(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(posted), len(indexnow.ENDPOINTS))
+        for _, url_list in posted:
+            self.assertEqual(url_list, [f"{SITE}/quickstart"])
+        self.assertEqual(accepted, [])
+
+    def test_lagging_sitemap_url_verified_live_is_submitted_and_marked_accepted(self):
+        diff = "A\tguides/new-guide.mdx"
+        new_url = f"{SITE}/guides/new-guide"
+        code, posted, accepted, _ = self.run_sync(
+            diff,
+            [f"{SITE}/quickstart"],
+            live_probe={new_url},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(posted), len(indexnow.ENDPOINTS))
+        for _, url_list in posted:
+            self.assertEqual(url_list, [new_url])
+        self.assertEqual(accepted, [f"{len(indexnow.ENDPOINTS)} endpoints accepted 1 URLs"])
+
+    def test_non_page_change_marks_accepted_with_no_submission(self):
+        code, posted, accepted, _ = self.run_sync(
+            "M\tstyle.css",
+            [f"{SITE}/quickstart"],
+            live_probe=set(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(posted, [])
+        self.assertEqual(accepted, ["No page changed"])
+
+
 class WorkflowTest(unittest.TestCase):
     def test_ping_runs_only_after_a_live_main_version(self):
         workflow = (indexnow.ROOT / ".github/workflows/indexnow.yml").read_text(encoding="utf-8")
