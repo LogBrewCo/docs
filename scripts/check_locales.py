@@ -3,17 +3,20 @@
 
 A translated page lives at <locale>/<page>.mdx and translates <page>.mdx.
 The check fails when a locale misses or adds a page, or when a page changes
-code blocks, inline code, links, anchors, components, frontmatter keys, or
-navigation, or when it names the old `otlphttp` Collector exporter outside the
-note for Collectors before 0.144.0. It also checks for titles over 60 characters,
-paragraphs that run into tables, and product terms that drifted from the
-approved term in <locale>/reference/terminology.mdx. Run it with no arguments
-for every locale, or name locales.
+code blocks, inline code, links, anchors, components, frontmatter keys,
+Markdown tables, h2/h3 headings, or navigation, or when it names the old
+`otlphttp` Collector exporter outside the note for Collectors before 0.144.0.
+It also checks for titles over 60 characters, Markdown backticks in frontmatter
+descriptions, paragraphs that run into tables, malformed table rows, bare URLs
+glued to non-ASCII text, and product terms that drifted from the approved term
+in <locale>/reference/terminology.mdx. Run it with no arguments for every
+locale, or name locales.
 """
 
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import TypedDict
@@ -26,6 +29,40 @@ INLINE = re.compile(r"`[^`\n]+(?:\n[^`\n]+)*`")
 LINK = re.compile(r"\]\(([^)\s]+)\)|href=\"([^\"]+)\"")
 COMPONENT = re.compile(r"<([A-Z][A-Za-z]*)[\s>/]")
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+TABLE_SEP = re.compile(r"^\|[\s:|-]+\|?$")
+H2_RE = re.compile(r"<h2\b|^##(?!#)\s", re.M)
+H3_RE = re.compile(r"<h3\b|^###(?!#)\s", re.M)
+MD_LINK_OR_HREF = re.compile(r"\[[^\]]*\]\([^)]+\)|href=\"[^\"]+\"|<https?://[^>]+>")
+BARE_URL_NONASCII = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'*+,;=%-]+([^\x00-\x7f])")
+# Simplified Chinese pages that carry extra Chinese FAQ/checklist headings so
+# language detectors recognize the locale alongside English code and identifiers.
+ZH_HANS_EXTRA_HEADING_PAGES = frozenset({
+    "concepts/distributed-tracing",
+    "concepts/structured-logging",
+    "guides/android",
+    "guides/express-logging",
+    "guides/flask",
+    "guides/github-action",
+    "guides/laravel",
+    "guides/mcp",
+    "guides/mcp-clients",
+    "guides/n8n",
+    "guides/nextjs",
+    "guides/node-logging",
+    "guides/openrouter",
+    "guides/opentelemetry",
+    "guides/python-logging",
+    "guides/rails",
+    "guides/react-native",
+    "guides/sdk-ingestion",
+    "guides/send-python-logs",
+    "guides/source-maps",
+    "guides/strands-agents",
+    "guides/supabase",
+    "guides/vercel",
+    "guides/vscode",
+    "reference/trace-and-span-investigations",
+})
 EXPORTER_RENAME = ("otlphttp", "otlp_http", "0.144.0")
 EXPORTER_RENAME_RE = re.compile(r"(?<!otelcol\.exporter\.)\botlphttp\b")
 # The site serves "<title> - LogBrew". Search tools flag a served title over 70
@@ -65,7 +102,46 @@ class ParsedPage(TypedDict):
     links: list[str]
     components: Counter[str]
     paragraphs: list[str]
+    prose: str
+    tables: list[list[int]]
+    malformed_tables: list[str]
+    headings: tuple[int, int]
     text: str
+
+
+def table_row_columns(line: str) -> int:
+    masked = INLINE.sub(lambda match: match.group(0).replace("|", "_"), line)
+    stripped = masked.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return len(re.split(r"(?<!\\)\|", stripped))
+
+
+def extract_tables(prose: str) -> tuple[list[list[int]], list[str]]:
+    tables: list[list[int]] = []
+    malformed: list[str] = []
+    lines = prose.splitlines()
+    index = 0
+    while index < len(lines):
+        if lines[index].lstrip().startswith("|"):
+            block: list[str] = []
+            while index < len(lines) and lines[index].lstrip().startswith("|"):
+                block.append(lines[index].strip())
+                index += 1
+            if len(block) >= 2 and TABLE_SEP.match(block[1]) and "-" in block[1]:
+                cols: list[int] = []
+                for row in block:
+                    if not row.endswith("|"):
+                        malformed.append(f"table row missing trailing `|`: {row[:80]}")
+                    cols.append(table_row_columns(row))
+                if len(set(cols)) > 1:
+                    malformed.append(f"table row column count mismatch {cols}: {block[0][:80]}")
+                tables.append(cols)
+        else:
+            index += 1
+    return tables, malformed
 
 
 def pages(nav: object) -> list[tuple[str, str | int]]:
@@ -100,6 +176,7 @@ def parse(path: Path) -> ParsedPage:
     fences = [m.group(0) for m in FENCE.finditer(body)]
     prose = FENCE.sub("", body)
     links = [a or b for a, b in LINK.findall(prose)]
+    tables, malformed_tables = extract_tables(prose)
     return {
         "meta": meta,
         "fences": fences,
@@ -107,6 +184,10 @@ def parse(path: Path) -> ParsedPage:
         "links": links,
         "components": Counter(COMPONENT.findall(INLINE.sub("", prose))),
         "paragraphs": re.split(r"\n[ \t]*\n", prose),
+        "prose": prose,
+        "tables": tables,
+        "malformed_tables": malformed_tables,
+        "headings": (len(H2_RE.findall(prose)), len(H3_RE.findall(prose))),
         "text": text,
     }
 
@@ -119,6 +200,9 @@ def localize(link: str, locale: str) -> str:
 
 def check_content(where: str, page: ParsedPage, errors: list[str]) -> None:
     old, new, since = EXPORTER_RENAME
+    if "`" in page["meta"].get("description", ""):
+        errors.append(f"{where}: remove Markdown backticks from frontmatter description")
+    errors.extend(f"{where}: {issue}" for issue in page["malformed_tables"])
     if any(EXPORTER_RENAME_RE.search(fence) for fence in page["fences"]):
         errors.append(f"{where}: a code block uses `{old}`; use `{new}`")
     for paragraph in page["paragraphs"]:
@@ -126,6 +210,12 @@ def check_content(where: str, page: ParsedPage, errors: list[str]) -> None:
             errors.append(f"{where}: add a blank line after the table so the next paragraph is not a row")
         if EXPORTER_RENAME_RE.search(paragraph) and not (new in paragraph and since in paragraph):
             errors.append(f"{where}: `{old}` outside the note for Collectors before {since}; use `{new}`")
+    plain_prose = MD_LINK_OR_HREF.sub("", INLINE.sub("", page["prose"]))
+    errors.extend(
+        f"{where}: wrap bare URL in backticks so it does not join non-ASCII text: {match.group(0)}"
+        for match in BARE_URL_NONASCII.finditer(plain_prose)
+        if unicodedata.category(match.group(1)).startswith(("L", "M", "N"))
+    )
 
 
 def check_terms(where: str, locale: str, page: ParsedPage, errors: list[str]) -> None:
@@ -154,6 +244,30 @@ def check_page(page: str, locale: str, errors: list[str]) -> None:
     errors.extend(f"{where}: unexpected link {link} (x{count})" for link, count in (Counter(tr["links"]) - want).items())
     if en["components"] != tr["components"]:
         errors.append(f"{where}: components differ from English")
+    if len(en["tables"]) != len(tr["tables"]):
+        errors.append(f"{where}: table count differs from English ({len(tr['tables'])} vs {len(en['tables'])})")
+    else:
+        for table_index, (en_table, tr_table) in enumerate(zip(en["tables"], tr["tables"], strict=True), 1):
+            if len(en_table) != len(tr_table):
+                errors.append(
+                    f"{where}: table {table_index} row count differs from English "
+                    f"({len(tr_table) - 2} vs {len(en_table) - 2} data rows)"
+                )
+            elif en_table != tr_table:
+                errors.append(
+                    f"{where}: table {table_index} column counts differ from English ({tr_table} vs {en_table})"
+                )
+    en_h2, en_h3 = en["headings"]
+    tr_h2, tr_h3 = tr["headings"]
+    if locale == "zh-Hans" and page in ZH_HANS_EXTRA_HEADING_PAGES:
+        if tr_h2 < en_h2 or tr_h3 < en_h3:
+            errors.append(
+                f"{where}: heading count below English (h2={tr_h2} vs {en_h2}, h3={tr_h3} vs {en_h3})"
+            )
+    elif (tr_h2, tr_h3) != (en_h2, en_h3):
+        errors.append(
+            f"{where}: heading count differs from English (h2={tr_h2} vs {en_h2}, h3={tr_h3} vs {en_h3})"
+        )
     for link in set(tr["links"]):
         path, _, anchor = link.partition("#")
         if not anchor or not (path == "" or path.startswith(f"/{locale}/")):
