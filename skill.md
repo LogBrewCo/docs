@@ -45,6 +45,9 @@ Do not use this skill for generic logging libraries that do not send to LogBrew.
 | Change priority or assignee | `logbrew issues priority low <issue_id>`, `logbrew issues assign me <issue_id>` |
 | Live stream (JSON only) | `logbrew watch logs --json` |
 | Usage and quota | `logbrew usage --json` |
+| Upgrade plan (checkout link) | `logbrew billing upgrade pro --json` (or `business`) |
+| Local dev receiver on 127.0.0.1:4318 | `logbrew local --json` |
+| Configure MCP clients | `logbrew mcp install --dry-run --json` (add `--yes` to write) |
 | Setup for an app (agent form) | `npx logbrew-cli@latest setup --yes --json` |
 
 Filters: `--project`, `--release`, `--environment`, `--service`, `--since` (for example `24h`, or RFC 3339), `--until` (exclusive, later than `--since`), `--severity info|warning|error|critical`, `--status`, `--priority`, `--assignee me|none|my_teams|<user_id>|team:<id>`.
