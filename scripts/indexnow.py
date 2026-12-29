@@ -235,6 +235,23 @@ def get(url: str) -> tuple[int, str]:
     return status, ""
 
 
+def url_is_live(url: str) -> bool:
+    """Return True when a page returns HTTP 200 to HEAD (or GET if HEAD returns 405)."""
+    headers = {"User-Agent": "logbrew-docs-indexnow"}
+    try:
+        status, _, _ = _https_request("HEAD", url, headers=headers, max_read=0)
+        if status == 405:
+            status, _, _ = _https_request("GET", url, headers=headers, max_read=0)
+    except (OSError, http.client.HTTPException):
+        return False
+    return status == 200
+
+
+def verify_live_urls(urls: set[str], probe: Callable[[str], bool]) -> set[str]:
+    """Return the subset of URLs that answer HTTP 200 to a direct live check."""
+    return {url for url in sorted(urls) if probe(url)}
+
+
 STATUS_CONTEXT = "IndexNow"
 HISTORY = 50
 
@@ -341,6 +358,53 @@ def report(text: str, warning: bool = False) -> None:
             handle.write(f"IndexNow: {text}\n")
 
 
+def sync_deployment(
+    previous: str | None,
+    current: str,
+    key: str,
+    *,
+    expected: set[str],
+    fetch: Callable[[str], tuple[int, str]],
+    probe: Callable[[str], bool],
+    select_urls: Callable[[str | None, str, Sequence[str], str], tuple[list[str], str]],
+    post: Callable[[str, bytes], SubmitReply],
+    sleep: Callable[[int], object],
+    mark_accepted: Callable[[str], None],
+    emit: Callable[[str, bool], None] = report,
+) -> int:
+    """Verify changed pages are live, submit them to IndexNow, and mark accepted only when complete."""
+    sitemap, _, key_url = wait_until_live(fetch, sleep, expected, key)
+    if not sitemap or not key_url:
+        emit(f"skipped: https://{HOST}/{key}.txt or the sitemap is not live", True)
+        return 0
+
+    missing = expected - set(sitemap)
+    verified = verify_live_urls(missing, probe) if missing else set()
+    live_urls = list(dict.fromkeys([*sitemap, *sorted(verified)]))
+    pending = missing - verified
+    if pending:
+        emit(f"pending: {len(pending)} changed page(s) are not live yet; leaving commit unaccepted", True)
+
+    urls, scope = select_urls(previous, current, live_urls, key)
+    if not urls:
+        if pending:
+            return 0
+        emit(f"nothing to send: no page changed ({scope})", False)
+        mark_accepted("No page changed")
+        return 0
+
+    results = submit_everywhere(build_requests(urls, key, key_url), post, sleep)
+    for endpoint, (accepted, status, attempts, detail) in results.items():
+        host = endpoint.split("/")[2]
+        if accepted:
+            emit(f"{host}: HTTP {status} accepted {len(urls)} URLs, {scope}", False)
+        else:
+            emit(f"{host}: HTTP {status} after {attempts} tries for {len(urls)} URLs: {detail}", True)
+    if not pending and all(accepted for accepted, *_ in results.values()):
+        mark_accepted(f"{len(ENDPOINTS)} endpoints accepted {len(urls)} URLs")
+    return 0
+
+
 def main() -> int:
     repository = os.environ["GITHUB_REPOSITORY"]
     token = os.environ["GITHUB_TOKEN"]
@@ -368,28 +432,18 @@ def main() -> int:
 
     shas = git("rev-list", "--first-parent", f"--max-count={HISTORY}", current)[1].split()
     previous = last_accepted_sha(fetch_json, repository, shas)
-    sitemap, live, key_url = wait_until_live(get, time.sleep, expected_pages(previous, current), key)
-    if not sitemap or not key_url:
-        report(f"skipped: https://{HOST}/{key}.txt or the sitemap is not live", warning=True)
-        return 0
-    if not live:
-        print("Some changed pages are not in the sitemap yet; sending the ones that are.")
-    urls, scope = select(previous, current, sitemap, key)
-    if not urls:
-        report(f"nothing to send: no page changed ({scope})")
-        mark_accepted("No page changed")
-        return 0
-    results = submit_everywhere(build_requests(urls, key, key_url), post_indexnow, time.sleep)
-    for endpoint, (accepted, status, attempts, detail) in results.items():
-        host = endpoint.split("/")[2]
-        if accepted:
-            report(f"{host}: HTTP {status} accepted {len(urls)} URLs, {scope}")
-        else:
-            report(f"{host}: HTTP {status} after {attempts} tries for {len(urls)} URLs: {detail}",
-                   warning=True)
-    if all(accepted for accepted, *_ in results.values()):
-        mark_accepted(f"{len(ENDPOINTS)} endpoints accepted {len(urls)} URLs")
-    return 0
+    return sync_deployment(
+        previous,
+        current,
+        key,
+        expected=expected_pages(previous, current),
+        fetch=get,
+        probe=url_is_live,
+        select_urls=select,
+        post=post_indexnow,
+        sleep=time.sleep,
+        mark_accepted=mark_accepted,
+    )
 
 
 if __name__ == "__main__":
