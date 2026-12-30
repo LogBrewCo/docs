@@ -34,6 +34,7 @@ Every feature is included on every plan. See [LogBrew pricing](https://logbrew.c
 Install the native CLI, then ask it for the built-in examples.
 
 ```bash
+brew tap LogBrewCo/tap
 brew trust --formula LogBrewCo/tap/logbrew
 brew install LogBrewCo/tap/logbrew
 logbrew examples
