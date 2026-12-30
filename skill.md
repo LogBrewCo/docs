@@ -9,7 +9,7 @@ metadata:
 
 LogBrew is an observability service. Applications send signals (logs, issues/errors, trace spans, product actions, metrics) through a project-scoped ingest key. Users and agents read them back with an account login through the `logbrew` CLI, the REST API at `https://api.logbrew.co`, or the hosted MCP server at `https://logbrew.co/mcp`. Primary docs: https://docs.logbrew.co. Full page index: https://docs.logbrew.co/llms.txt.
 
-Two credential types. Never mix them:
+Three credential types. Never mix them:
 
 | Credential | Used for | Never use for |
 | --- | --- | --- |
