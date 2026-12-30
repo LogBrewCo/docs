@@ -148,3 +148,45 @@ test("grades live agent outputs deterministically against the eval contract", ()
   expect(messages).toContain("agent response omitted required verification command: logbrew read logs");
   expect(messages).toContain("agent response included forbidden string: LOGBREW_DSN");
 });
+
+test("rejects global page-setup forbidden strings and forbidden_code in fenced blocks only", () => {
+  const docsJson = JSON.stringify({
+    navigation: {
+      languages: [{ language: "en", tabs: [{ groups: [{ pages: ["guides/sample"] }] }] }],
+    },
+  });
+  const samplePage = [
+    "Prose note mentioning `mcp.logbrew.co` is allowed outside fenced code.",
+    "Stale host ingest.logbrew.co and date 2026-08-10 are globally banned.",
+    "```bash",
+    "curl https://mcp.logbrew.co/mcp",
+    "```",
+  ].join("\n");
+  const evalYaml = [
+    "id: sample-global-bans",
+    "name: Sample global bans",
+    "kind: page-setup",
+    "pages:",
+    "  - guides/sample.mdx",
+    "cases:",
+    "  - id: c1",
+    "    prompt: Connect MCP",
+    "    checks:",
+    "      forbidden_code:",
+    '        - "mcp.logbrew.co"',
+  ].join("\n");
+
+  withSyntheticRepo(
+    {
+      "docs.json": docsJson,
+      "guides/sample.mdx": samplePage,
+      "evals/sample-global-bans.eval.yaml": evalYaml,
+    },
+    (root) => {
+      const messages = auditDocsEvals(root).findings.map(({ message }) => message);
+      expect(messages).toContain('forbidden string "ingest.logbrew.co" found in guides/sample.mdx');
+      expect(messages).toContain('forbidden string "2026-08-10" found in guides/sample.mdx');
+      expect(messages).toContain('forbidden code string "mcp.logbrew.co" found in guides/sample.mdx');
+    },
+  );
+});
