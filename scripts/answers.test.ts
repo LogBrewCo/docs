@@ -40,7 +40,7 @@ test("a specific runtime or package manager selects its own complete command and
   for (const [question, path, command] of [
     ["How do I set up Node.js?", "/quickstart", "npx logbrew-cli@latest setup"],
     ["Install the command line with Homebrew", "/guides/cli",
-      "brew trust --formula LogBrewCo/tap/logbrew\nbrew install LogBrewCo/tap/logbrew"],
+      "brew tap LogBrewCo/tap\nbrew trust --formula LogBrewCo/tap/logbrew\nbrew install LogBrewCo/tap/logbrew"],
     ["How do I install the Rust SDK?", "/guides/sdk-ingestion", "cargo add logbrew"],
     ["How do I install the Python SDK?", "/guides/sdk-ingestion", "python3 -m pip install logbrew-sdk"],
     ["How do I connect Claude Code?", "/guides/mcp", "claude mcp add --transport http logbrew https://logbrew.co/mcp"],

@@ -202,7 +202,7 @@ export function extractPage(route: string, mdx: string, copy: Language): Page {
     for (const match of section.matchAll(/```(?:bash|sh|shell) *([^\n]*)\n([^]*?)\n\s*```/gu)) {
       const command = match[2]?.trim();
       if (!command || command.length > 140 || /[<$\\]|&&/u.test(command)) continue;
-      if (!/^(?:npx logbrew-cli@latest setup$|brew trust |npm install |cargo install |docker run --rm logbrew\/cli --version$|(?:python3 -m )?pip install |(?:claude|codex) mcp add |logbrew (?:login|status|mcp install)\b)/u.test(command)) continue;
+      if (!/^(?:npx logbrew-cli@latest setup$|brew tap |brew trust |npm install |cargo install |docker run --rm logbrew\/cli --version$|(?:python3 -m )?pip install |(?:claude|codex) mcp add |logbrew (?:login|status|mcp install)\b)/u.test(command)) continue;
       const topic = [heading, match[1] ?? ""];
       if (command.startsWith("docker run") && slug === "cli") topic[0] = "Docker";
       if (slug === "cli" && command === "npm install -g logbrew-cli@latest") {
