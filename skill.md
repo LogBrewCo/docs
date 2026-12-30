@@ -88,7 +88,7 @@ Issue statuses: `unresolved`, `resolved`, `archived`. `ignored` is an older alia
 - `doctor` exit code `0` does not mean the project is `ready`. Read `status` and `checks`.
 - A `ready` project can still have no logs. A failed read is not an empty result.
 - `--until` is exclusive. A timestamp rule mismatch can hide events.
-- List filters (`--release`, `--environment`, `--since`) do not apply to issue, trace, or doctor reads. Those can return data outside the window.
+- Time filters (`--since`, `--until`) do not apply to `issue`, `trace`, or `doctor` reads, which can return data outside the window. Single `trace` reads accept `--project`, `--release`, and `--environment`; single `issue` reads do not accept list filters, and `doctor` accepts `--project` only.
 - `resolved` is a team decision, not a proof of fix. A new occurrence after resolution shows as `regressed`; the status stays `resolved` until someone reopens it.
 - Pattern filters (`messages`, `releases`) silently drop matching events before storage. Dropped events do not count toward usage.
 - `logbrew watch` requires `--json`, supports only `--severity`, and has no project filter.
