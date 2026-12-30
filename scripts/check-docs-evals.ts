@@ -27,6 +27,7 @@ export type EvalChecks = {
   readonly links: readonly string[];
   readonly key_kinds: readonly string[];
   readonly forbidden: readonly string[];
+  readonly forbidden_code: readonly string[];
   readonly table_row?: TableRowCheck;
 };
 
@@ -69,6 +70,8 @@ type ParsedPage = {
   readonly tables: readonly ParsedTable[];
   readonly anchors: ReadonlySet<string>;
 };
+
+const GLOBAL_PAGE_SETUP_FORBIDDEN: readonly string[] = ["ingest.logbrew.co", "2026-08-10"];
 
 const FENCE_RE = /^( *)(`{3,}|~{3,})[^\n]*\n([^]*?)^\1\2[ \t]*$/gmu;
 const INLINE_RE = /`([^`\n]+)`/gu;
@@ -129,6 +132,7 @@ function parseChecks(value: unknown, context: string): EvalChecks {
     links: stringArray(value["links"], "checks.links", context),
     key_kinds: stringArray(value["key_kinds"], "checks.key_kinds", context),
     forbidden: stringArray(value["forbidden"], "checks.forbidden", context),
+    forbidden_code: stringArray(value["forbidden_code"], "checks.forbidden_code", context),
     ...(tableRow ? { table_row: tableRow } : {}),
   };
   const totalChecks =
@@ -142,6 +146,7 @@ function parseChecks(value: unknown, context: string): EvalChecks {
     checks.links.length +
     checks.key_kinds.length +
     checks.forbidden.length +
+    checks.forbidden_code.length +
     (checks.table_row ? 1 : 0);
   if (totalChecks === 0) {
     throw new Error(`${context}: checks must declare at least one assertion`);
@@ -530,13 +535,29 @@ export function evaluateSuiteOffline(
       }
     }
 
-    for (const banned of checks.forbidden) {
+    const forbidden =
+      suite.kind === "page-setup"
+        ? [...new Set([...GLOBAL_PAGE_SETUP_FORBIDDEN, ...checks.forbidden])]
+        : checks.forbidden;
+    for (const banned of forbidden) {
       for (const { path, parsed } of scoped) {
         if (parsed.raw.includes(banned)) {
           findings.push({
             file: suite.file,
             caseId: evalCase.id,
             message: `forbidden string "${banned}" found in ${path}`,
+          });
+        }
+      }
+    }
+
+    for (const banned of checks.forbidden_code) {
+      for (const { path, parsed } of scoped) {
+        if (parsed.fencedText.includes(banned)) {
+          findings.push({
+            file: suite.file,
+            caseId: evalCase.id,
+            message: `forbidden code string "${banned}" found in ${path}`,
           });
         }
       }
@@ -596,7 +617,12 @@ export function auditDocsEvals(
 }
 
 // Grades an actual coding agent's text response against the same declarative eval contract.
-export function gradeAgentOutput(suiteFile: string, evalCase: EvalCase, output: string): readonly Finding[] {
+export function gradeAgentOutput(
+  suiteFile: string,
+  evalCase: EvalCase,
+  output: string,
+  suiteKind: EvalKind = "page-setup",
+): readonly Finding[] {
   const findings: Finding[] = [];
   const { checks } = evalCase;
   const requiredBuckets: readonly [string, readonly string[]][] = [
@@ -630,7 +656,11 @@ export function gradeAgentOutput(suiteFile: string, evalCase: EvalCase, output: 
       });
     }
   }
-  for (const banned of checks.forbidden) {
+  const forbidden =
+    suiteKind === "page-setup"
+      ? [...new Set([...GLOBAL_PAGE_SETUP_FORBIDDEN, ...checks.forbidden, ...checks.forbidden_code])]
+      : [...new Set([...checks.forbidden, ...checks.forbidden_code])];
+  for (const banned of forbidden) {
     if (output.includes(banned)) {
       findings.push({
         file: suiteFile,
@@ -721,7 +751,7 @@ async function runLiveEvals(
     const acc = await accPromise;
     const prompt = buildLivePrompt(root, suite, evalCase);
     const output = runnerCmd ? await runWithCli(runnerCmd, prompt) : await runWithOpenAiApi(prompt, model);
-    acc.push(...gradeAgentOutput(suite.file, evalCase, output));
+    acc.push(...gradeAgentOutput(suite.file, evalCase, output, suite.kind));
     return acc;
   }, Promise.resolve([]));
   return { suites: suites.length, cases: caseJobs.length, findings };
