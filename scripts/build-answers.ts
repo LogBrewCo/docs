@@ -99,9 +99,16 @@ export function mcpIntro(body: string) {
   return undefined;
 }
 
-function extract(route: string, copy: Language): Page {
-  const mdx = readFileSync(join(root, route + ".mdx"), "utf8");
-  const [, metadata, body] = mdx.split(/^---\s*$/mu);
+const cjkPattern = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function stripSection(text: string): string {
+  return text.replaceAll(/<\/?section>/gu, "").trim();
+}
+
+export function extractPage(route: string, mdx: string, copy: Language): Page {
+  const frontmatter = mdx.match(/^---\r?\n([^]*?)\r?\n---\r?\n([^]*)$/u);
+  const metadata = frontmatter?.[1];
+  const body = frontmatter?.[2];
   const title = metadata?.match(/^title: "(.+)"$/mu)?.[1];
   const summary = metadata?.match(/^description: "(.+)"$/mu)?.[1];
   if (!title || !summary || !body) throw new Error("Missing page metadata for " + route);
@@ -111,15 +118,20 @@ function extract(route: string, copy: Language): Page {
   const intro = (text: string) => plain(text.split(/\n\s*\n/u)[0] ?? "");
 
   if (slug === "terminology") {
-    for (const [, term, meaning] of body.matchAll(/^\| ([^|\n]+) \| ([^|\n]+) \|$/gmu)) {
-      if (term && meaning && meaning.length > 25) page.push([plain(term), plain(meaning)]);
+    for (const block of body.split(/\n\s*\n/u)) {
+      const lines = block.trim().split("\n");
+      if (lines.length < 3 || !/^\|[\s:|-]+\|$/u.test(lines[1] ?? "")) continue;
+      for (const row of lines.slice(2)) {
+        const match = row.match(/^\| ([^|\n]+) \| ([^|\n]+) \|$/u);
+        if (match?.[1] && match[2]) page.push([plain(match[1]), plain(match[2])]);
+      }
     }
     for (const [, term, meaning] of body.matchAll(/<Accordion title="([^"]+)">([^]*?)<\/Accordion>/gu)) {
       if (term && meaning) page.push([term, intro(meaning.trim())]);
     }
   }
   if (slug === "sdk-ingestion") {
-    const instructions = body.match(/(?:^\d+\. .+\n){4,}^\d+\. .+$/mu)?.[0];
+    const instructions = body.match(/(?:^\d+\. .+(?:\n[ \t]+\S.*)*\n){4,}^\d+\. .+(?:\n[ \t]+\S.*)*/mu)?.[0];
     if (instructions) page.push(["send logs", plain(instructions)], ["install SDK", plain(instructions)]);
     for (const [, name, command] of body.matchAll(/^\| \[([^\]]+)\]\([^)]+\) \| `([^`\n]+)` \|$/gmu)) {
       if (name && command) page.push(["setup install " + name + " SDK", plain(summary), command]);
@@ -152,16 +164,22 @@ function extract(route: string, copy: Language): Page {
       page.push(["MCP URL setup connect client " + (copy.examples[1].includes("MCP") ? copy.examples[1] : ""), lead]);
     }
   }
+  let introDefinition: string | undefined;
   if (slug === "introduction") {
-    const definition = body.match(/^LogBrew is an observability platform[^]*?\n\n/mu)?.[0];
-    if (definition) page.push(["LogBrew", plain(definition)]);
+    const firstSection = body.split("</section>", 1)[0] ?? body;
+    const definition = firstSection.split(/\n\s*\n/u).find((paragraph) =>
+      paragraph.includes("LogBrew") && paragraph.includes("`logbrew`"));
+    if (definition) {
+      introDefinition = plain(definition);
+      page.push(["LogBrew", introDefinition]);
+    }
   }
-  if (slug === "troubleshooting") page.push(["missing logs", intro(body.trim())]);
+  if (slug === "troubleshooting") page.push(["missing logs", intro(stripSection(body))]);
   if (slug === "projects") {
     const step = body.match(/<Step title="[^"]+">\s*([^]*?)\n\s*\n/u)?.[1];
     if (step) page.push(["create project", plain(step)]);
   }
-  if (slug === "cli") page.push(["CLI", intro(body.replace("<section>", "").trim())]);
+  if (slug === "cli") page.push(["CLI", intro(stripSection(body))]);
   page.push([slug === "source-maps" ? "upload source maps" : "", plain(summary)]);
   // Keep whole paragraphs. Never split an example or stitch together unrelated steps.
   const sections = body.split(/^<h[23][^>]*>(.+)<\/h[23]>\s*$/gmu);
@@ -169,8 +187,14 @@ function extract(route: string, copy: Language): Page {
     const section = sections[i] ?? "";
     const heading = plain(sections[i - 1] ?? "");
     const paragraphs = section.replaceAll(/```[^]*?```/gu, "").split(/\n\s*\n/u);
-    const lead = paragraphs.map((value) => plain(value)).find((text) => text.length >= 45 && text.length <= 360 &&
-      !/[<>|{}]|^[-#*\d]|[:：]$/u.test(text));
+    const lead = paragraphs
+      .filter((value) => !/^(?:\[[^\]]+\]\([^)]+\)\s*)+$/u.test(value.trim()))
+      .map((value) => plain(value))
+      .find((text) => {
+        const minLength = cjkPattern.test(text) ? 18 : 45;
+        return text !== introDefinition && text.length >= minLength && text.length <= 360 &&
+          !/[<>|{}]|^[-#*\d]|[:：]$/u.test(text);
+      });
     if (lead && (page.length < 9 || section.includes("retry_after_seconds"))) {
       page.push([heading + (heading.includes("429") ? " fix error" : ""), lead]);
     }
@@ -195,13 +219,17 @@ function extract(route: string, copy: Language): Page {
   return page;
 }
 
+function extract(route: string, copy: Language): Page {
+  return extractPage(route, readFileSync(join(root, route + ".mdx"), "utf8"), copy);
+}
+
 export function* indexes() {
   for (const { language, tabs } of parseDocsConfig(config).languages) {
     const copy = languages[language];
     if (!copy) throw new Error("Missing answer labels for " + language);
     const pages = (tabs ?? []).flatMap((tab) => collectPages(tab.groups)).map((route) => extract(route, copy));
     const text = "[" + JSON.stringify(copy) + ",\n" + pages.map((page) => JSON.stringify(page)).join(",\n") + "\n]\n";
-    yield { path: join(folder, language + ".txt"), text };
+    yield { path: join(folder, language + ".txt"), text, pages };
   }
 }
 
