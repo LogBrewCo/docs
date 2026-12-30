@@ -56,7 +56,7 @@ export LOGBREW_CAPTURE_RAILS_LOGS="true"
 在 Rails 应用中保存 `Gemfile`、`config/initializers/good_job.rb`、`app/lib/good_job_telemetry.rb` 与 `app/jobs/invoice_fulfillment_job.rb`。
 
 - **跨 Active Job 与 `GoodJob::Batch` 的 W3C `traceparent`:** `LogBrew::Rails::ActiveJobExtension` 在入队时把 `logbrew.traceparent` 写入序列化载荷，并在 `perform_now` 中延续同一链路。`GoodJobTelemetry.extract_traceparent(job)` 在 `perform_job.good_job` 内读取同一载体，将 Span、日志与问题关联回上游 HTTP 请求。调用 `GoodJob::Batch.enqueue` 时将当前 `traceparent` 传入批次属性，即可让 `on_finish`、`on_success` 和 `on_discard` 回调共享同一个 `traceId`。
-- **重试、丢弃、解锁与线程池通知订阅:** 订阅 `perform_job.good_job` 后检查 `payload[:error_event]`（`:retried`、`:discarded`、`:retry_stopped`、`:unhandled`）。临时 `retry_on` 重试输出 `warning` 日志并保持 `0` 个问题，而终态 `discard_on` 或重试耗尽会打开 `1` 个脱敏问题。`perform_unlocked.good_job` 记录 PostgreSQL 咨询锁释放，`scheduler_create_pool.good_job` 记录线程池启动，`finished_job_task.good_job` 与 `GoodJob.on_thread_error` 捕获未处理的工作线程异常。
+- **复用 `LogBrew::Rails.client`，让 `LogBrew::Rails::ActiveJobExtension` 统一处理 Active Job 链路和未捕获错误而不产生重复数据。重试、丢弃、解锁与线程池通知订阅:** 订阅 `perform_job.good_job` 后检查 `payload[:error_event]`（`:retried`、`:discarded`、`:retry_stopped`）。临时 `retry_on` 重试输出 `warning` 日志并保持 `0` 个问题，而终态 `discard_on` 或重试耗尽会打开 `1` 个脱敏问题。`perform_unlocked.good_job` 记录 PostgreSQL 咨询锁释放，`scheduler_create_pool.good_job` 记录线程池启动，`finished_job_task.good_job` 与 `GoodJob.on_thread_error` 捕获未处理的工作线程异常。
 - **PostgreSQL 咨询锁与队列深度指标:** `record_perform_job` 上报直方图 `good_job.job.duration_ms`、`good_job.job.queue_wait_ms` 与计数器 `good_job.job.outcomes`，严格限定标签为 `queue_name`、`job_class` 和 `status`。`job_id` 与 `executions` 仅保留在 Span、日志和问题中。通过 `logbrew-sdk` JSON 或 OTLP/HTTP 的 `export_otlp_metric_batch` 定期采样 `GoodJob::Job.queued.group(:queue_name).count` 与活跃 PostgreSQL 咨询锁（`good_job.queue.depth`、`good_job.advisory_locks.active`，`kind: "gauge"`，`temporality: "instant"`）。
 - **序列化参数 PII 脱敏与退出刷出:** 严禁直接记录原始 `serialized_params["arguments"]`。`sanitize_arguments` 会将敏感键（`password`、`secret`、`token`、`api_key`、`authorization`、`bearer`、`cookie`、`email`、`phone`、`card`、`ssn`、`dsn`、`database_url`、`payload`、`raw_body`）替换为 `"[redacted]"`，`sanitize_text` 会清除 `Bearer` 令牌、JWT、`lbw_ingest_` 与 `sk_live_` 密钥、PostgreSQL DSN 及邮箱并标记 `messageState: "redacted"`。在 `at_exit` 和 `SIGTERM` 钩子中先调用 `GoodJob.shutdown`，再调用 `client.shutdown`。
 
@@ -97,15 +97,15 @@ Rails.application.configure do
 end
 
 Rails.application.config.after_initialize do
-  next unless ENV["LOGBREW_SERVER_API_KEY"].to_s.strip != ""
+  client = LogBrew::Rails.client
+  next unless client
 
-  client, transport = GoodJobTelemetry.build_client(automatic: true)
   GoodJobTelemetry.default_client = client
   GoodJobTelemetry.install_subscribers!(client: client)
 
   at_exit do
     GoodJob.shutdown if defined?(GoodJob) && GoodJob.respond_to?(:shutdown)
-    client.shutdown(transport)
+    LogBrew::Rails.shutdown
   rescue StandardError
     nil
   end
@@ -131,7 +131,6 @@ module GoodJobTelemetry
   KEY_PATTERN = /\b(?:lbw_ingest|sk_live|sk_test|pk_live)_[A-Za-z0-9_-]{6,}\b/
   DSN_PATTERN = %r{\b(?:postgres(?:ql)?|redis|rediss|mysql2?)://[^\s"'<>]+}i
   EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/
-  TRACEPARENT_PATTERN = /\A00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})\z/i
 
   class << self
     attr_accessor :default_client
@@ -166,17 +165,6 @@ module GoodJobTelemetry
     else
       args.class.name
     end
-  end
-
-  def parse_traceparent(header)
-    match = TRACEPARENT_PATTERN.match(header.to_s.strip)
-    return nil unless match
-
-    trace_id = match[1].downcase
-    parent_span_id = match[2].downcase
-    return nil if trace_id == "0" * 32 || parent_span_id == "0" * 16
-
-    { trace_id: trace_id, parent_span_id: parent_span_id, sampled: (match[3].to_i(16) & 1) == 1 }
   end
 
   def extract_traceparent(job)
@@ -269,47 +257,14 @@ module GoodJobTelemetry
                "error"
              end
 
-    parsed = parse_traceparent(extract_traceparent(job))
-    trace_ctx = if parsed
-                  LogBrew::TraceContext.new(
-                    trace_id: parsed[:trace_id],
-                    span_id: SecureRandom.hex(8),
-                    parent_span_id: parsed[:parent_span_id],
-                    sampled: parsed[:sampled]
-                  )
-                else
-                  LogBrew::TraceContext.new(
-                    trace_id: SecureRandom.hex(16),
-                    span_id: SecureRandom.hex(8),
-                    sampled: true
-                  )
-                end
+    trace_ctx = LogBrew::Trace.continue_or_create(extract_traceparent(job))
 
     now = Time.now.utc.iso8601(6)
     safe_args = job.respond_to?(:serialized_params) && job.serialized_params.is_a?(Hash) ? sanitize_arguments(job.serialized_params["arguments"]) : []
 
     LogBrew::Trace.with_context(trace_ctx) do
-      span_attrs = {
-        name: "good_job.perform #{job_class}",
-        traceId: trace_ctx.trace_id,
-        spanId: trace_ctx.span_id,
-        durationMs: duration_ms,
-        status: error ? "error" : "ok",
-        metadata: {
-          "queue.system" => "good_job",
-          "queue.name" => queue_name,
-          "good_job.job_id" => job_id,
-          "good_job.job_class" => job_class,
-          "good_job.executions" => executions,
-          "good_job.status" => status,
-          "good_job.lock_type" => (job.respond_to?(:lock_type) && job.lock_type ? job.lock_type.to_s : "advisory"),
-          "good_job.batch_id" => (job.respond_to?(:batch_id) && job.batch_id ? job.batch_id.to_s : nil),
-          "good_job.arg_count" => safe_args.is_a?(Array) ? safe_args.length : 0
-        }.compact
-      }
-      span_attrs[:parentSpanId] = trace_ctx.parent_span_id if trace_ctx.parent_span_id
-      client.span("evt_gj_span_#{SecureRandom.hex(6)}", now, span_attrs)
-
+      # LogBrew::Rails::ActiveJobExtension already emits the Active Job perform span
+      # and unhandled exception issue; emit GoodJob-specific metrics and events here.
       metric_tags = {
         "queue_name" => queue_name,
         "job_class" => job_class,
@@ -361,7 +316,7 @@ module GoodJobTelemetry
             "messageState" => was_redacted ? "redacted" : "captured"
           }
         })
-      elsif error && %i[discarded retry_stopped unhandled].include?(error_event)
+      elsif error && %i[discarded retry_stopped].include?(error_event)
         record_redacted_issue(
           client: client,
           error: error,
@@ -374,7 +329,7 @@ module GoodJobTelemetry
             "good_job.error_event" => error_event.to_s
           }
         )
-      else
+      elsif error.nil?
         client.log("evt_gj_ok_#{SecureRandom.hex(6)}", now, {
           level: "info",
           logger: "good_job",
@@ -572,7 +527,7 @@ end
 
 class BillingBatchEnqueuer
   def self.enqueue_cycle(order_ids:, traceparent: nil)
-    active_trace = traceparent || LogBrew::Trace.current&.to_traceparent
+    active_trace = traceparent || LogBrew::Trace.create_headers["traceparent"]
     GoodJob::Batch.enqueue(
       on_finish: BillingBatchCallbackJob,
       on_success: BillingBatchCallbackJob,
@@ -617,7 +572,7 @@ logbrew read issues --service orders-good-job --since 15m --json
 | 现象 | 原因 | 解决方法 |
 | --- | --- | --- |
 | GoodJob Span 创建了新的根链路而非关联到 Rails 请求 | Web 进程未设置 `LOGBREW_SERVER_API_KEY`，或自定义序列化器丢弃了 `serialized_params["logbrew"]`。 | 在 Web 与工作进程中同时导出 `LOGBREW_SERVER_API_KEY`，并在 Active Job 序列化元数据中保留 `logbrew` 载体。 |
-| 临时 `retry_on` 失败刷爆 LogBrew 问题列表 | 订阅处理未检查 `payload[:error_event]` 与 `payload[:retried]`，而是对每个 `payload[:error]` 都创建问题。 | 将 `:retried` 记为 `warning` 日志且创建 `0` 个问题，仅对 `:discarded`、`:retry_stopped`、`:unhandled` 与 `GoodJob.on_thread_error` 创建问题。 |
+| 临时 `retry_on` 失败刷爆 LogBrew 问题列表 | 订阅处理未检查 `payload[:error_event]` 与 `payload[:retried]`，而是对每个 `payload[:error]` 都创建问题。 | 将 `:retried` 记为 `warning` 日志且创建 `0` 个问题，仅对 `:discarded`、`:retry_stopped` 与 `GoodJob.on_thread_error`（未捕获错误由 `ActiveJobExtension` 处理） 创建问题。 |
 | 指标基数随任务或重试次数激增 | `job_id`、`batch_id` 或 `executions` 被附着到 `good_job.job.duration_ms` 或 `good_job.job.queue_wait_ms` 标签中。 | 仅在 Span、日志和问题中保留 `job_id`、`batch_id` 与 `executions`，指标标签严格限制为 `queue_name`、`job_class` 和 `status`。 |
 | 日志或问题中出现客户邮箱、API 密钥或 PostgreSQL DSN | 未过滤的 `serialized_params["arguments"]` 或原始异常消息传入了 `client.log` 或 `client.issue`。 | 使用 `sanitize_arguments` 过滤参数，用 `sanitize_text` 脱敏异常文本，并保留 `messageState: "redacted"`。 |
 | 工作线程空闲但队列等待时间持续攀升 | 长事务或孤立会话持续持有 PostgreSQL 咨询锁。 | 同时采样 `good_job.advisory_locks.active` 与 `good_job.queue.depth`，并检查 `perform_unlocked.good_job` 锁释放日志。 |
