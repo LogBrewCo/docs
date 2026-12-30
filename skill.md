@@ -113,6 +113,10 @@ Issue statuses: `unresolved`, `resolved`, `archived`. `ignored` is an older alia
 ## Resources
 
 - Full page index for agents: https://docs.logbrew.co/llms.txt
+- OpenAPI 3.1 JSON: https://api.logbrew.co/openapi.json
+- OpenAPI 3.1 YAML: https://logbrew.co/openapi.yaml
+- API catalog: https://api.logbrew.co/.well-known/api-catalog
+- Hosted MCP server: https://logbrew.co/mcp
 - Hosted MCP guide: https://docs.logbrew.co/guides/mcp
 - CLI guide and install: https://docs.logbrew.co/guides/cli
 - CLI reference (filters, pagination, errors): https://docs.logbrew.co/reference/cli
