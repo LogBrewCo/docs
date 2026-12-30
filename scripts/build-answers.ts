@@ -229,7 +229,7 @@ export function* indexes() {
     if (!copy) throw new Error("Missing answer labels for " + language);
     const pages = (tabs ?? []).flatMap((tab) => collectPages(tab.groups)).map((route) => extract(route, copy));
     const text = "[" + JSON.stringify(copy) + ",\n" + pages.map((page) => JSON.stringify(page)).join(",\n") + "\n]\n";
-    yield { path: join(folder, language + ".txt"), text, pages };
+    yield { path: join(folder, language + ".json"), text, pages };
   }
 }
 

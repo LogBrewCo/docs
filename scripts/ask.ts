@@ -47,7 +47,7 @@ import { prepare } from "./answers";
   let current: { locale: Locale; index: Promise<Search> } | undefined;
   function load(locale: Locale) {
     if (current?.locale === locale) return current.index;
-    const index = fetch("/answers/" + locale + ".txt", {
+    const index = fetch("/answers/" + locale + ".json", {
       mode: "same-origin", credentials: "omit", signal: AbortSignal.timeout(10000),
     }).then((response) => {
       if (!response.ok) throw new Error("Index unavailable");
