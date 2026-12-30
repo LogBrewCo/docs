@@ -7,7 +7,7 @@ test("keyboard users can retry, follow a citation, and ask again without sending
   try {
     const page = await browser.newPage();
     const requests: string[] = [];
-    const index = "http://127.0.0.1/answers/ar.txt";
+    const index = "http://127.0.0.1/answers/ar.json";
     await page.route("**/*", (route) => {
       const url = route.request().url();
       if (url === "http://127.0.0.1/ar/quickstart") {
@@ -17,7 +17,7 @@ test("keyboard users can retry, follow a citation, and ask again without sending
       requests.push(url);
       if (url !== index) return route.abort();
       if (requests.length === 1) return route.fulfill({ status: 503, body: "" });
-      return route.fulfill({ path: "answers/ar.txt" });
+      return route.fulfill({ path: "answers/ar.json" });
     });
     await page.goto("http://127.0.0.1/ar/quickstart");
     await page.addScriptTag({ path: "ask.js" });

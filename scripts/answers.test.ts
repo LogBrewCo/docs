@@ -1,15 +1,18 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { prepare } from "./answers";
 import { bundle, extractPage, indexes, mcpIntro } from "./build-answers";
 
-const english = prepare(JSON.parse(readFileSync("answers/en.txt", "utf8")), "en");
+const english = prepare(JSON.parse(readFileSync("answers/en.json", "utf8")), "en");
 
 test("each example answers from the current docs in the reader's language", async () => {
   expect(readFileSync("ask.js", "utf8")).toBe(await bundle());
-  for (const { path, text } of indexes()) {
-    const locale = basename(path, ".txt");
+  const built = [...indexes()];
+  expect(readdirSync("answers").toSorted()).toEqual(built.map(({ path }) => basename(path)).toSorted());
+  for (const { path, text } of built) {
+    expect(path.endsWith(".json")).toBe(true);
+    const locale = basename(path, ".json");
     const prefix = locale === "en" ? "" : "/" + locale;
     expect(readFileSync(path, "utf8") === text, "Regenerate " + locale + " with bun scripts/build-answers.ts").toBe(true);
     const { answer, copy } = prepare(JSON.parse(text), locale);
@@ -169,7 +172,7 @@ test("extractPage handles section wrappers, mid-file separators, CJK terms, wrap
 
 test("every locale index preserves clean troubleshooting, kubernetes, intro, terminology, and sdk answers", () => {
   for (const { path, pages } of indexes()) {
-    const locale = basename(path, ".txt");
+    const locale = basename(path, ".json");
     const prefix = locale === "en" ? "" : "/" + locale;
     const byRoute = new Map(pages.map((page) => [page[0], page]));
     for (const page of pages) {
